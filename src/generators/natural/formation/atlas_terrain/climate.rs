@@ -11,7 +11,7 @@ use crate::world::natural::{
     formation_runoff_fraction, ClimateSpec, ClimateWorkDomainSnapshot,
     GLOBAL_CIRCULATION_MECHANICAL_COARSE_RESOLUTION_DIVISOR,
 };
-use crate::world::spatial::{central_angle, SphericalSurfaceSnapshot, SurfaceRef};
+use crate::world::spatial::{SphericalSurfaceSnapshot, SurfaceRef};
 use civ_atlas_terrain::FineTerrain;
 #[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
@@ -127,13 +127,13 @@ fn ocean_edges(
     edges
         .map(|edge| {
             super::check_cancelled(cancellation)?;
-            let [a, b] = edge
+            let ends = edge
                 .vertices
                 .map(|v| target.vertices()[v.raw() as usize].position);
-            let angle = central_angle(a, b);
-            let steps = (angle / spacing).ceil().max(1.0) as usize;
+            let arc = super::MinorArc::new(ends);
+            let steps = (arc.angle / spacing).ceil().max(1.0) as usize;
             let queries = (0..steps)
-                .map(|i| super::minor_arc_direction(a, b, angle, (i as f64 + 0.5) / steps as f64))
+                .map(|i| arc.direction((i as f64 + 0.5) / steps as f64))
                 .collect::<Vec<_>>();
             let samples =
                 fine.sample_located_surface_batch(&queries, &|| cancellation.is_cancelled())?;

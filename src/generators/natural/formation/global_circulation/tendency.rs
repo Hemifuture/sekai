@@ -884,69 +884,64 @@ impl AtmosphericGravityWaves {
         [tangentize(lower, radial), tangentize(common, radial)]
     }
 
-    /// Flux-form height tendency of one layer (`0` lower, `1` upper) for the
-    /// given velocity through the frozen stage face depths. Each edge flux is
-    /// formed once (one flux per interface, LeVeque 2002 ch. 4) and gathered
-    /// per cell in that cell's edge order, so each sum keeps its order.
-    pub(super) fn thickness_tendency_into(
+    /// Returns the two layer height rates in `workspace` for the given lower and
+    /// upper velocities. Each interface flux (LeVeque 2002 ch. 4) uses the frozen
+    /// stage face depth; gathering in the original cell edge order preserves each sum.
+    pub(super) fn thickness_tendency<'workspace>(
         &self,
         grid: &CubedSphereGrid,
-        layer: usize,
-        velocity: &[[f32; 3]],
-        edge_permeability: &[f32],
-        (edge_flux_m3_s, thickness_tendency_m_s): (&mut [f64], &mut [f64]),
-    ) {
-        debug_assert_eq!(edge_flux_m3_s.len(), grid.edges().len());
-        let face_depth = &self.face_depth_m[layer];
-        for (edge_index, (edge, flux)) in grid
-            .edges()
-            .iter()
-            .zip(edge_flux_m3_s.iter_mut())
-            .enumerate()
-        {
+        velocities: [&[[f32; 3]]; 2],
+        workspace: &'workspace mut LayeredTendencyWorkspace,
+    ) -> [&'workspace [f64]; 2] {
+        let fluxes = workspace.transport.split_flux_scratch();
+        for (edge_index, edge) in grid.edges().iter().enumerate() {
             let [first, second] = edge.cells().map(|index| index as usize);
-            *flux = crate::generators::natural::circulation::edge_volume_flux_m2_s(
-                edge,
-                velocity[first],
-                velocity[second],
-                edge_permeability[edge_index],
-            ) * face_depth[edge_index];
+            for (layer, velocity) in velocities.iter().enumerate() {
+                fluxes[layer][edge_index] =
+                    crate::generators::natural::circulation::edge_volume_flux_m2_s(
+                        edge,
+                        velocity[first],
+                        velocity[second],
+                        1.0,
+                    ) * self.face_depth_m[layer][edge_index];
+            }
         }
-        for (cell, (geometry, target)) in grid
-            .cells()
-            .iter()
-            .zip(thickness_tendency_m_s.iter_mut())
-            .enumerate()
-        {
-            let mut amount_rate = 0.0;
+        for (cell, geometry) in grid.cells().iter().enumerate() {
+            let mut amount_rates = [0.0; 2];
             for &edge_index in geometry.edges() {
                 let edge_index = edge_index as usize;
                 let first = grid.edges()[edge_index].cells()[0] as usize;
-                let flux = edge_flux_m3_s[edge_index];
-                amount_rate += if cell == first { -flux } else { flux };
+                for (rate, flux) in amount_rates.iter_mut().zip(&fluxes) {
+                    let flux = flux[edge_index];
+                    *rate += if cell == first { -flux } else { flux };
+                }
             }
-            *target = amount_rate / geometry.area_m2();
+            let area = geometry.area_m2();
+            workspace.thickness_tendency_m_s[cell] = amount_rates[0] / area;
+            workspace.upper_thickness_tendency_m_s[cell] = amount_rates[1] / area;
         }
+        [
+            &workspace.thickness_tendency_m_s,
+            &workspace.upper_thickness_tendency_m_s,
+        ]
     }
 }
 
 impl LayeredTendencyWorkspace {
-    /// All-open atmospheric edge permeability.
-    pub(super) fn open_edges(&self) -> &[f32] {
-        &self.open_edges
-    }
-
-    /// Evaluates both pressure gradients on the atmospheric grid and reuses
-    /// the transport accumulator between gravity-wave kicks.
-    pub(super) fn atmospheric_height_gradients(
+    /// Overwrites the two pressure-gradient outputs and reuses both accumulators
+    /// between kicks. Propagates invalid field/workspace and cancellation errors.
+    pub(super) fn atmospheric_height_gradients_into(
         &mut self,
         operators: &CirculationOperators<'_>,
         heights: [&[f32]; 2],
+        gradients: &mut [Vec<[f32; 3]>; 2],
+        upper_sum: &mut [[f64; 3]],
         cancellation: &BuildCancellation,
-    ) -> Result<[Vec<[f32; 3]>; 2], LayeredTendencyError> {
-        Ok(operators.transient_gradient_pair_cancellable(
+    ) -> Result<(), LayeredTendencyError> {
+        Ok(operators.transient_gradient_pair_into_cancellable(
             heights,
-            &self.open_edges,
+            gradients,
+            upper_sum,
             &mut self.transport,
             cancellation,
         )?)
@@ -1300,22 +1295,21 @@ impl<'grid> LayeredTendencySystem<'grid> {
             ClimateLayerRole::LowerAtmosphere,
             ClimateLayerRole::UpperAtmosphere,
         ];
-        let velocities = roles.map(|role| state.velocity_m_s(role).expect("C2 atmosphere"));
-        let depths = roles.map(|role| self.fluid_layer_depths(state, role));
+        let [lower_velocity, upper_velocity] =
+            roles.map(|role| state.velocity_m_s(role).expect("C2 atmosphere"));
+        let [lower_depths, upper_depths] = roles.map(|role| self.fluid_layer_depths(state, role));
         let mut atmosphere = tendency
             .active_layers
             .iter_mut()
             .filter(|layer| is_atmosphere_role(layer.role));
-        let accelerations = [
-            &mut atmosphere
-                .next()
-                .expect("lower atmosphere")
-                .velocity_tendency_m_s2,
-            &mut atmosphere
-                .next()
-                .expect("upper atmosphere")
-                .velocity_tendency_m_s2,
-        ];
+        let lower_acceleration = &mut atmosphere
+            .next()
+            .expect("lower atmosphere")
+            .velocity_tendency_m_s2;
+        let upper_acceleration = &mut atmosphere
+            .next()
+            .expect("upper atmosphere")
+            .velocity_tendency_m_s2;
         let mut maximum_exchange_rate = 0.0_f64;
         for (cell, &exchange) in exchanges_m_s.iter().enumerate() {
             if cell % 256 == 0 {
@@ -1324,15 +1318,27 @@ impl<'grid> LayeredTendencySystem<'grid> {
             if exchange == 0.0 {
                 continue;
             }
-            let (donor, receiver) = if exchange > 0.0 { (0, 1) } else { (1, 0) };
-            let donor_depth = depths[donor].at(cell)?;
-            let receiver_depth = depths[receiver].at(cell)?;
-            let rate = exchange.abs() / receiver_depth;
-            maximum_exchange_rate =
-                maximum_exchange_rate.max(rate.max(exchange.abs() / donor_depth));
-            let donor_velocity = velocities[donor][cell];
-            let receiver_velocity = velocities[receiver][cell];
-            let target = &mut accelerations[receiver][cell];
+            let (donor_depth, receiver_depth, donor_velocity, receiver_velocity, target) =
+                if exchange > 0.0 {
+                    (
+                        lower_depths.at(cell)?,
+                        upper_depths.at(cell)?,
+                        lower_velocity[cell],
+                        upper_velocity[cell],
+                        &mut upper_acceleration[cell],
+                    )
+                } else {
+                    (
+                        upper_depths.at(cell)?,
+                        lower_depths.at(cell)?,
+                        upper_velocity[cell],
+                        lower_velocity[cell],
+                        &mut lower_acceleration[cell],
+                    )
+                };
+            let magnitude = exchange.abs();
+            let rate = magnitude / receiver_depth;
+            maximum_exchange_rate = maximum_exchange_rate.max(rate.max(magnitude / donor_depth));
             for component in 0..3 {
                 target[component] += rate
                     * (f64::from(donor_velocity[component])
@@ -2344,7 +2350,7 @@ impl<'grid> LayeredTendencySystem<'grid> {
         workspace_and_temperature: (FastWorkspaces<'_>, Option<&AtmosphericTemperatureGradients>),
         mut gravity_waves: Option<&mut AtmosphericGravityWaves>,
     ) -> Result<LayeredClimateTendency, LayeredTendencyError> {
-        let ((workspace, independent_layers), endpoint_temperature) = workspace_and_temperature;
+        let ((workspace, mut independent_layers), endpoint_temperature) = workspace_and_temperature;
         let physical = state.physical_view();
         let state: &LayeredClimateState = &physical;
         debug_assert_eq!(forcing.grid_fingerprint(), self.grid.fingerprint());
@@ -2436,26 +2442,27 @@ impl<'grid> LayeredTendencySystem<'grid> {
             Ok::<_, LayeredTendencyError>(maximum_rate)
         };
         let layers = &mut tendency.active_layers;
-        tendency.momentum_transport_rate_s_inv = if let Some(ocean_workspace) = independent_layers {
-            // The full endpoint has released its scratch. Atmospheric and ocean
-            // layer operators can fill disjoint tendencies before the paired terms.
-            let atmospheric_count = layers
-                .iter()
-                .take_while(|layer| is_atmosphere_role(layer.role))
-                .count();
-            let (atmosphere, ocean) = layers.split_at_mut(atmospheric_count);
-            #[cfg(not(target_arch = "wasm32"))]
-            let (atmospheric, oceanic) = rayon::join(
-                || fill(atmosphere, &mut *workspace),
-                || fill(ocean, ocean_workspace),
-            );
-            #[cfg(target_arch = "wasm32")]
-            let (atmospheric, oceanic) =
-                (fill(atmosphere, workspace), fill(ocean, ocean_workspace));
-            atmospheric?.max(oceanic?)
-        } else {
-            fill(layers, workspace)?
-        };
+        tendency.momentum_transport_rate_s_inv =
+            if let Some(ocean_workspace) = independent_layers.as_deref_mut() {
+                // The full endpoint has released its scratch. Atmospheric and ocean
+                // layer operators can fill disjoint tendencies before the paired terms.
+                let atmospheric_count = layers
+                    .iter()
+                    .take_while(|layer| is_atmosphere_role(layer.role))
+                    .count();
+                let (atmosphere, ocean) = layers.split_at_mut(atmospheric_count);
+                #[cfg(not(target_arch = "wasm32"))]
+                let (atmospheric, oceanic) = rayon::join(
+                    || fill(atmosphere, &mut *workspace),
+                    || fill(ocean, ocean_workspace),
+                );
+                #[cfg(target_arch = "wasm32")]
+                let (atmospheric, oceanic) =
+                    (fill(atmosphere, workspace), fill(ocean, ocean_workspace));
+                atmospheric?.max(oceanic?)
+            } else {
+                fill(layers, workspace)?
+            };
         if state.profile() == ClimateModelProfile::C2LayeredV1 {
             let fresh_temperature = if endpoint_temperature.is_none() {
                 Some(self.atmospheric_temperature_gradients(state, Some(forcing), cancellation)?)
@@ -2501,7 +2508,7 @@ impl<'grid> LayeredTendencySystem<'grid> {
             state,
             cancellation,
             &mut tendency,
-            workspace,
+            (workspace, independent_layers),
             gravity_waves.map(|waves| &mut waves.face_depth_m),
         )?;
         self.apply_pair_momentum_exchanges(state, forcing, cancellation, &mut tendency)?;
@@ -2702,7 +2709,7 @@ impl<'grid> LayeredTendencySystem<'grid> {
             state,
             cancellation,
             tendency,
-            workspace,
+            (workspace, None),
             None,
         )
     }
@@ -2714,85 +2721,155 @@ impl<'grid> LayeredTendencySystem<'grid> {
         state: &LayeredClimateState,
         cancellation: &BuildCancellation,
         tendency: &mut LayeredClimateTendency,
-        workspace: &mut LayeredTendencyWorkspace,
-        mut continuity_face_depth: Option<&mut [Vec<f64>; 2]>,
+        (workspace, independent_layers): FastWorkspaces<'_>,
+        continuity_face_depth: Option<&mut [Vec<f64>; 2]>,
     ) -> Result<(), LayeredTendencyError> {
         if state.profile() != ClimateModelProfile::C2LayeredV1 {
             return Ok(());
         }
-        let mut maximum_rate = 0.0_f64;
-        for (layer_index, role) in [
-            ClimateLayerRole::LowerAtmosphere,
-            ClimateLayerRole::UpperAtmosphere,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let velocity = state.velocity_m_s(role).expect("C2 atmosphere");
-            let column = self.fluid_layer_depths(state, role);
-            // Reuse this existing f64 cell buffer for actual depth; the old
-            // donor Hdot is no longer needed for explicit C2 atmosphere.
-            for (cell, depth) in workspace.thickness_tendency_m_s.iter_mut().enumerate() {
-                if cell % 256 == 0 {
-                    check_cancelled(cancellation)?;
-                }
-                *depth = column.at(cell)?;
-            }
-            let operators = CirculationOperators::new(self.grid);
-            let (volume_flux, face_depth) = operators.reconstruct_layer_faces_cancellable(
-                &workspace.thickness_tendency_m_s,
-                velocity,
-                &workspace.open_edges,
-                &mut workspace.transport,
-                cancellation,
-            )?;
-            let split = continuity_face_depth.is_some();
-            if let Some(retained) = continuity_face_depth.as_deref_mut() {
-                retained[layer_index].copy_from_slice(face_depth);
-            }
-            let layer = tendency.layer_mut(role).expect("C2 atmosphere");
-            for (cell, geometry) in self.grid.cells().iter().enumerate() {
-                if cell % 256 == 0 {
-                    check_cancelled(cancellation)?;
-                }
-                let volume = geometry.area_m2() * workspace.thickness_tendency_m_s[cell];
-                let mut acceleration = [0.0_f64; 3];
-                let mut exchange_rate = 0.0;
-                let mut amount_rate = 0.0;
-                for &edge_index in geometry.edges() {
-                    let edge_index = edge_index as usize;
-                    let edge = &self.grid.edges()[edge_index];
-                    let flux = volume_flux[edge_index] * face_depth[edge_index];
-                    let [first, second] = edge.cells().map(|index| index as usize);
-                    amount_rate += if cell == first { -flux } else { flux };
-                    exchange_rate += flux.abs() / volume;
-                    // Chandrashekar (2013): F*(u_i+u_j)/2 preserves the
-                    // convective kinetic energy with the same mass flux F.
-                    // Subtract only u*dH_horizontal in converting H*u to u;
-                    // vertical exchange has its own donor momentum operator.
-                    for (component, target) in acceleration.iter_mut().enumerate() {
-                        *target += 0.5 * flux / volume
-                            * (f64::from(velocity[first][component])
-                                - f64::from(velocity[second][component]));
-                    }
-                }
-                if !split {
-                    layer.height_tendency_m_s[cell] = (amount_rate / geometry.area_m2()) as f32;
-                }
-                maximum_rate = maximum_rate.max(exchange_rate);
-                let acceleration = tangentize(acceleration, geometry.center_unit());
-                for (target, acceleration) in layer.velocity_tendency_m_s2[cell]
-                    .iter_mut()
-                    .zip(acceleration)
-                {
-                    *target += acceleration;
-                }
-            }
-        }
+        let [lower, upper, ..] = tendency.active_layers.as_mut_slice() else {
+            unreachable!("both C2 atmosphere layers are active");
+        };
+        debug_assert_eq!(lower.role, ClimateLayerRole::LowerAtmosphere);
+        debug_assert_eq!(upper.role, ClimateLayerRole::UpperAtmosphere);
+        let (lower_depth, upper_depth) = match continuity_face_depth {
+            Some([lower, upper]) => (Some(lower.as_mut_slice()), Some(upper.as_mut_slice())),
+            None => (None, None),
+        };
+        let (lower_rate, upper_rate) = if let Some(auxiliary) = independent_layers {
+            #[cfg(not(target_arch = "wasm32"))]
+            let results = rayon::join(
+                || {
+                    self.apply_horizontal_layer_momentum(
+                        state,
+                        lower,
+                        workspace,
+                        lower_depth,
+                        cancellation,
+                    )
+                },
+                || {
+                    self.apply_horizontal_layer_momentum(
+                        state,
+                        upper,
+                        auxiliary,
+                        upper_depth,
+                        cancellation,
+                    )
+                },
+            );
+            #[cfg(target_arch = "wasm32")]
+            let results = (
+                self.apply_horizontal_layer_momentum(
+                    state,
+                    lower,
+                    workspace,
+                    lower_depth,
+                    cancellation,
+                ),
+                self.apply_horizontal_layer_momentum(
+                    state,
+                    upper,
+                    auxiliary,
+                    upper_depth,
+                    cancellation,
+                ),
+            );
+            results
+        } else {
+            (
+                Ok(self.apply_horizontal_layer_momentum(
+                    state,
+                    lower,
+                    workspace,
+                    lower_depth,
+                    cancellation,
+                )?),
+                self.apply_horizontal_layer_momentum(
+                    state,
+                    upper,
+                    workspace,
+                    upper_depth,
+                    cancellation,
+                ),
+            )
+        };
         // The combined operator needs a sum bound; assigning the advective
         // rate here would erase the already retained viscous restriction.
-        tendency.momentum_transport_rate_s_inv += maximum_rate;
+        tendency.momentum_transport_rate_s_inv += lower_rate?.max(upper_rate?);
         Ok(())
+    }
+
+    fn apply_horizontal_layer_momentum(
+        &self,
+        state: &LayeredClimateState,
+        layer: &mut ActiveLayerTendency,
+        workspace: &mut LayeredTendencyWorkspace,
+        continuity_face_depth: Option<&mut [f64]>,
+        cancellation: &BuildCancellation,
+    ) -> Result<f64, LayeredTendencyError> {
+        let velocity = state.velocity_m_s(layer.role).expect("C2 atmosphere");
+        let column = self.fluid_layer_depths(state, layer.role);
+        for (cell, depth) in workspace.thickness_tendency_m_s.iter_mut().enumerate() {
+            if cell % 256 == 0 {
+                check_cancelled(cancellation)?;
+            }
+            *depth = column.at(cell)?;
+        }
+        let operators = CirculationOperators::new(self.grid);
+        let (volume_flux, face_depth) = operators.reconstruct_layer_faces_cancellable(
+            &workspace.thickness_tendency_m_s,
+            velocity,
+            &workspace.open_edges,
+            &mut workspace.transport,
+            cancellation,
+        )?;
+        let split = continuity_face_depth.is_some();
+        if let Some(retained) = continuity_face_depth {
+            retained.copy_from_slice(face_depth);
+        }
+        let mut maximum_rate = 0.0_f64;
+        for (cell, geometry) in self.grid.cells().iter().enumerate() {
+            if cell % 256 == 0 {
+                check_cancelled(cancellation)?;
+            }
+            let volume = geometry.area_m2() * workspace.thickness_tendency_m_s[cell];
+            let mut acceleration = [0.0_f64; 3];
+            let mut exchange_rate = 0.0;
+            let mut amount_rate = 0.0;
+            for &edge_index in geometry.edges() {
+                let edge_index = edge_index as usize;
+                let edge = &self.grid.edges()[edge_index];
+                let flux = volume_flux[edge_index] * face_depth[edge_index];
+                let [first, second] = edge.cells().map(|index| index as usize);
+                if !split {
+                    amount_rate += if cell == first { -flux } else { flux };
+                }
+                exchange_rate += flux.abs() / volume;
+                // Chandrashekar (2013): F*(u_i+u_j)/2 preserves the
+                // convective kinetic energy with the same mass flux F.
+                // Subtract only u*dH_horizontal in converting H*u to u;
+                // vertical exchange has its own donor momentum operator.
+                let advective_rate = 0.5 * flux / volume;
+                for (component, target) in acceleration.iter_mut().enumerate() {
+                    *target += advective_rate
+                        * (f64::from(velocity[first][component])
+                            - f64::from(velocity[second][component]));
+                }
+            }
+            if !split {
+                layer.height_tendency_m_s[cell] = (amount_rate / geometry.area_m2()) as f32;
+            }
+            maximum_rate = maximum_rate.max(exchange_rate);
+            let acceleration = tangentize(acceleration, geometry.center_unit());
+            for (target, acceleration) in layer.velocity_tendency_m_s2[cell]
+                .iter_mut()
+                .zip(acceleration)
+            {
+                *target += acceleration;
+            }
+        }
+        Ok(maximum_rate)
     }
 
     fn atmospheric_reference_height_m(&self, forcing: Option<&PlanetForcing>, cell: usize) -> f64 {
@@ -3440,13 +3517,17 @@ impl<'grid> LayeredTendencySystem<'grid> {
             let recycling_fraction = self
                 .land_evapotranspiration_fraction
                 .map_or(0.0, |fraction| f64::from(fraction[cell]));
-            let first_pass_precipitation = (large_scale_condensation_kg_m2_s(
-                ocean_evaporation,
-                f64::from(lower_temperature[cell]),
-                atmospheric_column_mass,
-                atmospheric_dry_mass,
-                step_seconds,
-            ) + lifted_rate_kg_m2_s)
+            let condense = |humidity| {
+                large_scale_condensation_kg_m2_s(
+                    humidity,
+                    f64::from(lower_temperature[cell]),
+                    atmospheric_column_mass,
+                    atmospheric_dry_mass,
+                    step_seconds,
+                )
+            };
+            let initial_condensation = condense(ocean_evaporation);
+            let first_pass_precipitation = (initial_condensation + lifted_rate_kg_m2_s)
                 .min(ocean_evaporation.max(0.0) * atmospheric_column_mass / step_seconds);
             let land_evapotranspiration_rate_kg_m2_s =
                 recycling_fraction * first_pass_precipitation.max(0.0);
@@ -3454,13 +3535,11 @@ impl<'grid> LayeredTendencySystem<'grid> {
                 evaporation_rate_kg_m2_s + land_evapotranspiration_rate_kg_m2_s;
             let after_evaporation = ocean_evaporation
                 + step_seconds * land_evapotranspiration_rate_kg_m2_s / atmospheric_column_mass;
-            let large_scale_condensation_rate_kg_m2_s = large_scale_condensation_kg_m2_s(
-                after_evaporation,
-                f64::from(lower_temperature[cell]),
-                atmospheric_column_mass,
-                atmospheric_dry_mass,
-                step_seconds,
-            );
+            let large_scale_condensation_rate_kg_m2_s = if after_evaporation == ocean_evaporation {
+                initial_condensation
+            } else {
+                condense(after_evaporation)
+            };
             let available_rate_kg_m2_s =
                 after_evaporation.max(0.0) * atmospheric_column_mass / step_seconds;
             let requested_precipitation_rate_kg_m2_s = (large_scale_condensation_rate_kg_m2_s
@@ -6322,8 +6401,11 @@ mod tests {
                 )
                 .unwrap()
         });
-        let mut edge_flux = vec![0.0; grid.edges().len()];
-        let mut thickness = vec![0.0; grid.cell_count()];
+        let thickness = waves.thickness_tendency(
+            &grid,
+            roles.map(|role| state.velocity_m_s(role).unwrap()),
+            &mut workspace,
+        );
         for (layer, role) in roles.into_iter().enumerate() {
             let full_velocity = full.velocity_tendency_m_s2(role).unwrap();
             let scale = full_velocity
@@ -6344,21 +6426,14 @@ mod tests {
                     );
                 }
             }
-            waves.thickness_tendency_into(
-                &grid,
-                layer,
-                state.velocity_m_s(role).unwrap(),
-                &open,
-                (&mut edge_flux, &mut thickness),
-            );
             let full_height = full.height_tendency_m_s(role).unwrap();
             let height_scale = full_height.iter().fold(0.0_f64, |maximum, value| {
                 maximum.max(f64::from(value.abs()))
             });
             assert!(height_scale > 0.0);
             for cell in 0..grid.cell_count() {
-                let restored =
-                    f64::from(split.height_tendency_m_s(role).unwrap()[cell]) + thickness[cell];
+                let restored = f64::from(split.height_tendency_m_s(role).unwrap()[cell])
+                    + thickness[layer][cell];
                 assert!(
                     (restored - f64::from(full_height[cell])).abs() <= 1.0e-6 * height_scale,
                     "{role:?} cell {cell} height"

@@ -28,7 +28,7 @@ pub(super) fn connected(
 /// Append interior stations of one minor arc and return their count in the shared batch.
 pub(super) fn add_path(ends: [[f64; 3]; 2], spacing: f64, directions: &mut Vec<[f64; 3]>) -> usize {
     let arc = BedArc::new(ends);
-    if arc.angle == 0.0 {
+    if arc.0.angle == 0.0 {
         return 0;
     }
     let intervals = arc.intervals(spacing);

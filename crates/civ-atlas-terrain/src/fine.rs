@@ -137,6 +137,23 @@ pub struct FineTerrain {
     residual: Vec<f64>,
     priors: Vec<LakePrior>,
 }
+
+/// A bed sampler whose noise scratch is reused across queries on one fixed terrain.
+pub struct FineSurfaceSampler<'terrain> {
+    terrain: &'terrain FineTerrain,
+    scratch: Gullies,
+}
+
+impl FineSurfaceSampler<'_> {
+    /// Returns the bed elevation in metres at `direction`, with the same direction
+    /// and coverage errors as [`FineTerrain::sample_surface`].
+    pub fn bed_elevation_m(&mut self, direction: [f64; 3]) -> Result<f64, TerrainError> {
+        Ok(self
+            .terrain
+            .sample(direction, &mut self.scratch)?
+            .bed_elevation_m)
+    }
+}
 impl FineTerrain {
     /// Locate the source triangle and its barycentric coordinates for a direction.
     ///
@@ -256,6 +273,14 @@ impl FineTerrain {
         direction: [f64; 3],
     ) -> Result<LocatedSurfaceSample, TerrainError> {
         self.sample(direction, &mut self.source.detail.workspace())
+    }
+
+    /// Starts an infallible sampling session for a series of bed-only queries on this terrain.
+    pub fn surface_sampler(&self) -> FineSurfaceSampler<'_> {
+        FineSurfaceSampler {
+            terrain: self,
+            scratch: self.source.detail.workspace(),
+        }
     }
     /// Evaluate a bounded caller batch, reusing mutable noise scratch locally.
     ///
@@ -699,6 +724,16 @@ mod tests {
                     })
                     .expect("reverse");
                 assert_eq!(expected, reverse.into_iter().rev().collect::<Vec<_>>());
+                let mut sampler = fine.surface_sampler();
+                for (&direction, sample) in dirs.iter().zip(&expected).rev() {
+                    assert_eq!(
+                        sampler
+                            .bed_elevation_m(direction)
+                            .expect("reused sampler")
+                            .to_bits(),
+                        sample.bed_elevation_m.to_bits(),
+                    );
+                }
                 let chunks = dirs
                     .chunks(7)
                     .flat_map(|c| fine.sample_surface_batch(c, &|| false).expect("tile"))

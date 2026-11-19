@@ -1,5 +1,5 @@
 use super::rk3::{
-    apply_scalar_endpoint, combine_state, conservative_ocean_layer, copy_scalars, estimate_cfl,
+    apply_scalar_endpoint, combine_state, conservative_ocean_layer, copy_field, estimate_cfl,
     estimate_reference_wave_cfl, ocean_mass_source_heat_j, rk3_step_with, rk3_step_with_first,
     validate_step, ClimateDerivative, ClimateIntegratorDiagnostics, ClimateIntegratorError,
     ClimateStepResult,
@@ -379,9 +379,6 @@ impl<'grid> SplitExplicitRk3Integrator<'grid> {
         // RK stage derivatives. Apply that endpoint once, replace the frozen
         // thermal-pressure contribution with its post-endpoint value, then
         // retain that slow dynamical background through the fast stages.
-        // Explicit drops keep the live owner inventory used by the public
-        // memory report mechanically true.
-        drop(full_derivative);
         drop(fast);
         let mut advanced = state.clone_cancellable(cancellation)?;
         apply_scalar_endpoint(
@@ -435,6 +432,7 @@ impl<'grid> SplitExplicitRk3Integrator<'grid> {
             None
         };
         let first_fast_plus_slow = if state.profile() == ClimateModelProfile::C2LayeredV1 {
+            drop(fast_derivative);
             let mut endpoint_fast = system.evaluate_fast_with_temperature_gradients_validated(
                 &advanced,
                 forcing,
@@ -468,7 +466,6 @@ impl<'grid> SplitExplicitRk3Integrator<'grid> {
         } else {
             fast_derivative.add(&slow, cancellation)?
         };
-        drop(fast_derivative);
         let mut evaluations = 3_u64;
         let mut first_fast_plus_slow = Some(first_fast_plus_slow);
         observer(GlobalCirculationPhase::FastSubstepsStarted);
@@ -528,7 +525,7 @@ impl<'grid> SplitExplicitRk3Integrator<'grid> {
                 substeps,
                 estimate_cfl(self.grid, state, fast_step_seconds, cancellation)?.max(endpoint_cfl),
             ),
-            copy_scalars(full.precipitation_rate_mm_s(), cancellation)?,
+            copy_field(full.precipitation_rate_mm_s(), cancellation)?,
         )
         .with_ocean_mass_source_heat_j(source_heat))
     }
@@ -646,7 +643,7 @@ impl<'grid> SplitExplicitRk3Integrator<'grid> {
         Ok(ClimateStepResult::new(
             advanced,
             ClimateIntegratorDiagnostics::split(evaluations, 1, substeps, maximum_cfl),
-            copy_scalars(full.precipitation_rate_mm_s(), cancellation)?,
+            copy_field(full.precipitation_rate_mm_s(), cancellation)?,
         )
         .with_ocean_mass_source_heat_j(source_heat))
     }
@@ -677,15 +674,8 @@ impl<'grid> SplitExplicitRk3Integrator<'grid> {
         let mut velocities =
             ROLES.map(|role| base.velocity_m_s(role).expect("C2 atmosphere").to_vec());
         let small_step_seconds = stage_seconds / f64::from(small_steps);
-        let mut edge_flux = vec![0.0_f64; grid.edges().len()];
-        let mut thickness_tendency = vec![0.0_f64; grid.cell_count()];
-        let gradients = |heights: &[Vec<f32>; 2], workspace: &mut LayeredTendencyWorkspace| {
-            workspace.atmospheric_height_gradients(
-                &operators,
-                [&heights[0], &heights[1]],
-                cancellation,
-            )
-        };
+        let mut gradients = std::array::from_fn(|_| vec![[0.0_f32; 3]; grid.cell_count()]);
+        let mut upper_sum = vec![[0.0_f64; 3]; grid.cell_count()];
         let velocity_tendencies = ROLES.map(|role| &derivative.layer(role).velocity);
         let height_tendencies = ROLES.map(|role| &derivative.layer(role).height);
         let half_step_seconds = 0.5 * small_step_seconds;
@@ -716,34 +706,41 @@ impl<'grid> SplitExplicitRk3Integrator<'grid> {
                 }
             }
         };
-        kick(&mut velocities, &gradients(&heights, workspace)?, false);
+        workspace.atmospheric_height_gradients_into(
+            &operators,
+            [&heights[0], &heights[1]],
+            &mut gradients,
+            &mut upper_sum,
+            cancellation,
+        )?;
+        kick(&mut velocities, &gradients, false);
         for step in 0..small_steps {
             if cancellation.is_cancelled() {
                 return Err(ClimateIntegratorError::Cancelled);
             }
+            let thickness_tendencies =
+                waves.thickness_tendency(grid, [&velocities[0], &velocities[1]], workspace);
             for (layer, height) in heights.iter_mut().enumerate() {
-                waves.thickness_tendency_into(
-                    grid,
-                    layer,
-                    &velocities[layer],
-                    workspace.open_edges(),
-                    (&mut edge_flux, &mut thickness_tendency),
-                );
                 let rest = height_tendencies[layer];
-                for (cell, height) in height.iter_mut().enumerate() {
-                    let value = f64::from(*height)
-                        + small_step_seconds * (f64::from(rest[cell]) + thickness_tendency[cell]);
+                for ((height, &rest), &thickness) in
+                    height.iter_mut().zip(rest).zip(thickness_tendencies[layer])
+                {
+                    let value =
+                        f64::from(*height) + small_step_seconds * (f64::from(rest) + thickness);
                     if !value.is_finite() {
                         return Err(ClimateIntegratorError::LinearSolveBreakdown);
                     }
                     *height = value as f32;
                 }
             }
-            kick(
-                &mut velocities,
-                &gradients(&heights, workspace)?,
-                step + 1 < small_steps,
-            );
+            workspace.atmospheric_height_gradients_into(
+                &operators,
+                [&heights[0], &heights[1]],
+                &mut gradients,
+                &mut upper_sum,
+                cancellation,
+            )?;
+            kick(&mut velocities, &gradients, step + 1 < small_steps);
         }
         let mut result = combine_state(grid, base, &[(stage_seconds, derivative)], cancellation)?;
         for (layer, role) in ROLES.iter().enumerate() {

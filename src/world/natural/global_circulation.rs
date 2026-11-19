@@ -1166,7 +1166,7 @@ pub fn large_scale_condensation_kg_m2_s(
     let latent_heating_mass_ratio = moisture_column_mass_kg_m2 / dry_column_mass_kg_m2;
     let humidity = specific_humidity_kg_kg.max(0.0);
     let saturation = saturation_specific_humidity_kg_kg(temperature_c);
-    let (saturation_adjusted_humidity, saturation_adjusted_temperature) = if humidity > saturation {
+    let (saturation_adjusted_humidity, adjusted_saturation) = if humidity > saturation {
         let adjusted = solve_moist_enthalpy_humidity_endpoint(
             humidity,
             temperature_c,
@@ -1177,20 +1177,19 @@ pub fn large_scale_condensation_kg_m2_s(
         );
         (
             adjusted,
-            moist_enthalpy_temperature_c(
+            saturation_specific_humidity_kg_kg(moist_enthalpy_temperature_c(
                 humidity,
                 temperature_c,
                 adjusted,
                 latent_heating_mass_ratio,
-            ),
+            )),
         )
     } else {
-        (humidity, temperature_c)
+        (humidity, saturation)
     };
     let cloudy_excess = (saturation_adjusted_humidity
-        - P4_LARGE_SCALE_CONDENSATION_RELATIVE_HUMIDITY
-            * saturation_specific_humidity_kg_kg(saturation_adjusted_temperature))
-    .max(0.0);
+        - P4_LARGE_SCALE_CONDENSATION_RELATIVE_HUMIDITY * adjusted_saturation)
+        .max(0.0);
     if cloudy_excess == 0.0 {
         return 0.0;
     }

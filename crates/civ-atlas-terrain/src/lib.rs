@@ -17,7 +17,8 @@ mod river_geometry;
 mod shoreline;
 mod valleys;
 pub use fine::{
-    FineScale, FineTerrain, LakePrior, LocatedSurfaceSample, SurfaceSample, FINE_TERRAIN_VERSION,
+    FineScale, FineSurfaceSampler, FineTerrain, LakePrior, LocatedSurfaceSample, SurfaceSample,
+    FINE_TERRAIN_VERSION,
 };
 #[cfg(test)]
 #[allow(dead_code)]

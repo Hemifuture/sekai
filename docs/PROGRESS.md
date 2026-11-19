@@ -1,5 +1,61 @@
 # Sekai 项目进度
 
+## 2026-11-18 非主分支研究收口
+
+核对基线 `0ad6a2a`。清理前有五条远端研究分支、一个本地工作树，GitHub 没有开放的 Issue 或 PR。
+五条研究分支已从远端删除。复查确认远端保留 `main` 和承载 Web 部署的 `gh-pages`，研究提交由下方完整备份保存。
+
+- **`g4-stage0-1a` `1204bef`，阶段 1a 不采纳。** 阶段 0 保存了 ETOPO1、零模型和临时形状指标。
+  阶段 1a 消除了待提交动作造成的裂谷跳过，V5 的语料、关系、物质账本和确定性门通过。
+  V4 海岸带门失败，陆比容差的两个失败来自同一世界；P2 最佳耗时增加约 8%（Draft）和 13%
+  （Standard），对照涉及不同演化轨迹。Atlas 采用另一路地形，旧 Formation 的裂谷调度仍沿用主线实现。
+  归档证据见 `2026-10-08-g4-continental-geometry-physics-design.md` 的 R3–R4。
+  [Atlas 采用决定](superpowers/specs/2026-11-01-civ-atlas-terrain-adoption-design.md)
+- **`p2-boundary-noise-spec` `0617bdf`，水平集候选不采纳。** 刚体额外漂移从 0.33–0.43 格降到
+  0.020–0.068 格，但低分辨率 V5 出现陆壳再平衡剩余量，Archipelago 的群岛数量门也未过。
+  标准档的刚体陆块变化和解析真值一致，说明原有门的适用边界。主线 `2090696` 已修同板厚度插值，
+  构造格元的类型仍按覆盖赢家归属。薄陆缘的输运和拉伸账本仍是旧路线的限制。
+  归档证据见 `2026-10-26-p2-resample-boundary-noise-design.md` 的 R2。
+- **`lod1-lake-r4` `3668711`，Formation 采用 R3，R4–R7 保留研究结论。** `c0463b9` 已按内容移植
+  R3，湖域实现与研究提交 `5fd1429` 逐字节一致。R4 排除泄漏堤岸后，湖 55 面积改善但仍呈单格
+  六边形；R5 消掉格内前沿后仍出现湿面积过大。R6 证实换场后直接沿用旧水位可把湖接到海。
+  R7 的三个实景都出现旧汇水域以外的湿面积。后续 `f4c64f5` 核验了首个可达根、单片 P1 源项和
+  地形对最终湖位的依赖。实际源片分割、无溢流时的跨湖来水重算、全局年度闭合及 UI 接入仍缺证据。
+  Atlas 按上游初始湖位和现有逐月流率发布，实际按月更新库存和水位另有范围决定。
+  归档证据见 `2026-10-30-lake-p5-t1-ui-r7-design.md`。
+  [Formation R3](superpowers/specs/2026-10-25-lod1-fine-geometry-coherence-design.md) · [Atlas 真值 R1–R3](superpowers/specs/2026-11-03-world-truth-scope-design.md)
+- **`a10-impl` `a22e624`，保留 C2，A10 候选不接入生产。** A9 工作域、校验去重和预热已由
+  `33b0ed4` 纳入主线。R5 冻结了降阶原型、Budyko 蒸散与 `P−E` 产流方向。R6 的收敛改进未使陆地
+  蒸散/降水比达标，R7 两种对照均未过质量门。R8 量得固定流的潜热辐合差，仍缺共享水汽求解的因果证据。
+  后续 `199d9cb` 实测标量海柱顺序月扫需 1,728 次更新，直接周期对照需 24 次。另一夹具中，线性
+  求解零迭代接受的真实行残差约为 `1.00e-6 W/m²`，一次修正后约为 `1.07e-11 W/m²`。这两项确定了
+  月扫成本和停止准则的局限。二维能水输送、压力适用域、周期误差预算和完整世界质量仍未闭合。
+  旧 LOD-2 草案依赖 A10 发布字段，细化的适用域按现行单层真值规则重新界定。
+  归档证据见 `2026-10-25-a10-reduced-order-climate-design.md` 的 R5–R8 和
+  `2026-10-30-a10-coupled-moist-static-energy-design.md`。[单层真值规则](superpowers/specs/2026-11-03-world-truth-scope-design.md)
+- **`a4-task2-sea-ice-experiment` `ba5ebdf`，海冰先验与扩散 EBM 候选不采纳。** 海冰耦合使旧夹具
+  的顶层净辐射越门。扩散 EBM 在旧辐射先验下重复计入经向热输送，消去了海冰并使热带偏冷。
+  `6fc0062` 已采用冰线诊断，`51a9b36` 修正冰线对开阔海洋反照率的取值，`883cc22` 采用混合层焓法
+  表达相变。冰反照率、隔热和蒸发反馈仍在该近似之外。
+  [A4 §4](superpowers/specs/2026-09-03-p4-water-heat-correction-design.md) · [焓法 §7.62](superpowers/specs/2026-09-03-p4-water-cycle-and-tropics-design.md)
+
+本轮重跑主线海冰的两个 Release 契约、Formation Draft/42 湖岸门禁和 Atlas Draft/42 发布及库存探针。
+Formation 的 G1–G4 断言通过，L6 共 88 片湖水，逐湖中位数仍为 2，原 G1 中位目标待单独裁定。
+Atlas 的指纹与 C2 修复记录一致，发布和库存校验通过，报出 13 个来源湖，其中 3 个低于求积分辨率。
+细湖岸仍受来源三角形判定限制，旧路线的个别河口仍缺单段证据。Atlas High/42 的中纬西风和背风雨影建议、
+秒级首帧目标及用户本人 UI 验收仍开放。
+[Atlas 真值 R1](superpowers/specs/2026-11-03-world-truth-scope-design.md) · [C2 验证记录](superpowers/measurements/2026-11-18-c2-climate-advisories.md)
+
+从归档提交导出源码，离线串行重编 Release 并复跑受控核。`199d9cb` 的 `coupled::periodic::`
+通过两项，`f4c64f5` 的 `barrier_probe` 通过五项。原始输出在
+`D:/hemifuture-probes/sekai-research-close-20261118-225317/`。G4、P2 的采纳判断沿用原分支对照。
+
+本地完整备份 `D:/hemifuture/_worktree-backups/sekai-20261118-222142/sekai-before-cleanup.bundle`
+已通过 `git bundle verify`，包括五个远端快照及 `199d9cb` 和 `f4c64f5`。用 `git bundle list-heads`
+查找原引用，再用 `git fetch <备份文件> <原引用>` 取回对应提交。上列归档规格在各提交的
+`docs/superpowers/specs/`。两个更新提交的证据分别是 `docs/superpowers/plans/` 下的
+`2026-10-31-a10-r9-periodic-evidence.md` 和 `2026-10-31-lake-r7-controlled-evidence.md`。
+
 ## 2026-11-18 Atlas 海岸连通（模型 5）
 
 种子 27276201 有一段长 55.5 km 的海湾被来源三角形的公共边截断。模型 5 根据实际床高
@@ -63,9 +119,7 @@ WASM 编译和 Trunk 产物不代表浏览器内存或线程路径验证。用�
 详见 [接入规格](superpowers/specs/2026-11-01-civ-atlas-terrain-adoption-design.md) 与
 [配方兼容说明](atlas-recipe-compatibility.md)。下文保留此前整合候选历史。
 
-更新时间：2026-11-01。本页顶部描述本地整合候选；下方早期记录仅作历史。
-
-## 当前可运行候选
+## 2026-11-01 整合候选（历史记录）
 
 主目录使用 `integration/sekai-current`，已经汇合海岸 UI 修复、A9/校验去重/预热、
 Phase A 作者配方闭环和站点气候导出。本轮未推送远端；本地 `main` 尚未因这些候选前移。
@@ -82,7 +136,7 @@ Phase A 作者配方闭环和站点气候导出。本轮未推送远端；本地
 - 当前发布世界的站点取样/月表/足迹/导出；旧世界缓存随发布或清空项目失效。
 - 气候未满足的建议范围在 UI 摘要中可见，读取生产质量报告，不另造阈值。
 
-## 仍未完成，不可称作整体交付
+### 当时尚待收尾的事项
 
 - **气候质量与扩档**：程序化海岸仍仅草稿实验准入。最终整合场景的预算和身份通过，
   风跳变及季节相位仍有建议包络失败。旧工作域的标准/高档私有候选不能直接变成
@@ -96,7 +150,7 @@ Phase A 作者配方闭环和站点气候导出。本轮未推送远端；本地
 - **验收与时延**：原生/ Web 构建不等于用户操作验收，时延目标未宣称达成；
   完整土壤、生态、魔法、社会、历史系统也未由本轮实现。
 
-## 工作区与恢复
+### 当时的工作区与恢复
 
 活动目录只保留主目录及 `.worktrees/a10-impl`、`.worktrees/lod1-lake-r4`。
 已整合分支的副本与重复引用已清理；G4/P2仅收起工作区，研究分支未丢弃。
@@ -104,7 +158,7 @@ Phase A 作者配方闭环和站点气候导出。本轮未推送远端；本地
 `D:/hemifuture/sekai-backup-20261101-final/`，恢复方法见其 README。
 原代理均已停止，不存在“仍在后台完成全部研究”的承诺。
 
-## 验证与启动
+### 当时的验证与启动
 
 验证命令、失败/超时、续跑范围和身份基线说明以
 [整合验证记录](superpowers/plans/2026-11-01-integration-validation.md) 为准。

@@ -110,24 +110,23 @@ impl<'grid> CirculationOperators<'grid> {
         )
     }
 
-    /// Evaluates the two atmospheric height gradients on the same edge walk.
-    /// Both fields keep their original accumulation order and transient rounding.
-    pub(crate) fn transient_gradient_pair_cancellable(
+    /// Evaluates both atmospheric height gradients on the open edges, keeping
+    /// their accumulation order and transient rounding. The caller owns `output`
+    /// and the upper-layer sum; invalid fields, workspaces and cancellation return errors.
+    pub(crate) fn transient_gradient_pair_into_cancellable(
         &self,
         fields: [&[f32]; 2],
-        edge_permeability: &[f32],
+        output: &mut [Vec<[f32; 3]>; 2],
+        upper_sum: &mut [[f64; 3]],
         workspace: &mut SecondOrderTransportWorkspace,
         cancellation: &BuildCancellation,
-    ) -> Result<[Vec<[f32; 3]>; 2], CirculationOperatorError> {
+    ) -> Result<(), CirculationOperatorError> {
         check_operator_cancelled(Some(cancellation))?;
         for field in fields {
             validate_scalar_field("scalar", field, self.grid.cell_count())?;
         }
-        validate_permeability(edge_permeability, self.grid.edges().len())?;
         workspace.validate_for_grid(self.grid)?;
-        let mut upper_sum = vec![[0.0_f64; 3]; self.grid.cell_count()];
-        let mut result = std::array::from_fn(|_| vec![[0.0_f32; 3]; self.grid.cell_count()]);
-        let [lower, upper] = &mut result;
+        let [lower, upper] = output;
         self.gradient_f32_into_validated_impl(
             [
                 GradientField {
@@ -137,15 +136,14 @@ impl<'grid> CirculationOperators<'grid> {
                 },
                 GradientField {
                     scalars: fields[1],
-                    sum: &mut upper_sum,
+                    sum: upper_sum,
                     output: upper,
                 },
             ],
-            Some(edge_permeability),
+            None,
             Some(cancellation),
             TangentRounding::Transient,
-        )?;
-        Ok(result)
+        )
     }
 
     fn gradient_impl(
@@ -1641,6 +1639,12 @@ impl SecondOrderTransportWorkspace {
         }
     }
 
+    /// Borrows the two edge arrays after layer reconstruction has finished;
+    /// the split gravity-wave stage overwrites them with its two layer fluxes.
+    pub(crate) fn split_flux_scratch(&mut self) -> [&mut [f64]; 2] {
+        [&mut self.edge_volume_flux_m2_s, &mut self.edge_face_value]
+    }
+
     /// Capacity fingerprint used by tests and diagnostics to prove reuse.
     pub fn allocation_signature(&self) -> [usize; 12] {
         [
@@ -2687,10 +2691,14 @@ mod tests {
         let second_scalar: Vec<_> = velocity.iter().map(|value| value[0]).collect();
         let fields = [scalar.as_slice(), second_scalar.as_slice()];
         let mut workspace = SecondOrderTransportWorkspace::for_grid(&grid);
-        let pair = operators
-            .transient_gradient_pair_cancellable(
+        let mut pair = std::array::from_fn(|_| vec![[f32::NAN; 3]; grid.cell_count()]);
+        let mut upper_sum = vec![[f64::NAN; 3]; grid.cell_count()];
+        let open = vec![1.0; grid.edges().len()];
+        operators
+            .transient_gradient_pair_into_cancellable(
                 fields,
-                &permeability,
+                &mut pair,
+                &mut upper_sum,
                 &mut workspace,
                 &cancellation,
             )
@@ -2698,11 +2706,7 @@ mod tests {
         assert_eq!(
             pair,
             fields.map(|field| operators
-                .transient_gradient_with_permeability_cancellable(
-                    field,
-                    &permeability,
-                    &cancellation
-                )
+                .transient_gradient_with_permeability_cancellable(field, &open, &cancellation)
                 .unwrap())
         );
 

@@ -10,21 +10,10 @@ use rustc_hash::FxHashMap;
 use super::super::{check_cancelled, AtlasGenerationError};
 use super::ports::{add_path, submerged_path};
 use super::support::{edge_key, Mesh};
-use super::vertex_beds;
+use super::{leaf_diameter, vertex_beds};
 use crate::engine::BuildCancellation;
 use crate::world::natural::atlas_terrain::ATLAS_COAST_PARENT_RASTER_INTERVALS;
-use crate::world::spatial::{add, central_angle, UnitVector3};
-
-fn unit([x, y, z]: [f64; 3]) -> UnitVector3 {
-    UnitVector3::new(x, y, z).expect("validated source face lies in an open hemisphere")
-}
-
-fn diameter(p: [[f64; 3]; 3]) -> f64 {
-    let [a, b, c] = p.map(unit);
-    central_angle(a, b)
-        .max(central_angle(b, c))
-        .max(central_angle(c, a))
-}
+use crate::world::spatial::add;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Perimeter {
@@ -338,10 +327,7 @@ pub(super) fn adapt(
         let mut next = Vec::new();
         for node in pending.drain(..) {
             check_cancelled(cancel)?;
-            let span = diameter(
-                mesh.node_vertices(node)
-                    .map(|v| mesh.directions[v as usize]),
-            );
+            let span = leaf_diameter(mesh, node);
             if span > parent_step {
                 next.extend(mesh.split(node)?);
             } else if span > native {

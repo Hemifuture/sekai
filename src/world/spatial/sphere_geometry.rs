@@ -12,7 +12,7 @@ impl UnitVector3 {
             return Err(SphereGeometryError::NonFiniteComponent);
         }
 
-        normalize_canonical([x, y, z])
+        normalize_finite([x, y, z])
             .map(Self)
             .ok_or(SphereGeometryError::ZeroLengthVector)
     }
@@ -185,75 +185,7 @@ pub(crate) fn norm(vector: [f64; 3]) -> f64 {
     dot(vector, vector).sqrt()
 }
 
-#[derive(Debug, Clone, Copy)]
-enum NormalizationPolicy {
-    Canonical,
-    DerivedLegacyCompatible,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct NormalizationEvaluation {
-    vector: [f64; 3],
-    largest_component: f64,
-    direct_normalized: [f64; 3],
-    direct_intermediates_are_safe: bool,
-}
-
-impl NormalizationEvaluation {
-    fn new(vector: [f64; 3]) -> Option<Self> {
-        if vector.iter().any(|component| !component.is_finite()) {
-            return None;
-        }
-        let largest_component = vector
-            .iter()
-            .map(|component| component.abs())
-            .fold(0.0, f64::max);
-        if largest_component == 0.0 {
-            return None;
-        }
-
-        let squared_components = vector.map(|component| component * component);
-        let squared_length = dot(vector, vector);
-        let length = norm(vector);
-        let reciprocal_length = length.recip();
-        let direct_normalized = scale(vector, reciprocal_length);
-        let direct_intermediates_are_safe = squared_components.into_iter().all(zero_or_normal)
-            && squared_length.is_normal()
-            && length.is_normal()
-            && reciprocal_length.is_normal()
-            && direct_normalized.into_iter().all(zero_or_normal);
-        Some(Self {
-            vector,
-            largest_component,
-            direct_normalized,
-            direct_intermediates_are_safe,
-        })
-    }
-
-    fn scale_safe_normalized(self) -> [f64; 3] {
-        let magnitude = scale_safe_magnitude(self.vector)
-            .expect("normalization evaluation already rejected the zero vector");
-        [
-            (self.vector[0] / self.largest_component) / magnitude.scaled_length,
-            (self.vector[1] / self.largest_component) / magnitude.scaled_length,
-            (self.vector[2] / self.largest_component) / magnitude.scaled_length,
-        ]
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-struct ScaleSafeMagnitude {
-    scale: f64,
-    scaled_length: f64,
-}
-
-impl ScaleSafeMagnitude {
-    fn value(self) -> f64 {
-        self.scale * self.scaled_length
-    }
-}
-
-fn scale_safe_magnitude(vector: [f64; 3]) -> Option<ScaleSafeMagnitude> {
+fn scale_to_max(vector: [f64; 3]) -> Option<([f64; 3], f64)> {
     let largest_component = vector
         .iter()
         .map(|component| component.abs())
@@ -261,37 +193,48 @@ fn scale_safe_magnitude(vector: [f64; 3]) -> Option<ScaleSafeMagnitude> {
     if largest_component == 0.0 {
         return None;
     }
-    let scaled = vector.map(|component| component / largest_component);
-    Some(ScaleSafeMagnitude {
-        scale: largest_component,
-        scaled_length: scaled[0].hypot(scaled[1]).hypot(scaled[2]),
-    })
+    Some((
+        vector.map(|component| component / largest_component),
+        largest_component,
+    ))
 }
 
-fn normalize_with_policy(vector: [f64; 3], policy: NormalizationPolicy) -> Option<[f64; 3]> {
-    let evaluation = NormalizationEvaluation::new(vector)?;
-    Some(match policy {
-        NormalizationPolicy::Canonical => evaluation.scale_safe_normalized(),
-        NormalizationPolicy::DerivedLegacyCompatible
-            if evaluation.direct_intermediates_are_safe =>
-        {
-            evaluation.direct_normalized
-        }
-        NormalizationPolicy::DerivedLegacyCompatible => evaluation.scale_safe_normalized(),
-    })
+fn chained_hypot([first, second, third]: [f64; 3]) -> f64 {
+    first.hypot(second).hypot(third)
 }
 
 /// Applies the canonical public unit-vector contract: scale first, then use
 /// chained hypot so finite magnitudes share one overflow-safe representation.
-pub(crate) fn normalize_canonical(vector: [f64; 3]) -> Option<[f64; 3]> {
-    normalize_with_policy(vector, NormalizationPolicy::Canonical)
+fn normalize_finite(vector: [f64; 3]) -> Option<[f64; 3]> {
+    let (scaled, _) = scale_to_max(vector)?;
+    let length = chained_hypot(scaled);
+    Some(scaled.map(|component| component / length))
 }
 
 /// Preserves derived cubed-sphere bit compatibility by using the historical
 /// dot/sqrt/reciprocal/multiply order whenever every intermediate is normal or
 /// exact zero. Unsafe direct arithmetic uses the same canonical scaled fallback.
 pub(crate) fn normalize_legacy_compatible(vector: [f64; 3]) -> Option<[f64; 3]> {
-    normalize_with_policy(vector, NormalizationPolicy::DerivedLegacyCompatible)
+    if vector.iter().any(|component| !component.is_finite()) {
+        return None;
+    }
+    let squared_length = dot(vector, vector);
+    let length = squared_length.sqrt();
+    let reciprocal_length = length.recip();
+    let direct = scale(vector, reciprocal_length);
+    if vector
+        .map(|component| component * component)
+        .into_iter()
+        .all(zero_or_normal)
+        && squared_length.is_normal()
+        && length.is_normal()
+        && reciprocal_length.is_normal()
+        && direct.into_iter().all(zero_or_normal)
+    {
+        Some(direct)
+    } else {
+        normalize_finite(vector)
+    }
 }
 
 fn zero_or_normal(value: f64) -> bool {
@@ -316,9 +259,8 @@ pub(crate) fn central_angle_raw(a: [f64; 3], b: [f64; 3]) -> f64 {
     } else {
         add(b, a)
     };
-    let robust_sine = scale_safe_magnitude(cross(a, stable_delta))
-        .map(ScaleSafeMagnitude::value)
-        .unwrap_or(0.0);
+    let robust_sine = scale_to_max(cross(a, stable_delta))
+        .map_or(0.0, |(scaled, scale)| scale * chained_hypot(scaled));
     robust_sine.atan2(cosine.clamp(-1.0, 1.0))
 }
 

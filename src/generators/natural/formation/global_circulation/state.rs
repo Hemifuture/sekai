@@ -33,6 +33,7 @@ pub(crate) const UPPER_ATMOSPHERE_EQUILIBRIUM_OFFSET_C: f32 = 12.0;
 pub(crate) const THERMOCLINE_EQUILIBRIUM_OFFSET_C: f32 = 8.0;
 pub(crate) const DEEP_OCEAN_EQUILIBRIUM_OFFSET_C: f32 = 12.0;
 pub(crate) const UPPER_SPECIFIC_HUMIDITY_INITIAL_FRACTION: f32 = 0.35;
+const STATE_POLL_CELLS: usize = 256;
 
 #[derive(Debug, Clone, PartialEq)]
 struct ActiveLayerState {
@@ -66,9 +67,9 @@ impl LayeredClimateState {
             active_layers.push(ActiveLayerState {
                 role: layer.role,
                 reference_thickness_m: layer.reference_thickness_m,
-                height_anomaly_m: copy_scalars_cancellable(&layer.height_anomaly_m, cancellation)?,
-                velocity_m_s: copy_vectors_cancellable(&layer.velocity_m_s, cancellation)?,
-                temperature_c: copy_scalars_cancellable(&layer.temperature_c, cancellation)?,
+                height_anomaly_m: copy_field_cancellable(&layer.height_anomaly_m, cancellation)?,
+                velocity_m_s: copy_field_cancellable(&layer.velocity_m_s, cancellation)?,
+                temperature_c: copy_field_cancellable(&layer.temperature_c, cancellation)?,
             });
         }
         let state = Self {
@@ -76,16 +77,16 @@ impl LayeredClimateState {
             grid_fingerprint: self.grid_fingerprint,
             cell_count: self.cell_count,
             active_layers,
-            specific_humidity: copy_scalars_cancellable(&self.specific_humidity, cancellation)?,
+            specific_humidity: copy_field_cancellable(&self.specific_humidity, cancellation)?,
             upper_specific_humidity: self
                 .upper_specific_humidity
                 .as_deref()
-                .map(|values| copy_scalars_cancellable(values, cancellation))
+                .map(|values| copy_field_cancellable(values, cancellation))
                 .transpose()?,
             deep_ocean_temperature_c: self
                 .deep_ocean_temperature_c
                 .as_deref()
-                .map(|values| copy_scalars_cancellable(values, cancellation))
+                .map(|values| copy_field_cancellable(values, cancellation))
                 .transpose()?,
         };
         check_state_cancelled(Some(cancellation))?;
@@ -691,26 +692,14 @@ pub(super) fn role_reference_temperature_c(
     }
 }
 
-fn copy_scalars_cancellable(
-    values: &[f32],
+fn copy_field_cancellable<T: Copy>(
+    values: &[T],
     cancellation: &BuildCancellation,
-) -> Result<Vec<f32>, LayeredStateError> {
+) -> Result<Vec<T>, LayeredStateError> {
     let mut copy = Vec::with_capacity(values.len());
-    for (index, value) in values.iter().copied().enumerate() {
-        poll_state_cancelled(index, Some(cancellation))?;
-        copy.push(value);
-    }
-    Ok(copy)
-}
-
-fn copy_vectors_cancellable(
-    values: &[[f32; 3]],
-    cancellation: &BuildCancellation,
-) -> Result<Vec<[f32; 3]>, LayeredStateError> {
-    let mut copy = Vec::with_capacity(values.len());
-    for (index, value) in values.iter().copied().enumerate() {
-        poll_state_cancelled(index, Some(cancellation))?;
-        copy.push(value);
+    for chunk in values.chunks(STATE_POLL_CELLS) {
+        check_state_cancelled(Some(cancellation))?;
+        copy.extend_from_slice(chunk);
     }
     Ok(copy)
 }
@@ -719,7 +708,7 @@ fn poll_state_cancelled(
     index: usize,
     cancellation: Option<&BuildCancellation>,
 ) -> Result<(), LayeredStateError> {
-    if index % 256 == 0 {
+    if index % STATE_POLL_CELLS == 0 {
         check_state_cancelled(cancellation)?;
     }
     Ok(())

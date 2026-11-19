@@ -6,8 +6,9 @@ use super::project::{
 };
 use super::{
     ClimateIntegratorError, ClimateProjectionError, ClimateStepResult, GlobalClimateForcing,
-    LayeredClimateState, LayeredStateError, LayeredTendencyError, LayeredTendencySystem,
-    LayeredTendencyWorkspace, SplitExplicitRk3Integrator, SELECTED_PRODUCTION_INTEGRATOR,
+    LayeredClimateState, LayeredClimateTendency, LayeredStateError, LayeredTendencyError,
+    LayeredTendencySystem, LayeredTendencyWorkspace, SplitExplicitRk3Integrator,
+    SELECTED_PRODUCTION_INTEGRATOR,
 };
 use crate::engine::BuildCancellation;
 use crate::generators::natural::circulation::{
@@ -308,61 +309,29 @@ impl GlobalCirculationGenerator {
         let mut formation_cycles = 0_u16;
         let mut guess = MechanicalGuessOutcome::OwnFas;
         let mut start_correction = None;
-        #[cfg(not(target_arch = "wasm32"))]
-        let parallel_entry = profile == ClimateModelProfile::C2LayeredV1
-            && grid.face_resolution()
-                >= crate::world::natural::NaturalQualityProfile::Draft.climate_face_resolution();
-        #[cfg(all(test, not(target_arch = "wasm32")))]
-        let parallel_entry = parallel_entry && !offline::is_recording();
+        let parallel_entry = parallel_layer_evaluation(profile, &grid);
         for cycle in 0..maximum_formation_cycles {
+            let cycle_timer = trace.map(|_| crate::engine::StageTimer::now());
             let mut cycle_budgets = BudgetAccumulator::new(&grid, &layout, &state, cancellation)?;
             let mut full_workspace = LayeredTendencyWorkspace::for_grid(&grid);
             let mut fast_workspace = LayeredTendencyWorkspace::for_grid(&grid);
             for month in 0..CLIMATE_MONTH_COUNT {
                 for slow_step in 0..slow_step_count {
                     check_cancelled(cancellation)?;
-                    let before = state
-                        .clone_cancellable(cancellation)
-                        .map_err(map_state_error)?;
+                    let before = &state;
                     observer(GlobalCirculationPhase::TransportStarted);
                     check_cancelled(cancellation)?;
-                    let mut evaluate_full = || {
-                        tendency_system.evaluate_with_workspace_for_step(
-                            &before,
-                            planet,
-                            forcing.ocean_edge_permeability(),
-                            month,
-                            slow_step_seconds,
-                            cancellation,
-                            &mut full_workspace,
-                        )
-                    };
-                    // Both tendencies use the same unmodified state. Only the
-                    // subsequent overturning correction needs the full result.
-                    #[cfg(not(target_arch = "wasm32"))]
-                    let (declared, initial_fast) = if parallel_entry {
-                        let (full, fast) = rayon::join(evaluate_full, || {
-                            tendency_system.evaluate_fast_with_workspace_validated(
-                                &before,
-                                planet,
-                                forcing.ocean_edge_permeability(),
-                                cancellation,
-                                &mut fast_workspace,
-                            )
-                        });
-                        (full?, Some(fast?))
-                    } else {
-                        (evaluate_full()?, None)
-                    };
-                    #[cfg(target_arch = "wasm32")]
-                    let (declared, initial_fast) = (evaluate_full()?, None);
+                    let (declared, initial_fast) = evaluate_slow_step(
+                        &tendency_system,
+                        (before, planet, forcing.ocean_edge_permeability()),
+                        (month, slow_step_seconds, parallel_entry),
+                        (&mut full_workspace, &mut fast_workspace),
+                        cancellation,
+                    )?;
                     observer(GlobalCirculationPhase::TransportCompleted);
-                    #[cfg(not(target_arch = "wasm32"))]
                     let independent_layers = parallel_entry.then_some(&mut full_workspace);
-                    #[cfg(target_arch = "wasm32")]
-                    let independent_layers = None;
                     let result = integrator.advance_with_declared_tendency_and_phase_observer(
-                        &before,
+                        before,
                         (planet, forcing.ocean_edge_permeability()),
                         slow_step_seconds,
                         (&declared, initial_fast),
@@ -376,7 +345,7 @@ impl GlobalCirculationGenerator {
                     cycle_budgets.record(
                         &grid,
                         &layout,
-                        &before,
+                        before,
                         &result,
                         &declared,
                         slow_step_seconds,
@@ -418,11 +387,12 @@ impl GlobalCirculationGenerator {
             final_cycle_budget = work.final_cycle_budget(&grid, forcing, cancellation)?;
             let hard_closures_pass = final_cycle_budget.hard_closures_pass();
             final_budgets = Some(cycle_budgets);
-            if let Some(label) = trace {
+            if let (Some(label), Some(cycle_timer)) = (trace, cycle_timer) {
                 eprintln!(
-                    "[p4 {label}] cycle {formation_cycles} residual {residual:.6} E {:.4} P {:.4} mm/day",
+                    "[p4 {label}] cycle {formation_cycles} residual {residual:.6} E {:.4} P {:.4} mm/day elapsed_ms={}",
                     final_cycle_budget.evaporation_global_mean_mm_day,
                     final_cycle_budget.precipitation_global_mean_mm_day,
+                    cycle_timer.elapsed().as_millis(),
                 );
             }
             // Publish only after the private initial guess has run a coupled cycle.
@@ -468,6 +438,7 @@ impl GlobalCirculationGenerator {
                         }
                     }
                     _ => {
+                        let guess_timer = trace.map(|_| crate::engine::StageTimer::now());
                         let accepted = initialize_atmosphere_mechanics(
                             context,
                             forcing,
@@ -475,6 +446,13 @@ impl GlobalCirculationGenerator {
                             &mut state,
                             cancellation,
                         )?;
+                        if let (Some(label), Some(guess_timer)) = (trace, guess_timer) {
+                            eprintln!(
+                                "[p4 {label}] mechanical guess accepted={} elapsed_ms={}",
+                                accepted.is_some(),
+                                guess_timer.elapsed().as_millis()
+                            );
+                        }
                         #[cfg(test)]
                         offline::record(|capture| {
                             capture.fas_correction = accepted.clone();
@@ -694,7 +672,15 @@ fn initialize_atmosphere_mechanics(
     let mut fine_image = state
         .clone_cancellable(cancellation)
         .map_err(map_state_error)?;
-    advance_mechanical_cycle(&fine_context, &mut fine_image, cancellation)?;
+    advance_mechanical_cycle(
+        &fine_context,
+        &mut fine_image,
+        (
+            &mut LayeredTendencyWorkspace::for_grid(fine_grid),
+            &mut LayeredTendencyWorkspace::for_grid(fine_grid),
+        ),
+        cancellation,
+    )?;
     let fine_image_amounts =
         pack_mechanical_amounts(fine_grid, &fine_image, fine_terrain_floor, cancellation)?;
     drop(fine_image);
@@ -858,7 +844,14 @@ fn initialize_atmosphere_mechanics(
             cancellation,
         )?;
         candidate.enforce_full_land_ocean_velocity(&coarse_planet, cancellation)?;
-        advance_mechanical_cycle(&coarse_context, &mut candidate, cancellation)?;
+        let mut full_workspace = LayeredTendencyWorkspace::for_grid(&coarse_grid);
+        let mut fast_workspace = LayeredTendencyWorkspace::for_grid(&coarse_grid);
+        advance_mechanical_cycle(
+            &coarse_context,
+            &mut candidate,
+            (&mut full_workspace, &mut fast_workspace),
+            cancellation,
+        )?;
         let first_coarse_image =
             pack_mechanical_amounts(&coarse_grid, &candidate, &terrain_floor, cancellation)?;
         // PETSc FAS: Nc(y)=Nc(Rx)-R Nf(x), with N=x-Phi(x).
@@ -872,7 +865,12 @@ fn initialize_atmosphere_mechanics(
             .unwrap_or(coarse_cycles);
         for coarse_cycle in 0..coarse_cycles {
             if coarse_cycle != 0 {
-                advance_mechanical_cycle(&coarse_context, &mut candidate, cancellation)?;
+                advance_mechanical_cycle(
+                    &coarse_context,
+                    &mut candidate,
+                    (&mut full_workspace, &mut fast_workspace),
+                    cancellation,
+                )?;
                 y = pack_mechanical_amounts(
                     &coarse_grid,
                     &candidate,
@@ -892,6 +890,7 @@ fn initialize_atmosphere_mechanics(
             )?;
             candidate.enforce_full_land_ocean_velocity(&coarse_planet, cancellation)?;
         }
+        drop((full_workspace, fast_workspace));
         add_scaled_mechanical_amounts(&mut y, -1.0, &restricted_entry, cancellation)?;
         // Restricted nonlinear correction: the coupled coarse solve supplies
         // only atmospheric H/P to the fine trial. Its ocean state stays local.
@@ -1227,15 +1226,66 @@ struct MechanicalCycleContext<'a, 'grid> {
     deep_temperature: &'a [[f32; CLIMATE_MONTH_COUNT]],
 }
 
+fn parallel_layer_evaluation(profile: ClimateModelProfile, grid: &CubedSphereGrid) -> bool {
+    #[cfg(test)]
+    if offline::is_recording() {
+        return false;
+    }
+    cfg!(not(target_arch = "wasm32"))
+        && profile == ClimateModelProfile::C2LayeredV1
+        && grid.face_resolution()
+            >= crate::world::natural::NaturalQualityProfile::Draft.climate_face_resolution()
+}
+
+fn evaluate_slow_step(
+    tendency: &LayeredTendencySystem<'_>,
+    (state, forcing, ocean_edge_permeability): (&LayeredClimateState, &PlanetForcing, &[f32]),
+    (month, duration_seconds, _parallel): (usize, f64, bool),
+    (full_workspace, _fast_workspace): (
+        &mut LayeredTendencyWorkspace,
+        &mut LayeredTendencyWorkspace,
+    ),
+    cancellation: &BuildCancellation,
+) -> Result<(LayeredClimateTendency, Option<LayeredClimateTendency>), ClimateIntegratorError> {
+    let mut evaluate_full = || {
+        tendency.evaluate_with_workspace_for_step(
+            state,
+            forcing,
+            ocean_edge_permeability,
+            month,
+            duration_seconds,
+            cancellation,
+            full_workspace,
+        )
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    if _parallel {
+        let (full, fast) = rayon::join(evaluate_full, || {
+            tendency.evaluate_fast_with_workspace_validated(
+                state,
+                forcing,
+                ocean_edge_permeability,
+                cancellation,
+                _fast_workspace,
+            )
+        });
+        return Ok((full?, Some(fast?)));
+    }
+    Ok((evaluate_full()?, None))
+}
+
 fn advance_mechanical_cycle(
     context: &MechanicalCycleContext<'_, '_>,
     state: &mut LayeredClimateState,
+    (full_workspace, fast_workspace): (
+        &mut LayeredTendencyWorkspace,
+        &mut LayeredTendencyWorkspace,
+    ),
     cancellation: &BuildCancellation,
 ) -> Result<(), GlobalCirculationGenerationError> {
     let (slow_steps, dt) =
         SplitExplicitRk3Integrator::slow_step_plan(GLOBAL_CIRCULATION_MACRO_STEP_SECONDS);
-    let mut full_workspace = LayeredTendencyWorkspace::for_grid(context.grid);
-    let mut fast_workspace = LayeredTendencyWorkspace::for_grid(context.grid);
+    let parallel_entry = parallel_layer_evaluation(state.profile(), context.grid);
     for month in 0..CLIMATE_MONTH_COUNT {
         let previous = (month + CLIMATE_MONTH_COUNT - 1) % CLIMATE_MONTH_COUNT;
         for _ in 0..slow_steps {
@@ -1289,27 +1339,26 @@ fn advance_mechanical_cycle(
                 }
                 *target = background[previous];
             }
-            let declared = context
-                .integrator
-                .tendency_system()
-                .evaluate_with_workspace_for_step(
-                    state,
-                    context.forcing,
-                    context.ocean_edge_permeability,
-                    month,
-                    dt,
-                    cancellation,
-                    &mut full_workspace,
-                )
-                .map_err(ClimateIntegratorError::from)?;
+            let (declared, initial_fast) = evaluate_slow_step(
+                &context.integrator.tendency_system(),
+                (state, context.forcing, context.ocean_edge_permeability),
+                (month, dt, parallel_entry),
+                (full_workspace, fast_workspace),
+                cancellation,
+            )?;
+            let independent_layers = parallel_entry.then_some(&mut *full_workspace);
             let result = context
                 .integrator
                 .advance_with_declared_tendency_and_phase_observer(
                     state,
                     (context.forcing, context.ocean_edge_permeability),
                     dt,
-                    (&declared, None),
-                    (cancellation, &mut |_| {}, (&mut fast_workspace, None)),
+                    (&declared, initial_fast),
+                    (
+                        cancellation,
+                        &mut |_| {},
+                        (fast_workspace, independent_layers),
+                    ),
                 )?;
             *state = result.into_state();
             state.enforce_full_land_ocean_velocity(context.forcing, cancellation)?;

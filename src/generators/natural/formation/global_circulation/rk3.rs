@@ -16,6 +16,7 @@ pub(super) const FORMATION_TEMPERATURE_SCALE_K: f64 = 30.0;
 pub(super) const FORMATION_ATMOSPHERE_SPEED_SCALE_M_S: f64 = 20.0;
 pub(super) const FORMATION_OCEAN_SPEED_SCALE_M_S: f64 = 2.0;
 pub(super) const FORMATION_SPECIFIC_HUMIDITY_SCALE: f64 = 0.02;
+const INTEGRATOR_POLL_CELLS: usize = 256;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize)]
 pub struct ClimateIntegratorDiagnostics {
@@ -280,7 +281,7 @@ impl<'grid> ExplicitRk3Integrator<'grid> {
             &mut endpoint_workspace,
         )?;
         let mean_precipitation_rate_mm_s =
-            copy_scalars(endpoint.precipitation_rate_mm_s(), cancellation)?;
+            copy_field(endpoint.precipitation_rate_mm_s(), cancellation)?;
         let mut endpoint_derivative =
             ClimateDerivative::from_tendency(state, &endpoint, cancellation)?;
         if state.profile() == ClimateModelProfile::C2LayeredV1 {
@@ -381,10 +382,20 @@ impl ClimateDerivative {
                 .height_tendency_m_s(*role)
                 .expect("active height tendency");
             let values = state.temperature_c(*role).expect("active temperature");
+            let conservative = conservative_ocean_layer(state.profile(), *role);
+            let reference = f64::from(state.reference_thickness_m(*role).expect("active role"));
+            let height = state.height_anomaly_m(*role).expect("active height");
             for cell in 0..state.cell_count() {
                 poll_integrator_cancelled(cell, Some(cancellation))?;
-                let rate = if conservative_ocean_layer(state.profile(), *role) {
-                    ocean_layer_thickness_m(state, *role, cell)? * f64::from(temperature_rate[cell])
+                let rate = if conservative {
+                    let depth = LayeredTendencySystem::validated_fluid_layer_thickness_m(
+                        reference,
+                        height[cell],
+                        0.0,
+                        *role,
+                        cell,
+                    )?;
+                    depth * f64::from(temperature_rate[cell])
                         + f64::from(values[cell]) * f64::from(height_rate[cell])
                 } else {
                     f64::from(temperature_rate[cell])
@@ -393,13 +404,8 @@ impl ClimateDerivative {
             }
             layers.push(LayerDerivative {
                 role: *role,
-                height: copy_scalars(
-                    tendency
-                        .height_tendency_m_s(*role)
-                        .expect("active tendency role"),
-                    cancellation,
-                )?,
-                velocity: copy_vectors(
+                height: copy_field(height_rate, cancellation)?,
+                velocity: copy_field(
                     tendency
                         .velocity_tendency_m_s2(*role)
                         .expect("active tendency role"),
@@ -410,106 +416,82 @@ impl ClimateDerivative {
         }
         Ok(Self {
             layers,
-            humidity: copy_scalars(tendency.specific_humidity_tendency_s_inv(), cancellation)?,
+            humidity: copy_field(tendency.specific_humidity_tendency_s_inv(), cancellation)?,
             upper_humidity: tendency
                 .upper_specific_humidity_tendency_s_inv()
-                .map(|values| copy_scalars(values, cancellation))
+                .map(|values| copy_field(values, cancellation))
                 .transpose()?,
             deep_temperature: tendency
                 .deep_ocean_temperature_tendency_k_s()
-                .map(|values| copy_scalars(values, cancellation))
+                .map(|values| copy_field(values, cancellation))
                 .transpose()?,
         })
     }
 
     pub(crate) fn subtract(
-        &self,
+        self,
         other: &Self,
         cancellation: &BuildCancellation,
     ) -> Result<Self, ClimateIntegratorError> {
-        debug_assert_eq!(self.layers.len(), other.layers.len());
-        let mut layers = Vec::with_capacity(self.layers.len());
-        for (left, right) in self.layers.iter().zip(&other.layers) {
-            layers.push(LayerDerivative {
-                role: left.role,
-                height: combine_scalars(&left.height, &right.height, cancellation, |a, b| a - b)?,
-                velocity: combine_vectors(
-                    &left.velocity,
-                    &right.velocity,
-                    cancellation,
-                    |a, b| a - b,
-                )?,
-                temperature: combine_scalars(
-                    &left.temperature,
-                    &right.temperature,
-                    cancellation,
-                    |a, b| a - b,
-                )?,
-            });
-        }
-        Ok(Self {
-            layers,
-            humidity: combine_scalars(&self.humidity, &other.humidity, cancellation, |a, b| a - b)?,
-            upper_humidity: match (&self.upper_humidity, &other.upper_humidity) {
-                (Some(left), Some(right)) => {
-                    Some(combine_scalars(left, right, cancellation, |a, b| a - b)?)
-                }
-                (None, None) => None,
-                _ => unreachable!("matching profiles have matching upper moisture"),
-            },
-            deep_temperature: match (&self.deep_temperature, &other.deep_temperature) {
-                (Some(left), Some(right)) => {
-                    Some(combine_scalars(left, right, cancellation, |a, b| a - b)?)
-                }
-                (None, None) => None,
-                _ => unreachable!("matching profiles have matching deep reservoirs"),
-            },
-        })
+        self.combine_in_place(
+            other,
+            cancellation,
+            |left, right| left - right,
+            |left, right| left - right,
+        )
     }
 
     pub(crate) fn add(
-        &self,
+        self,
         other: &Self,
         cancellation: &BuildCancellation,
     ) -> Result<Self, ClimateIntegratorError> {
+        self.combine_in_place(
+            other,
+            cancellation,
+            |left, right| left + right,
+            |left, right| left + right,
+        )
+    }
+
+    fn combine_in_place(
+        mut self,
+        other: &Self,
+        cancellation: &BuildCancellation,
+        scalar: impl Fn(f32, f32) -> f32,
+        wide: impl Fn(f64, f64) -> f64,
+    ) -> Result<Self, ClimateIntegratorError> {
         debug_assert_eq!(self.layers.len(), other.layers.len());
-        let mut layers = Vec::with_capacity(self.layers.len());
-        for (left, right) in self.layers.iter().zip(&other.layers) {
-            layers.push(LayerDerivative {
-                role: left.role,
-                height: combine_scalars(&left.height, &right.height, cancellation, |a, b| a + b)?,
-                velocity: combine_vectors(
-                    &left.velocity,
-                    &right.velocity,
-                    cancellation,
-                    |a, b| a + b,
-                )?,
-                temperature: combine_scalars(
-                    &left.temperature,
-                    &right.temperature,
-                    cancellation,
-                    |a, b| a + b,
-                )?,
-            });
+        for (left, right) in self.layers.iter_mut().zip(&other.layers) {
+            debug_assert_eq!(left.role, right.role);
+            combine_elements(&mut left.height, &right.height, cancellation, &scalar)?;
+            combine_elements(
+                &mut left.velocity,
+                &right.velocity,
+                cancellation,
+                |left, right| {
+                    std::array::from_fn(|component| wide(left[component], right[component]))
+                },
+            )?;
+            combine_elements(
+                &mut left.temperature,
+                &right.temperature,
+                cancellation,
+                &wide,
+            )?;
         }
-        Ok(Self {
-            layers,
-            humidity: combine_scalars(&self.humidity, &other.humidity, cancellation, |a, b| a + b)?,
-            upper_humidity: match (&self.upper_humidity, &other.upper_humidity) {
-                (Some(left), Some(right)) => {
-                    Some(combine_scalars(left, right, cancellation, |a, b| a + b)?)
-                }
-                (None, None) => None,
-                _ => unreachable!("matching profiles have matching upper moisture"),
-            },
-            deep_temperature: match (&self.deep_temperature, &other.deep_temperature) {
-                (Some(left), Some(right)) => {
-                    Some(combine_scalars(left, right, cancellation, |a, b| a + b)?)
-                }
-                (None, None) => None,
-                _ => unreachable!("matching profiles have matching deep reservoirs"),
-            },
-        })
+        combine_elements(&mut self.humidity, &other.humidity, cancellation, &scalar)?;
+        for (left, right) in [
+            (&mut self.upper_humidity, &other.upper_humidity),
+            (&mut self.deep_temperature, &other.deep_temperature),
+        ] {
+            match (left, right) {
+                (Some(left), Some(right)) => combine_elements(left, right, cancellation, &scalar)?,
+                (None, None) => {}
+                _ => unreachable!("matching profiles have matching scalar fields"),
+            }
+        }
+        Ok(self)
     }
 
     pub(crate) fn layer(&self, role: ClimateLayerRole) -> &LayerDerivative {
@@ -715,10 +697,10 @@ where
     )
 }
 
-pub(crate) fn combine_state(
+pub(crate) fn combine_state<const TERM_COUNT: usize>(
     grid: &CubedSphereGrid,
     base: &LayeredClimateState,
-    terms: &[(f64, &ClimateDerivative)],
+    terms: &[(f64, &ClimateDerivative); TERM_COUNT],
     cancellation: &BuildCancellation,
 ) -> Result<LayeredClimateState, ClimateIntegratorError> {
     let mut result = base.clone_cancellable(cancellation)?;
@@ -727,6 +709,10 @@ pub(crate) fn combine_state(
         let base_height = base.height_anomaly_m(*role).expect("active role");
         let base_velocity = base.velocity_m_s(*role).expect("active role");
         let base_temperature = base.temperature_c(*role).expect("active role");
+        let reference = f64::from(base.reference_thickness_m(*role).expect("active role"));
+        let conservative = conservative_ocean_layer(base.profile(), *role);
+        let layer_terms =
+            terms.map(|(coefficient, derivative)| (coefficient, derivative.layer(*role)));
         for (index, target) in result
             .height_anomaly_m_mut(*role)
             .expect("active role")
@@ -734,8 +720,8 @@ pub(crate) fn combine_state(
             .enumerate()
         {
             poll_integrator_cancelled(index, Some(cancellation))?;
-            *target = accumulate_scalar(base_height[index], terms, |derivative| {
-                derivative.layer(*role).height[index]
+            *target = accumulate_scalar(base_height[index], &layer_terms, |derivative| {
+                derivative.height[index]
             })?;
         }
         for (index, (target, original)) in result
@@ -748,20 +734,30 @@ pub(crate) fn combine_state(
             poll_integrator_cancelled(index, Some(cancellation))?;
             let mut value = [0.0_f32; 3];
             for component in 0..3 {
-                value[component] = accumulate_scalar(original[component], terms, |derivative| {
-                    derivative.layer(*role).velocity[index][component]
-                })?;
+                value[component] =
+                    accumulate_scalar(original[component], &layer_terms, |derivative| {
+                        derivative.velocity[index][component]
+                    })?;
             }
             *target = operators.project_tangent_cell_validated(index, value);
         }
-        for (index, &base_temperature) in base_temperature.iter().enumerate() {
+        let temperature = result.temperature_c_mut(*role).expect("active role");
+        for (index, (target, &base_temperature)) in
+            temperature.iter_mut().zip(base_temperature).enumerate()
+        {
             poll_integrator_cancelled(index, Some(cancellation))?;
-            let temperature = if conservative_ocean_layer(base.profile(), *role) {
-                let mut depth = ocean_layer_thickness_m(base, *role, index)?;
+            *target = if conservative {
+                let mut depth = LayeredTendencySystem::validated_fluid_layer_thickness_m(
+                    reference,
+                    base_height[index],
+                    0.0,
+                    *role,
+                    index,
+                )?;
                 let mut heat_content = depth * f64::from(base_temperature);
-                for (coefficient, derivative) in terms {
-                    depth += coefficient * f64::from(derivative.layer(*role).height[index]);
-                    heat_content += coefficient * derivative.layer(*role).temperature[index];
+                for (coefficient, derivative) in layer_terms {
+                    depth += coefficient * f64::from(derivative.height[index]);
+                    heat_content += coefficient * derivative.temperature[index];
                 }
                 if !depth.is_finite() || depth <= 0.0 {
                     return Err(LayeredTendencyError::InvalidFluidThickness {
@@ -781,11 +777,10 @@ pub(crate) fn combine_state(
                 }
                 value as f32
             } else {
-                accumulate_scalar(base_temperature, terms, |derivative| {
-                    derivative.layer(*role).temperature[index]
+                accumulate_scalar(base_temperature, &layer_terms, |derivative| {
+                    derivative.temperature[index]
                 })?
             };
-            result.temperature_c_mut(*role).expect("active role")[index] = temperature;
         }
     }
     for (index, target) in result.specific_humidity_mut().iter_mut().enumerate() {
@@ -825,13 +820,13 @@ pub(crate) fn combine_state(
     Ok(result)
 }
 
-fn accumulate_scalar<F, T>(
+fn accumulate_scalar<F, T, D, const TERM_COUNT: usize>(
     base: f32,
-    terms: &[(f64, &ClimateDerivative)],
+    terms: &[(f64, &D); TERM_COUNT],
     mut component: F,
 ) -> Result<f32, ClimateIntegratorError>
 where
-    F: FnMut(&ClimateDerivative) -> T,
+    F: FnMut(&D) -> T,
     T: Into<f64>,
 {
     let mut value = f64::from(base);
@@ -844,60 +839,35 @@ where
     Ok(value as f32)
 }
 
-pub(crate) fn copy_scalars(
-    values: &[f32],
+pub(super) fn copy_field<T: Copy>(
+    values: &[T],
     cancellation: &BuildCancellation,
-) -> Result<Vec<f32>, ClimateIntegratorError> {
+) -> Result<Vec<T>, ClimateIntegratorError> {
     let mut copy = Vec::with_capacity(values.len());
-    for (index, value) in values.iter().copied().enumerate() {
-        poll_integrator_cancelled(index, Some(cancellation))?;
-        copy.push(value);
+    for chunk in values.chunks(INTEGRATOR_POLL_CELLS) {
+        check_integrator_cancelled(Some(cancellation))?;
+        copy.extend_from_slice(chunk);
     }
     Ok(copy)
 }
 
-fn copy_vectors(
-    values: &[[f64; 3]],
-    cancellation: &BuildCancellation,
-) -> Result<Vec<[f64; 3]>, ClimateIntegratorError> {
-    let mut copy = Vec::with_capacity(values.len());
-    for (index, value) in values.iter().copied().enumerate() {
-        poll_integrator_cancelled(index, Some(cancellation))?;
-        copy.push(value);
-    }
-    Ok(copy)
-}
-
-fn combine_scalars<T: Copy>(
-    left: &[T],
+fn combine_elements<T: Copy>(
+    left: &mut [T],
     right: &[T],
     cancellation: &BuildCancellation,
     combine: impl Fn(T, T) -> T,
-) -> Result<Vec<T>, ClimateIntegratorError> {
+) -> Result<(), ClimateIntegratorError> {
     debug_assert_eq!(left.len(), right.len());
-    let mut result = Vec::with_capacity(left.len());
-    for (index, (&left, &right)) in left.iter().zip(right).enumerate() {
-        poll_integrator_cancelled(index, Some(cancellation))?;
-        result.push(combine(left, right));
+    for (left, right) in left
+        .chunks_mut(INTEGRATOR_POLL_CELLS)
+        .zip(right.chunks(INTEGRATOR_POLL_CELLS))
+    {
+        check_integrator_cancelled(Some(cancellation))?;
+        for (left, &right) in left.iter_mut().zip(right) {
+            *left = combine(*left, right);
+        }
     }
-    Ok(result)
-}
-
-fn combine_vectors(
-    left: &[[f64; 3]],
-    right: &[[f64; 3]],
-    cancellation: &BuildCancellation,
-    combine: impl Fn(f64, f64) -> f64,
-) -> Result<Vec<[f64; 3]>, ClimateIntegratorError> {
-    debug_assert_eq!(left.len(), right.len());
-    let mut result = Vec::with_capacity(left.len());
-    for (index, (left, right)) in left.iter().zip(right).enumerate() {
-        poll_integrator_cancelled(index, Some(cancellation))?;
-        result.push(std::array::from_fn(|component| {
-            combine(left[component], right[component])
-        }));
-    }
-    Ok(result)
+    Ok(())
 }
 
 pub fn climate_state_rms_difference(
@@ -1160,7 +1130,7 @@ fn poll_integrator_cancelled(
     index: usize,
     cancellation: Option<&BuildCancellation>,
 ) -> Result<(), ClimateIntegratorError> {
-    if index % 256 == 0 {
+    if index % INTEGRATOR_POLL_CELLS == 0 {
         check_integrator_cancelled(cancellation)?;
     }
     Ok(())
@@ -1220,7 +1190,7 @@ fn estimate_cfl_impl(
     cancellation: &BuildCancellation,
     atmospheric_fast_mode: bool,
 ) -> Result<f64, ClimateIntegratorError> {
-    let mut maximum_speed = 0.0_f64;
+    let mut maximum_speed_squared = 0.0_f64;
     for role in state.active_roles() {
         for (index, velocity) in state
             .velocity_m_s(*role)
@@ -1229,12 +1199,11 @@ fn estimate_cfl_impl(
             .enumerate()
         {
             poll_integrator_cancelled(index, Some(cancellation))?;
-            let speed = velocity
+            let speed_squared = velocity
                 .iter()
                 .map(|value| f64::from(*value).powi(2))
-                .sum::<f64>()
-                .sqrt();
-            maximum_speed = maximum_speed.max(speed);
+                .sum::<f64>();
+            maximum_speed_squared = maximum_speed_squared.max(speed_squared);
         }
     }
     let reference_speed = if atmospheric_fast_mode
@@ -1277,8 +1246,8 @@ fn estimate_cfl_impl(
     } else {
         GLOBAL_CIRCULATION_REFERENCE_WAVE_SPEED_M_S
     };
-    let advective =
-        dt_seconds * (reference_speed + maximum_speed) / grid.minimum_center_distance_m();
+    let advective = dt_seconds * (reference_speed + maximum_speed_squared.sqrt())
+        / grid.minimum_center_distance_m();
     let rotational = dt_seconds * 2.0 * EARTH_ROTATION_RATE_RAD_S;
     check_integrator_cancelled(Some(cancellation))?;
     Ok(advective.max(rotational))

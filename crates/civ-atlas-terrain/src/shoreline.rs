@@ -125,12 +125,13 @@ impl Detail {
             p,
             weights,
         };
-        let e = if zoom {
-            raster::spline(&base.elevation, [xy[0] - 0.5, xy[1] - 0.5]) as f32 as f64
-        } else {
-            base.elevation[(xy[1].floor() as usize) * WIDTH + xy[0].floor() as usize] as f64
+        let base_height = || {
+            if zoom {
+                raster::spline(&base.elevation, [xy[0] - 0.5, xy[1] - 0.5]) as f32 as f64
+            } else {
+                base.elevation[(xy[1].floor() as usize) * WIDTH + xy[0].floor() as usize] as f64
+            }
         };
-        let [cv, calm] = valleys.sample(xy).map(f64::from);
         let fine2 = zoom && scale >= 2.;
         let fine4 = zoom && scale >= 4.;
         let mut d = noise.at(1., 0.);
@@ -141,13 +142,17 @@ impl Detail {
             d += 0.2 * noise.at(4., 27.1);
         }
         let is_lake = lake + 0.12 * d > 0.5;
-        let mut ee = e;
-        if !is_lake {
+        let mut ee;
+        if is_lake {
+            ee = base_height();
+        } else {
+            let [cv, calm] = valleys.sample(xy).map(f64::from);
             let calm_q = 1. - 0.85 * smoothstep(0.65, 1., calm);
-            let mut eb = e;
+            let warp = cw > 0.01;
+            let unwarped = (!warp || amp > 60.).then(base_height);
             let mut rug = 0.;
             let stretch = 1. / cl.max(0.05);
-            if cw > 0.01 {
+            let eb = if warp {
                 rug = rug0;
                 let coarse = ((self.spacing - 2.1) / 2.85).clamp(0., 2.);
                 let flat = coarse * (1. - rug);
@@ -172,14 +177,16 @@ impl Detail {
                     (xy[0] * scale + disp * wx * stretch) / scale - 0.5,
                     (xy[1] * scale + disp * wy) / scale - 0.5,
                 ];
-                eb = if zoom {
+                if zoom {
                     raster::spline(&base.elevation, pos)
                 } else {
                     raster::bilinear(&base.elevation, pos)
-                };
-            }
+                }
+            } else {
+                unwarped.expect("unwarped shore uses the base height")
+            };
             let mut dd = d;
-            if amp > 60. && e > 0. {
+            if amp > 60. && unwarped.is_some_and(|height| height > 0.) {
                 dd += 0.5 * smoothstep(60., 250., amp) * noise.at(2.37, 33.1);
             }
             ee = eb + amp * calm_q * dd;

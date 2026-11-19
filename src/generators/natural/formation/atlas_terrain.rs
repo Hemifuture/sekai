@@ -381,14 +381,33 @@ fn prepare_source(
     Ok((Arc::new(fine), Arc::new(surface)))
 }
 
-/// A point a fraction of the way along a non-degenerate minor great-circle arc.
-fn minor_arc_direction(a: UnitVector3, b: UnitVector3, angle: f64, fraction: f64) -> [f64; 3] {
-    let left = ((1.0 - fraction) * angle).sin() / angle.sin();
-    let right = (fraction * angle).sin() / angle.sin();
-    let p: [f64; 3] = std::array::from_fn(|j| left * a.components()[j] + right * b.components()[j]);
-    UnitVector3::new(p[0], p[1], p[2])
-        .expect("valid minor arc is finite")
-        .components()
+struct MinorArc {
+    ends: [[f64; 3]; 2],
+    angle: f64,
+    sine: f64,
+}
+
+impl MinorArc {
+    fn new(ends: [UnitVector3; 2]) -> Self {
+        let angle = crate::world::spatial::central_angle(ends[0], ends[1]);
+        Self {
+            ends: ends.map(UnitVector3::components),
+            angle,
+            sine: angle.sin(),
+        }
+    }
+
+    /// A point a fraction of the way along a non-degenerate minor great-circle arc.
+    fn direction(&self, fraction: f64) -> [f64; 3] {
+        let left = ((1.0 - fraction) * self.angle).sin() / self.sine;
+        let right = (fraction * self.angle).sin() / self.sine;
+        let point =
+            std::array::from_fn(|axis| left * self.ends[0][axis] + right * self.ends[1][axis]);
+        let [x, y, z] = point;
+        UnitVector3::new(x, y, z)
+            .expect("valid minor arc is finite")
+            .components()
+    }
 }
 
 /// A source, geometry, climate or current-flow error prevents atomic publication.

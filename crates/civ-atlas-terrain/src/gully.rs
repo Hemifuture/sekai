@@ -22,27 +22,14 @@ fn hash3(seed: u32, p: [i32; 3]) -> u32 {
 struct Layer {
     seed: u32,
     cell: Option<[i32; 3]>,
-    jitter: [[f64; 3]; 125],
+    jitter: [u32; 125],
 }
 impl Layer {
     fn at(&mut self, p: [f64; 3], d: [f64; 3]) -> [f64; 4] {
         let cell = p.map(|v| v.floor() as i32);
         if self.cell != Some(cell) {
             self.cell = Some(cell);
-            let mut q = 0;
-            for i in -2..=2 {
-                for j in -2..=2 {
-                    for k in -2..=2 {
-                        let h = hash3(self.seed, [cell[0] + i, cell[1] + j, cell[2] + k]);
-                        self.jitter[q] = [
-                            i as f64 + (h & 1023) as f64 / 1024.,
-                            j as f64 + ((h >> 10) & 1023) as f64 / 1024.,
-                            k as f64 + ((h >> 20) & 1023) as f64 / 1024.,
-                        ];
-                        q += 1;
-                    }
-                }
-            }
+            self.jitter.fill(0);
         }
         let f = std::array::from_fn::<_, 3, _>(|i| p[i] - cell[i] as f64);
         let gaps = f.map(|f| {
@@ -55,21 +42,30 @@ impl Layer {
             ]
         });
         let (mut wt, mut h, mut g) = (0., 0., 0.);
-        for i in 0..5 {
-            if gaps[0][i] >= 3. {
+        let lut = &*LUT;
+        for (ix, &gap_x) in gaps[0].iter().enumerate() {
+            if gap_x >= 3. {
                 continue;
             }
-            for j in 0..5 {
-                let axy = gaps[0][i] + gaps[1][j];
+            for (iy, &gap_y) in gaps[1].iter().enumerate() {
+                let axy = gap_x + gap_y;
                 if axy >= 3. {
                     continue;
                 }
-                for (k, &gap) in gaps[2].iter().enumerate() {
-                    if axy + gap >= 3. {
+                for (iz, &gap_z) in gaps[2].iter().enumerate() {
+                    if axy + gap_z >= 3. {
                         continue;
                     }
-                    let q = (i * 5 + j) * 5 + k;
-                    let [vx, vy, vz] = std::array::from_fn(|l| f[l] - self.jitter[q][l]);
+                    let offsets = [ix as i32 - 2, iy as i32 - 2, iz as i32 - 2];
+                    let cached = &mut self.jitter[(ix * 5 + iy) * 5 + iz];
+                    if *cached == 0 {
+                        let neighbor = std::array::from_fn(|axis| cell[axis] + offsets[axis]);
+                        *cached = hash3(self.seed, neighbor) | (1 << 31);
+                    }
+                    let [vx, vy, vz] = std::array::from_fn(|axis| {
+                        let jitter = ((*cached >> (10 * axis)) & 1023) as f64 / 1024.;
+                        f[axis] - (f64::from(offsets[axis]) + jitter)
+                    });
                     let d2 = vx * vx + vy * vy + vz * vz;
                     if d2 >= 3. {
                         continue;
@@ -82,8 +78,8 @@ impl Layer {
                     let f = m * LUT_N as f64;
                     let i0 = f as usize;
                     let a = f - i0 as f64;
-                    let c = LUT[i0].map(f64::from);
-                    let n = LUT[i0 + 1].map(f64::from);
+                    let c = lut[i0].map(f64::from);
+                    let n = lut[i0 + 1].map(f64::from);
                     h += (c[0] + (n[0] - c[0]) * a) * w;
                     g -= (c[1] + (n[1] - c[1]) * a) * w;
                 }
@@ -105,7 +101,7 @@ impl Gullies {
             layers: std::array::from_fn(|i| Layer {
                 seed: seed.wrapping_add((i as u32 + 1).wrapping_mul(0x632be5ab)),
                 cell: None,
-                jitter: [[0.; 3]; 125],
+                jitter: [0; 125],
             }),
         }
     }
