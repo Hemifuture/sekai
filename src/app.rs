@@ -180,7 +180,7 @@ impl FormationGeometrySlot {
     /// Starts building the geometry for `key` on a background thread.
     fn prewarm(key: crate::generators::natural::FormationGeometryKey) -> Self {
         let (sender, receiver) = std::sync::mpsc::channel();
-        let cancellation = crate::engine::BuildCancellation::new();
+        let cancellation = crate::engine::BuildCancellation::for_build();
         let prewarm_cancellation = cancellation.clone();
         std::thread::spawn(move || {
             let geometry =
@@ -1135,7 +1135,7 @@ impl TemplateApp {
                 replacement,
             },
             &mut self.stage_cache,
-            &crate::engine::BuildCancellation::new(),
+            &crate::engine::BuildCancellation::for_build(),
         )
         .map_err(AppRuntimeError::from)
     }
@@ -1566,7 +1566,7 @@ impl TemplateApp {
         let (_, surface) = crate::generators::spatial::ProfileSurfaceBuilder::build_authoritative(
             self.authoring.draft().formation_quality_profile,
             self.authoring.draft().spherical_space_spec.radius,
-            &crate::engine::BuildCancellation::new(),
+            &crate::engine::BuildCancellation::for_build(),
         )?;
         Ok(surface)
     }
@@ -1632,7 +1632,7 @@ impl TemplateApp {
         let request_started =
             origin.map_or_else(std::time::Instant::now, |timing| timing.started_at);
         let (sender, receiver) = std::sync::mpsc::channel();
-        let cancellation = crate::engine::BuildCancellation::new();
+        let cancellation = crate::engine::BuildCancellation::for_build();
         let worker_cancellation = cancellation.clone();
         let inputs = self.authoring.draft().clone();
         let token = self.authoring.begin_build();

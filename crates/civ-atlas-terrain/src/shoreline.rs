@@ -9,13 +9,16 @@ use crate::{
     valleys::Valleys,
     TerrainError,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use rayon::prelude::*;
+
 #[derive(Debug)]
 pub(crate) struct Detail {
     tile: Vec<f32>,
     seed: u32,
     spacing: f64,
 }
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Raw {
     pub height: f32,
     pub water: u8,
@@ -270,15 +273,26 @@ pub(crate) struct SampleSource<'a> {
 pub(crate) fn whole(
     source: &SampleSource<'_>,
     detail: &Detail,
-    cancel: &dyn Fn() -> bool,
+    cancel: &(dyn Fn() -> bool + Sync),
 ) -> Result<Vec<Raw>, TerrainError> {
-    let mut out = Vec::with_capacity(WIDTH * HEIGHT);
-    let mut g = detail.workspace();
-    for y in 0..HEIGHT {
+    let mut out = vec![Raw::default(); WIDTH * HEIGHT];
+    let shade_row = |g: &mut Gullies, (y, row): (usize, &mut [Raw])| {
         check_cancel(cancel)?;
-        for x in 0..WIDTH {
-            out.push(detail.sample(source, [x as f64 + 0.5, y as f64 + 0.5], &mut g)?);
+        for (x, pixel) in row.iter_mut().enumerate() {
+            *pixel = detail.sample(source, [x as f64 + 0.5, y as f64 + 0.5], g)?;
         }
+        Ok::<_, TerrainError>(())
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    out.par_chunks_mut(WIDTH)
+        .enumerate()
+        .try_for_each_init(|| detail.workspace(), shade_row)?;
+    #[cfg(target_arch = "wasm32")]
+    {
+        let mut scratch = detail.workspace();
+        out.chunks_mut(WIDTH)
+            .enumerate()
+            .try_for_each(|row| shade_row(&mut scratch, row))?;
     }
     let mut seen = vec![false; out.len()];
     let mut stack = Vec::new();

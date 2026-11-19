@@ -1,3 +1,5 @@
+use std::sync::{LazyLock, OnceLock};
+
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
@@ -1318,7 +1320,10 @@ const fn global_circulation_owner_inventory() -> (u64, u64, u64, u64, u64) {
     // vector temporaries (6 f32-vector equivalents): two temperature gradients,
     // two interface gradients and the last gradient's independent f64
     // accumulator coexist during collection. The persistent workspace vector
-    // is counted separately in `workspace_bytes`;
+    // is counted separately in `workspace_bytes`. Concurrent entry evaluations
+    // can each reach this gradient peak while using at most five state owners
+    // (including two liquid-temperature views) and two tendency owners. The spare
+    // state and tendency allowance exceeds the extra six f32-vector equivalents;
     // publication outputs (1): projected vectors are moved into
     // `Monthly*Field` and then into `GlobalCirculationFields` without a
     // second dense allocation.
@@ -1598,6 +1603,18 @@ where
 const MOISTURE_COLUMN_INTEGRATION_INTERVALS: usize = 1_024;
 
 impl ClimateLayerLayout {
+    /// Borrows the fixed reference layout for numerical kernels.
+    pub(crate) fn canonical(profile: ClimateModelProfile) -> &'static Self {
+        static C1: LazyLock<ClimateLayerLayout> =
+            LazyLock::new(|| ClimateLayerLayout::for_profile(ClimateModelProfile::C1SingleLayerV1));
+        static C2: LazyLock<ClimateLayerLayout> =
+            LazyLock::new(|| ClimateLayerLayout::for_profile(ClimateModelProfile::C2LayeredV1));
+        match profile {
+            ClimateModelProfile::C1SingleLayerV1 => &C1,
+            ClimateModelProfile::C2LayeredV1 => &C2,
+        }
+    }
+
     /// Water-vapour column mass of one atmosphere layer, `kg m-2`.
     ///
     /// A P4 atmosphere layer carries near-surface intensive values: the bulk
@@ -1618,22 +1635,29 @@ impl ClimateLayerLayout {
     /// no coefficient of its own. Ocean roles have no water-vapour column and
     /// return zero.
     pub fn moisture_column_mass_per_area(&self, role: ClimateLayerRole) -> f64 {
-        let mut base_height_m = 0.0_f64;
-        for layer in self.layers() {
-            if !matches!(
-                layer.role(),
-                ClimateLayerRole::LowerAtmosphere | ClimateLayerRole::UpperAtmosphere
-            ) {
-                continue;
+        static C1_LOWER: OnceLock<f64> = OnceLock::new();
+        static C2_LOWER: OnceLock<f64> = OnceLock::new();
+        static C2_UPPER: OnceLock<f64> = OnceLock::new();
+        let column = match (self.profile, role) {
+            (ClimateModelProfile::C1SingleLayerV1, ClimateLayerRole::LowerAtmosphere) => &C1_LOWER,
+            (ClimateModelProfile::C2LayeredV1, ClimateLayerRole::LowerAtmosphere) => &C2_LOWER,
+            (ClimateModelProfile::C2LayeredV1, ClimateLayerRole::UpperAtmosphere) => &C2_UPPER,
+            _ => return 0.0,
+        };
+        // Construction and deserialization both require the canonical layout.
+        // The integral depends only on that profile and role, for every world.
+        *column.get_or_init(|| {
+            let mut base_height_m = 0.0_f64;
+            for layer in self.layers() {
+                let thickness = layer.reference_thickness_m();
+                if layer.role() == role {
+                    return layer.density_kg_m3()
+                        * reference_moisture_profile_integral_m(base_height_m, thickness);
+                }
+                base_height_m += thickness;
             }
-            let thickness = layer.reference_thickness_m();
-            if layer.role() == role {
-                return layer.density_kg_m3()
-                    * reference_moisture_profile_integral_m(base_height_m, thickness);
-            }
-            base_height_m += thickness;
-        }
-        0.0
+            unreachable!("canonical layout contains its active atmosphere")
+        })
     }
 
     /// Returns the only legal layout for a closed model profile.
@@ -1726,7 +1750,7 @@ impl ClimateLayerLayout {
                 supported: CLIMATE_LAYER_LAYOUT_SCHEMA_V1,
             });
         }
-        let expected = Self::for_profile(self.profile);
+        let expected = Self::canonical(self.profile);
         if self.layers != expected.layers || self.exchanges != expected.exchanges {
             return Err(ClimateLayerLayoutError::ProfileDefinitionMismatch {
                 profile: self.profile,

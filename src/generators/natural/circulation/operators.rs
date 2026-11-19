@@ -20,6 +20,12 @@ enum TangentRounding {
     Transient,
 }
 
+struct GradientField<'a> {
+    scalars: &'a [f32],
+    sum: &'a mut [[f64; 3]],
+    output: &'a mut [[f32; 3]],
+}
+
 /// One shared finite-volume operator set for every circulation solver.
 #[derive(Debug, Clone, Copy)]
 pub struct CirculationOperators<'grid> {
@@ -104,6 +110,44 @@ impl<'grid> CirculationOperators<'grid> {
         )
     }
 
+    /// Evaluates the two atmospheric height gradients on the same edge walk.
+    /// Both fields keep their original accumulation order and transient rounding.
+    pub(crate) fn transient_gradient_pair_cancellable(
+        &self,
+        fields: [&[f32]; 2],
+        edge_permeability: &[f32],
+        workspace: &mut SecondOrderTransportWorkspace,
+        cancellation: &BuildCancellation,
+    ) -> Result<[Vec<[f32; 3]>; 2], CirculationOperatorError> {
+        check_operator_cancelled(Some(cancellation))?;
+        for field in fields {
+            validate_scalar_field("scalar", field, self.grid.cell_count())?;
+        }
+        validate_permeability(edge_permeability, self.grid.edges().len())?;
+        workspace.validate_for_grid(self.grid)?;
+        let mut upper_sum = vec![[0.0_f64; 3]; self.grid.cell_count()];
+        let mut result = std::array::from_fn(|_| vec![[0.0_f32; 3]; self.grid.cell_count()]);
+        let [lower, upper] = &mut result;
+        self.gradient_f32_into_validated_impl(
+            [
+                GradientField {
+                    scalars: fields[0],
+                    sum: &mut workspace.gradients,
+                    output: lower,
+                },
+                GradientField {
+                    scalars: fields[1],
+                    sum: &mut upper_sum,
+                    output: upper,
+                },
+            ],
+            Some(edge_permeability),
+            Some(cancellation),
+            TangentRounding::Transient,
+        )?;
+        Ok(result)
+    }
+
     fn gradient_impl(
         &self,
         scalar: &[f32],
@@ -145,72 +189,79 @@ impl<'grid> CirculationOperators<'grid> {
         cancellation: Option<&BuildCancellation>,
         rounding: TangentRounding,
     ) -> Result<Vec<[f32; 3]>, CirculationOperatorError> {
-        debug_assert_eq!(scalar.len(), self.grid.cell_count());
         let mut accumulated = vec![[0.0_f64; 3]; self.grid.cell_count()];
         let mut result = vec![[0.0_f32; 3]; self.grid.cell_count()];
         self.gradient_f32_into_validated_impl(
-            scalar,
+            [GradientField {
+                scalars: scalar,
+                sum: &mut accumulated,
+                output: &mut result,
+            }],
             edge_permeability,
-            (&mut accumulated, &mut result),
             cancellation,
             rounding,
         )?;
         Ok(result)
     }
 
-    fn gradient_f32_into_validated_impl(
+    fn gradient_f32_into_validated_impl<const N: usize>(
         &self,
-        scalar: &[f32],
+        mut fields: [GradientField<'_>; N],
         edge_permeability: Option<&[f32]>,
-        (accumulated, result): (&mut [[f64; 3]], &mut [[f32; 3]]),
         cancellation: Option<&BuildCancellation>,
         rounding: TangentRounding,
     ) -> Result<(), CirculationOperatorError> {
-        debug_assert_eq!(scalar.len(), self.grid.cell_count());
-        debug_assert_eq!(accumulated.len(), self.grid.cell_count());
-        debug_assert_eq!(result.len(), self.grid.cell_count());
-        accumulated.fill([0.0; 3]);
+        for field in &mut fields {
+            debug_assert_eq!(field.scalars.len(), self.grid.cell_count());
+            debug_assert_eq!(field.sum.len(), self.grid.cell_count());
+            debug_assert_eq!(field.output.len(), self.grid.cell_count());
+            field.sum.fill([0.0; 3]);
+        }
         for (edge_index, edge) in self.grid.edges().iter().enumerate() {
             poll_operator_cancelled(edge_index, cancellation)?;
             let [first, second] = edge.cells();
             let first = *first as usize;
             let second = *second as usize;
-            let first_value = f64::from(scalar[first]);
-            let second_value = f64::from(scalar[second]);
-            let edge_value = interpolate_scalar_f64(edge, first_value, second_value);
             let normal = edge.normal_from_first();
             let permeability = edge_permeability
                 .map(|values| f64::from(values[edge_index]))
                 .unwrap_or(1.0);
             let length = edge.length_m() * permeability;
-            accumulate_vector(
-                &mut accumulated[first],
-                normal,
-                (edge_value - first_value) * length,
-            );
-            accumulate_vector(
-                &mut accumulated[second],
-                normal,
-                -(edge_value - second_value) * length,
-            );
+            for field in &mut fields {
+                let first_value = f64::from(field.scalars[first]);
+                let second_value = f64::from(field.scalars[second]);
+                let edge_value = interpolate_scalar_f64(edge, first_value, second_value);
+                accumulate_vector(
+                    &mut field.sum[first],
+                    normal,
+                    (edge_value - first_value) * length,
+                );
+                accumulate_vector(
+                    &mut field.sum[second],
+                    normal,
+                    -(edge_value - second_value) * length,
+                );
+            }
         }
-        for (index, ((cell, value), target)) in self
-            .grid
-            .cells()
-            .iter()
-            .zip(accumulated)
-            .zip(result)
-            .enumerate()
-        {
-            poll_operator_cancelled(index, cancellation)?;
-            let gradient =
-                project_tangent(scale(*value, cell.area_m2().recip()), cell.center_unit());
-            *target = match rounding {
-                TangentRounding::Published => {
-                    to_quantized_tangent_f32(gradient, cell.center_unit())
-                }
-                TangentRounding::Transient => to_f32_vector(gradient),
-            };
+        for field in fields {
+            for (index, ((cell, value), target)) in self
+                .grid
+                .cells()
+                .iter()
+                .zip(field.sum)
+                .zip(field.output)
+                .enumerate()
+            {
+                poll_operator_cancelled(index, cancellation)?;
+                let gradient =
+                    project_tangent(scale(*value, cell.area_m2().recip()), cell.center_unit());
+                *target = match rounding {
+                    TangentRounding::Published => {
+                        to_quantized_tangent_f32(gradient, cell.center_unit())
+                    }
+                    TangentRounding::Transient => to_f32_vector(gradient),
+                };
+            }
         }
         check_operator_cancelled(cancellation)?;
         Ok(())
@@ -230,9 +281,12 @@ impl<'grid> CirculationOperators<'grid> {
         debug_assert_eq!(workspace.cell_count, self.grid.cell_count());
         debug_assert_eq!(workspace.edge_count, self.grid.edges().len());
         self.gradient_f32_into_validated_impl(
-            scalar,
+            [GradientField {
+                scalars: scalar,
+                sum: &mut workspace.gradients,
+                output,
+            }],
             Some(edge_permeability),
-            (&mut workspace.gradients, output),
             Some(cancellation),
             TangentRounding::Transient,
         )
@@ -1917,31 +1971,26 @@ fn to_f32_vector(value: [f64; 3]) -> [f32; 3] {
 
 fn to_quantized_tangent_f32(value: [f64; 3], radial: [f64; 3]) -> [f32; 3] {
     let mut quantized = to_f32_vector(project_tangent(value, radial));
+    let mut products = std::array::from_fn(|axis| f64::from(quantized[axis]) * radial[axis]);
+    let sum = |[x, y, z]: [f64; 3]| x + y + z;
     for _ in 0..2 {
         for component in 0..3 {
             if radial[component].abs() <= f64::EPSILON {
                 continue;
             }
-            let error = dot(to_f64_vector(quantized), radial);
+            let error = sum(products);
             let corrected = (f64::from(quantized[component]) - error / radial[component]) as f32;
-            let candidates = [
-                quantized[component],
-                corrected,
-                next_up_f32(corrected),
-                next_down_f32(corrected),
-            ];
-            let mut best = quantized[component];
             let mut best_error = error.abs();
-            for candidate in candidates {
-                let mut trial = quantized;
-                trial[component] = candidate;
-                let trial_error = dot(to_f64_vector(trial), radial).abs();
+            let mut trial = products;
+            for candidate in [corrected, next_up_f32(corrected), next_down_f32(corrected)] {
+                trial[component] = f64::from(candidate) * radial[component];
+                let trial_error = sum(trial).abs();
                 if trial_error < best_error {
-                    best = candidate;
                     best_error = trial_error;
+                    quantized[component] = candidate;
+                    products[component] = trial[component];
                 }
             }
-            quantized[component] = best;
         }
     }
     quantized
@@ -2635,8 +2684,28 @@ mod tests {
             .coriolis_cancellable(&velocity, 7.292_115_9e-5, &cancellation)
             .unwrap();
         let expected_tangent = operators.tangentize(&velocity).unwrap();
-
+        let second_scalar: Vec<_> = velocity.iter().map(|value| value[0]).collect();
+        let fields = [scalar.as_slice(), second_scalar.as_slice()];
         let mut workspace = SecondOrderTransportWorkspace::for_grid(&grid);
+        let pair = operators
+            .transient_gradient_pair_cancellable(
+                fields,
+                &permeability,
+                &mut workspace,
+                &cancellation,
+            )
+            .unwrap();
+        assert_eq!(
+            pair,
+            fields.map(|field| operators
+                .transient_gradient_with_permeability_cancellable(
+                    field,
+                    &permeability,
+                    &cancellation
+                )
+                .unwrap())
+        );
+
         let allocation = workspace.allocation_signature();
         let mut gradient = vec![[f32::NAN; 3]; grid.cell_count()];
         let mut thickness = vec![0.0; grid.cell_count()];

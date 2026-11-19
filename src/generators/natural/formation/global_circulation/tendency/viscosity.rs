@@ -106,15 +106,16 @@ impl LayeredTendencySystem<'_> {
         let spectral_row_bounds = &mut workspace.thickness_tendency_m_s;
         spectral_row_bounds.fill(0.0);
         let velocities = state.velocity_m_s(role).expect("active atmosphere layer");
+        let column = self.fluid_layer_depths(state, role);
         for (triangle_index, triangle) in cache.triangles.iter().enumerate() {
             if triangle_index % 256 == 0 {
                 check_cancelled(cancellation)?;
             }
             let nodes = triangle.nodes.map(|cell| cell as usize);
             let depths = [
-                self.fluid_layer_thickness_m(state, role, nodes[0])?,
-                self.fluid_layer_thickness_m(state, role, nodes[1])?,
-                self.fluid_layer_thickness_m(state, role, nodes[2])?,
+                column.at(nodes[0])?,
+                column.at(nodes[1])?,
+                column.at(nodes[2])?,
             ];
             let mean_depth = depths.iter().sum::<f64>() / 3.0;
             let conductance =

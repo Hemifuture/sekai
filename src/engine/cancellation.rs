@@ -9,34 +9,49 @@ use thiserror::Error;
 pub struct BuildCancellationError;
 
 /// A cheap cloneable signal for cooperatively cancelling one build attempt.
-#[derive(Debug, Clone, Default)]
-pub struct BuildCancellation {
-    cancelled: Arc<AtomicBool>,
-    observation_count: Arc<AtomicU64>,
+#[derive(Debug, Clone)]
+pub struct BuildCancellation(Arc<CancellationState>);
+
+#[derive(Debug, Default)]
+struct CancellationState {
+    cancelled: AtomicBool,
+    observation_count: Option<AtomicU64>,
 }
 
 impl BuildCancellation {
-    /// Creates a signal in the running state.
+    /// Creates a running signal that records cooperative polls.
     pub fn new() -> Self {
-        Self::default()
+        Self(Arc::new(CancellationState {
+            cancelled: AtomicBool::new(false),
+            observation_count: Some(AtomicU64::new(0)),
+        }))
+    }
+
+    /// Starts an application build with a read-only cancellation polling path.
+    pub(crate) fn for_build() -> Self {
+        Self(Arc::default())
     }
 
     /// Requests cancellation. Repeated requests are harmless.
     pub fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Release);
+        self.0.cancelled.store(true, Ordering::Release);
     }
 
     /// Returns whether cancellation has been requested.
+    #[inline]
     pub fn is_cancelled(&self) -> bool {
-        self.observation_count.fetch_add(1, Ordering::Relaxed);
-        self.cancelled.load(Ordering::Acquire)
+        if let Some(count) = &self.0.observation_count {
+            count.fetch_add(1, Ordering::Relaxed);
+        }
+        self.0.cancelled.load(Ordering::Acquire)
     }
 
-    /// Number of cooperative observations made by all clones. This supports
-    /// progress-synchronized latency evidence without changing cancellation
-    /// semantics or exposing algorithm-specific test hooks.
+    /// Returns the number of cooperative polls across all clones of the signal.
     pub fn observation_count(&self) -> u64 {
-        self.observation_count.load(Ordering::Relaxed)
+        self.0
+            .observation_count
+            .as_ref()
+            .map_or(0, |count| count.load(Ordering::Relaxed))
     }
 
     /// Converts the current signal into a convenient cooperative result.
@@ -49,12 +64,28 @@ impl BuildCancellation {
     }
 }
 
+impl Default for BuildCancellation {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{BuildCancellation, BuildCancellationError};
 
     #[test]
     fn clones_observe_the_same_monotonic_signal() {
+        let first = BuildCancellation::for_build();
+        let second = first.clone();
+        assert!(!first.is_cancelled());
+        second.cancel();
+        assert_eq!(first.check_cancelled(), Err(BuildCancellationError));
+        assert_eq!(first.observation_count(), 0);
+    }
+
+    #[test]
+    fn counting_is_shared_across_clones() {
         let first = BuildCancellation::new();
         let second = first.clone();
         assert!(!first.is_cancelled());

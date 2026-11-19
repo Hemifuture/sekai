@@ -18,8 +18,8 @@ use crate::engine::{
 use crate::generators::spatial::build_source_voronoi_surface;
 use crate::world::natural::{
     AtlasTerrainSnapshot, AtlasTerrainValidationError, ClimateModelProfile, ClimateSpec,
-    HydroErosionSpec, NaturalQualityProfile, ATLAS_CURRENT_VERSION, ATLAS_FINE_SCALE,
-    ATLAS_SUPPORT_DEPTH, EARTH_WATER_REFERENCE_RADIUS_M,
+    ClimateWorkDomainSnapshot, HydroErosionSpec, NaturalQualityProfile, ATLAS_CURRENT_VERSION,
+    ATLAS_FINE_SCALE, ATLAS_SUPPORT_DEPTH, EARTH_WATER_REFERENCE_RADIUS_M,
 };
 use crate::world::spatial::{SphericalSurfaceSnapshot, UnitVector3};
 use crate::world::Meters;
@@ -82,16 +82,37 @@ impl AtlasTerrainGenerator {
         let phase = crate::engine::StageTimer::now();
         let (fine, surface) = prepare_source(&request.author, ATLAS_FINE_SCALE, cancellation)?;
         log::debug!("Atlas source/fine ms={}", phase.elapsed().as_millis());
-        let phase = crate::engine::StageTimer::now();
-        let geometry =
-            geometry::build_geometry(&fine, &surface, ATLAS_SUPPORT_DEPTH, cancellation)?;
-        log::debug!(
-            "Atlas cell water quadrature ms={}",
-            phase.elapsed().as_millis()
-        );
+        let build_geometry = || {
+            let phase = crate::engine::StageTimer::now();
+            let geometry =
+                geometry::build_geometry(&fine, &surface, ATLAS_SUPPORT_DEPTH, cancellation);
+            log::debug!(
+                "Atlas cell water quadrature ms={}",
+                phase.elapsed().as_millis()
+            );
+            geometry
+        };
+        let build_domain = || {
+            let phase = crate::engine::StageTimer::now();
+            let domain =
+                super::ClimateWorkDomainBuilder::build(&surface, request.quality, cancellation);
+            log::debug!(
+                "Atlas climate work domain ms={}",
+                phase.elapsed().as_millis()
+            );
+            domain
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let (geometry, domain) = {
+            let (geometry, domain) = rayon::join(build_geometry, build_domain);
+            (geometry?, domain?)
+        };
+        #[cfg(target_arch = "wasm32")]
+        let (geometry, domain) = (build_geometry()?, build_domain()?);
         finish_current(
             request,
             (fine, surface, geometry),
+            &domain,
             ATLAS_SUPPORT_DEPTH,
             cancellation,
         )
@@ -105,6 +126,7 @@ fn finish_current(
         Arc<SphericalSurfaceSnapshot>,
         geometry::BuiltGeometry,
     ),
+    domain: &ClimateWorkDomainSnapshot,
     depth: u8,
     cancellation: &BuildCancellation,
 ) -> Result<AtlasTerrainArtifact, AtlasGenerationError> {
@@ -119,18 +141,17 @@ fn finish_current(
     );
     log::debug!("Atlas terrain identity ms={}", phase.elapsed().as_millis());
     let phase = crate::engine::StageTimer::now();
-    let domain = super::ClimateWorkDomainBuilder::build(&surface, request.quality, cancellation)?;
     let forcing = climate::build_forcing(
         (&fine, &surface, &geometry, terrain_fingerprint),
-        &domain,
+        domain,
         &request.climate,
         cancellation,
     )?;
-    log::debug!("Atlas domain/forcing ms={}", phase.elapsed().as_millis());
+    log::debug!("Atlas forcing ms={}", phase.elapsed().as_millis());
     let phase = crate::engine::StageTimer::now();
     let climate = super::GlobalCirculationGenerator::generate_from_validated(
         &surface,
-        &domain,
+        domain,
         &forcing,
         ClimateModelProfile::C2LayeredV1,
         cancellation,
@@ -331,21 +352,32 @@ fn prepare_source(
     cancellation: &BuildCancellation,
 ) -> Result<(Arc<FineTerrain>, Arc<SphericalSurfaceSnapshot>), AtlasGenerationError> {
     let terrain = Arc::new(generate_terrain(params, &|| cancellation.is_cancelled())?);
-    let directions = terrain
-        .site_xyz()
-        .chunks_exact(3)
-        .map(|p| {
-            UnitVector3::new(f64::from(p[0]), f64::from(p[1]), f64::from(p[2]))
-                .map_err(|e| AtlasGenerationError::Geometry(e.to_string()))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let surface = build_source_voronoi_surface(
-        Meters::new(EARTH_WATER_REFERENCE_RADIUS_M).expect("Earth reference radius is positive"),
-        &directions,
-        terrain.site_triangles(),
-        &mut || cancellation.is_cancelled(),
-    )?;
-    let fine = FineTerrain::new(terrain, scale, &|| cancellation.is_cancelled())?;
+    let build_surface = || {
+        let directions = terrain
+            .site_xyz()
+            .chunks_exact(3)
+            .map(|p| {
+                UnitVector3::new(f64::from(p[0]), f64::from(p[1]), f64::from(p[2]))
+                    .map_err(|e| AtlasGenerationError::Geometry(e.to_string()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok::<_, AtlasGenerationError>(build_source_voronoi_surface(
+            Meters::new(EARTH_WATER_REFERENCE_RADIUS_M)
+                .expect("Earth reference radius is positive"),
+            &directions,
+            terrain.site_triangles(),
+            &mut || cancellation.is_cancelled(),
+        )?)
+    };
+    let build_fine =
+        || FineTerrain::new(Arc::clone(&terrain), scale, &|| cancellation.is_cancelled());
+    #[cfg(not(target_arch = "wasm32"))]
+    let (surface, fine) = {
+        let (surface, fine) = rayon::join(build_surface, build_fine);
+        (surface?, fine?)
+    };
+    #[cfg(target_arch = "wasm32")]
+    let (surface, fine) = (build_surface()?, build_fine()?);
     Ok((Arc::new(fine), Arc::new(surface)))
 }
 

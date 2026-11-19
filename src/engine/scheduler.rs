@@ -107,7 +107,7 @@ impl BuildEngine {
         external: ExternalArtifacts,
         cache: &mut MemoryStageCache,
     ) -> Result<BuildOutcome, BuildFailure> {
-        self.build_with_cancellation(root_seed, external, cache, &BuildCancellation::new())
+        self.build_with_cancellation(root_seed, external, cache, &BuildCancellation::for_build())
     }
 
     /// Executes the graph atomically while observing a cooperative cancellation signal.

@@ -796,6 +796,12 @@ pub struct LayeredTendencyWorkspace {
     atmosphere_strain: Option<viscosity::AtmosphereStrainWorkspace>,
 }
 
+/// Scratch for the fast tensor and, when available, its independent ocean layers.
+pub(super) type FastWorkspaces<'a> = (
+    &'a mut LayeredTendencyWorkspace,
+    Option<&'a mut LayeredTendencyWorkspace>,
+);
+
 #[derive(Debug)]
 /// Transient T gradients owned by one scalar endpoint and borrowed by fast stages.
 pub(super) struct AtmosphericTemperatureGradients {
@@ -811,6 +817,27 @@ struct AtmosphericPressureGradients<'temperature> {
     temperature: &'temperature AtmosphericTemperatureGradients,
     lower_height: Vec<[f32; 3]>,
     upper_height: Vec<[f32; 3]>,
+}
+
+/// Borrowed layer inputs for repeated depth checks within one operator.
+struct FluidLayerDepths<'a> {
+    reference_depth_m: f64,
+    height_anomaly_m: &'a [f32],
+    terrain_floor_m: Option<&'a [f32]>,
+    role: ClimateLayerRole,
+}
+
+impl FluidLayerDepths<'_> {
+    #[inline]
+    fn at(&self, cell: usize) -> Result<f64, LayeredTendencyError> {
+        LayeredTendencySystem::validated_fluid_layer_thickness_m(
+            self.reference_depth_m,
+            self.height_anomaly_m[cell],
+            self.terrain_floor_m.map_or(0.0, |floor| floor[cell]),
+            self.role,
+            cell,
+        )
+    }
 }
 
 /// Linear C2 gravity-wave operator frozen at one fast RK stage (A7 §2.1):
@@ -907,6 +934,22 @@ impl LayeredTendencyWorkspace {
     /// All-open atmospheric edge permeability.
     pub(super) fn open_edges(&self) -> &[f32] {
         &self.open_edges
+    }
+
+    /// Evaluates both pressure gradients on the atmospheric grid and reuses
+    /// the transport accumulator between gravity-wave kicks.
+    pub(super) fn atmospheric_height_gradients(
+        &mut self,
+        operators: &CirculationOperators<'_>,
+        heights: [&[f32]; 2],
+        cancellation: &BuildCancellation,
+    ) -> Result<[Vec<[f32; 3]>; 2], LayeredTendencyError> {
+        Ok(operators.transient_gradient_pair_cancellable(
+            heights,
+            &self.open_edges,
+            &mut self.transport,
+            cancellation,
+        )?)
     }
 
     pub fn for_grid(grid: &CubedSphereGrid) -> Self {
@@ -1050,14 +1093,20 @@ impl<'grid> LayeredTendencySystem<'grid> {
         role: ClimateLayerRole,
         cell: usize,
     ) -> Result<f64, LayeredTendencyError> {
-        Self::validated_fluid_layer_thickness_m(
-            f64::from(state.reference_thickness_m(role).expect("active layer")),
-            state.height_anomaly_m(role).expect("active layer")[cell],
-            self.layer_terrain_floor(role)
-                .map_or(0.0, |floor| floor[cell]),
+        self.fluid_layer_depths(state, role).at(cell)
+    }
+
+    fn fluid_layer_depths<'a>(
+        &'a self,
+        state: &'a LayeredClimateState,
+        role: ClimateLayerRole,
+    ) -> FluidLayerDepths<'a> {
+        FluidLayerDepths {
+            reference_depth_m: f64::from(state.reference_thickness_m(role).expect("active layer")),
+            height_anomaly_m: state.height_anomaly_m(role).expect("active layer"),
+            terrain_floor_m: self.layer_terrain_floor(role),
             role,
-            cell,
-        )
+        }
     }
 
     /// Validates the same actual depth for dynamics and final surface-wind reconstruction.
@@ -1247,6 +1296,26 @@ impl<'grid> LayeredTendencySystem<'grid> {
         cancellation: &BuildCancellation,
         tendency: &mut LayeredClimateTendency,
     ) -> Result<(), LayeredTendencyError> {
+        let roles = [
+            ClimateLayerRole::LowerAtmosphere,
+            ClimateLayerRole::UpperAtmosphere,
+        ];
+        let velocities = roles.map(|role| state.velocity_m_s(role).expect("C2 atmosphere"));
+        let depths = roles.map(|role| self.fluid_layer_depths(state, role));
+        let mut atmosphere = tendency
+            .active_layers
+            .iter_mut()
+            .filter(|layer| is_atmosphere_role(layer.role));
+        let accelerations = [
+            &mut atmosphere
+                .next()
+                .expect("lower atmosphere")
+                .velocity_tendency_m_s2,
+            &mut atmosphere
+                .next()
+                .expect("upper atmosphere")
+                .velocity_tendency_m_s2,
+        ];
         let mut maximum_exchange_rate = 0.0_f64;
         for (cell, &exchange) in exchanges_m_s.iter().enumerate() {
             if cell % 256 == 0 {
@@ -1255,28 +1324,15 @@ impl<'grid> LayeredTendencySystem<'grid> {
             if exchange == 0.0 {
                 continue;
             }
-            let (donor, receiver) = if exchange > 0.0 {
-                (
-                    ClimateLayerRole::LowerAtmosphere,
-                    ClimateLayerRole::UpperAtmosphere,
-                )
-            } else {
-                (
-                    ClimateLayerRole::UpperAtmosphere,
-                    ClimateLayerRole::LowerAtmosphere,
-                )
-            };
-            let donor_depth = self.fluid_layer_thickness_m(state, donor, cell)?;
-            let receiver_depth = self.fluid_layer_thickness_m(state, receiver, cell)?;
+            let (donor, receiver) = if exchange > 0.0 { (0, 1) } else { (1, 0) };
+            let donor_depth = depths[donor].at(cell)?;
+            let receiver_depth = depths[receiver].at(cell)?;
             let rate = exchange.abs() / receiver_depth;
             maximum_exchange_rate =
                 maximum_exchange_rate.max(rate.max(exchange.abs() / donor_depth));
-            let donor_velocity = state.velocity_m_s(donor).expect("C2")[cell];
-            let receiver_velocity = state.velocity_m_s(receiver).expect("C2")[cell];
-            let target = &mut tendency
-                .layer_mut(receiver)
-                .expect("C2")
-                .velocity_tendency_m_s2[cell];
+            let donor_velocity = velocities[donor][cell];
+            let receiver_velocity = velocities[receiver][cell];
+            let target = &mut accelerations[receiver][cell];
             for component in 0..3 {
                 target[component] += rate
                     * (f64::from(donor_velocity[component])
@@ -1948,7 +2004,7 @@ impl<'grid> LayeredTendencySystem<'grid> {
             ClimateLayerRole::LowerAtmosphere,
             ClimateLayerRole::OceanMixedLayer,
         ];
-        let layout = ClimateLayerLayout::for_profile(state.profile());
+        let layout = ClimateLayerLayout::canonical(state.profile());
         let marine_share = match state.profile() {
             ClimateModelProfile::C2LayeredV1 => {
                 crate::world::natural::MARINE_ATMOSPHERIC_SHORTWAVE_SHARE
@@ -2246,7 +2302,10 @@ impl<'grid> LayeredTendencySystem<'grid> {
             forcing,
             ocean_edge_permeability,
             cancellation,
-            workspace_and_temperature,
+            (
+                (workspace_and_temperature.0, None),
+                workspace_and_temperature.1,
+            ),
             None,
         )
     }
@@ -2261,10 +2320,7 @@ impl<'grid> LayeredTendencySystem<'grid> {
         forcing: &PlanetForcing,
         ocean_edge_permeability: &[f32],
         cancellation: &BuildCancellation,
-        workspace_and_temperature: (
-            &mut LayeredTendencyWorkspace,
-            Option<&AtmosphericTemperatureGradients>,
-        ),
+        workspace_and_temperature: (FastWorkspaces<'_>, Option<&AtmosphericTemperatureGradients>),
     ) -> Result<(LayeredClimateTendency, AtmosphericGravityWaves), LayeredTendencyError> {
         debug_assert_eq!(state.profile(), ClimateModelProfile::C2LayeredV1);
         let mut waves = AtmosphericGravityWaves::for_grid(self.grid);
@@ -2285,13 +2341,10 @@ impl<'grid> LayeredTendencySystem<'grid> {
         forcing: &PlanetForcing,
         ocean_edge_permeability: &[f32],
         cancellation: &BuildCancellation,
-        workspace_and_temperature: (
-            &mut LayeredTendencyWorkspace,
-            Option<&AtmosphericTemperatureGradients>,
-        ),
+        workspace_and_temperature: (FastWorkspaces<'_>, Option<&AtmosphericTemperatureGradients>),
         mut gravity_waves: Option<&mut AtmosphericGravityWaves>,
     ) -> Result<LayeredClimateTendency, LayeredTendencyError> {
-        let (workspace, endpoint_temperature) = workspace_and_temperature;
+        let ((workspace, independent_layers), endpoint_temperature) = workspace_and_temperature;
         let physical = state.physical_view();
         let state: &LayeredClimateState = &physical;
         debug_assert_eq!(forcing.grid_fingerprint(), self.grid.fingerprint());
@@ -2301,82 +2354,108 @@ impl<'grid> LayeredTendencySystem<'grid> {
         debug_assert_eq!(workspace.edge_count, self.grid.edges().len());
         let operators = CirculationOperators::new(self.grid);
         let mut tendency = LayeredClimateTendency::zeroed(state);
-        for role in state.active_roles() {
-            check_cancelled(cancellation)?;
-            let height = state.height_anomaly_m(*role).expect("active role");
-            let velocity = state.velocity_m_s(*role).expect("active role");
-            let ocean = matches!(
-                role,
-                ClimateLayerRole::OceanMixedLayer | ClimateLayerRole::OceanThermocline
-            );
-            let permeability = if ocean {
-                ocean_edge_permeability
-            } else {
-                &workspace.open_edges
-            };
-            let reference_thickness =
-                f64::from(state.reference_thickness_m(*role).expect("active role"));
-            // The split stage leaves the atmospheric height gradient and its
-            // C2 continuity (zero here) to the gravity-wave operator.
-            let split_atmosphere = gravity_waves.is_some() && is_atmosphere_role(*role);
-            let reduced_gravity = if split_atmosphere {
-                workspace.vector_scratch.fill([0.0; 3]);
-                workspace.thickness_tendency_m_s.fill(0.0);
-                0.0
-            } else {
-                operators.gradient_and_donor_layer_thickness_tendency_into_cancellable_validated(
-                    height,
-                    velocity,
-                    permeability,
-                    reference_thickness,
-                    self.layer_terrain_floor(*role),
-                    !(state.profile() == ClimateModelProfile::C2LayeredV1
-                        && is_atmosphere_role(*role)),
-                    &mut workspace.vector_scratch,
-                    &mut workspace.thickness_tendency_m_s,
-                    &mut workspace.transport,
+        let split_pressure = gravity_waves.is_some();
+        let fill = |layers: &mut [ActiveLayerTendency],
+                    workspace: &mut LayeredTendencyWorkspace| {
+            let mut maximum_rate = 0.0_f64;
+            for layer in layers {
+                let role = layer.role;
+                check_cancelled(cancellation)?;
+                let height = state.height_anomaly_m(role).expect("active role");
+                let velocity = state.velocity_m_s(role).expect("active role");
+                let ocean = matches!(
+                    role,
+                    ClimateLayerRole::OceanMixedLayer | ClimateLayerRole::OceanThermocline
+                );
+                let permeability = if ocean {
+                    ocean_edge_permeability
+                } else {
+                    &workspace.open_edges
+                };
+                let reference_thickness =
+                    f64::from(state.reference_thickness_m(role).expect("active role"));
+                // The split stage leaves the atmospheric height gradient and its
+                // C2 continuity (zero here) to the gravity-wave operator.
+                let split_atmosphere = split_pressure && is_atmosphere_role(role);
+                let reduced_gravity = if split_atmosphere {
+                    workspace.vector_scratch.fill([0.0; 3]);
+                    workspace.thickness_tendency_m_s.fill(0.0);
+                    0.0
+                } else {
+                    operators
+                        .gradient_and_donor_layer_thickness_tendency_into_cancellable_validated(
+                            height,
+                            velocity,
+                            permeability,
+                            reference_thickness,
+                            self.layer_terrain_floor(role),
+                            !(state.profile() == ClimateModelProfile::C2LayeredV1
+                                && is_atmosphere_role(role)),
+                            &mut workspace.vector_scratch,
+                            &mut workspace.thickness_tendency_m_s,
+                            &mut workspace.transport,
+                            cancellation,
+                        )?;
+                    role_constants(state.profile(), role).0
+                };
+                for (cell, &cell_velocity) in velocity.iter().enumerate() {
+                    if cell % 256 == 0 {
+                        check_cancelled(cancellation)?;
+                    }
+                    layer.height_tendency_m_s[cell] = workspace.thickness_tendency_m_s[cell] as f32;
+                    let radial = self.grid.cells()[cell].center_unit();
+                    let coriolis = operators.coriolis_cell_projected_validated(
+                        cell,
+                        cell_velocity,
+                        EARTH_ROTATION_RATE_RAD_S,
+                    );
+                    let acceleration = std::array::from_fn(|component| {
+                        -reduced_gravity * f64::from(workspace.vector_scratch[cell][component])
+                            + f64::from(coriolis[component])
+                    });
+                    layer.velocity_tendency_m_s2[cell] = tangentize(acceleration, radial);
+                }
+                let viscous_rate = self.horizontal_velocity_diffusion(
+                    state,
+                    role,
+                    ocean_edge_permeability,
+                    workspace,
                     cancellation,
                 )?;
-                role_constants(state.profile(), *role).0
-            };
-            let layer = tendency.layer_mut(*role).expect("active tendency role");
-            for (cell, &cell_velocity) in velocity.iter().enumerate() {
-                if cell % 256 == 0 {
-                    check_cancelled(cancellation)?;
-                }
-                layer.height_tendency_m_s[cell] = workspace.thickness_tendency_m_s[cell] as f32;
-                let radial = self.grid.cells()[cell].center_unit();
-                let coriolis = operators.coriolis_cell_projected_validated(
-                    cell,
-                    cell_velocity,
-                    EARTH_ROTATION_RATE_RAD_S,
-                );
-                let acceleration = std::array::from_fn(|component| {
-                    -reduced_gravity * f64::from(workspace.vector_scratch[cell][component])
-                        + f64::from(coriolis[component])
-                });
-                layer.velocity_tendency_m_s2[cell] = tangentize(acceleration, radial);
-            }
-            let viscous_rate = self.horizontal_velocity_diffusion(
-                state,
-                *role,
-                ocean_edge_permeability,
-                workspace,
-                cancellation,
-            )?;
-            tendency.momentum_transport_rate_s_inv =
-                tendency.momentum_transport_rate_s_inv.max(viscous_rate);
-            let layer = tendency.layer_mut(*role).expect("active tendency role");
-            for cell in 0..self.grid.cell_count() {
-                if cell % 256 == 0 {
-                    check_cancelled(cancellation)?;
-                }
-                for component in 0..3 {
-                    layer.velocity_tendency_m_s2[cell][component] +=
-                        f64::from(workspace.vector_scratch[cell][component]);
+                maximum_rate = maximum_rate.max(viscous_rate);
+                for cell in 0..self.grid.cell_count() {
+                    if cell % 256 == 0 {
+                        check_cancelled(cancellation)?;
+                    }
+                    for component in 0..3 {
+                        layer.velocity_tendency_m_s2[cell][component] +=
+                            f64::from(workspace.vector_scratch[cell][component]);
+                    }
                 }
             }
-        }
+            Ok::<_, LayeredTendencyError>(maximum_rate)
+        };
+        let layers = &mut tendency.active_layers;
+        tendency.momentum_transport_rate_s_inv = if let Some(ocean_workspace) = independent_layers {
+            // The full endpoint has released its scratch. Atmospheric and ocean
+            // layer operators can fill disjoint tendencies before the paired terms.
+            let atmospheric_count = layers
+                .iter()
+                .take_while(|layer| is_atmosphere_role(layer.role))
+                .count();
+            let (atmosphere, ocean) = layers.split_at_mut(atmospheric_count);
+            #[cfg(not(target_arch = "wasm32"))]
+            let (atmospheric, oceanic) = rayon::join(
+                || fill(atmosphere, &mut *workspace),
+                || fill(ocean, ocean_workspace),
+            );
+            #[cfg(target_arch = "wasm32")]
+            let (atmospheric, oceanic) =
+                (fill(atmosphere, workspace), fill(ocean, ocean_workspace));
+            atmospheric?.max(oceanic?)
+        } else {
+            fill(layers, workspace)?
+        };
         if state.profile() == ClimateModelProfile::C2LayeredV1 {
             let fresh_temperature = if endpoint_temperature.is_none() {
                 Some(self.atmospheric_temperature_gradients(state, Some(forcing), cancellation)?)
@@ -2525,6 +2604,7 @@ impl<'grid> LayeredTendencySystem<'grid> {
             OCEAN_HORIZONTAL_EDDY_VISCOSITY_M2_S
         };
         let actual_mass = state.profile() == ClimateModelProfile::C2LayeredV1;
+        let column = self.fluid_layer_depths(state, role);
         debug_assert_eq!(edge_permeability.len(), grid.edges().len());
         debug_assert_eq!(target_acceleration_m_s2.len(), grid.cell_count());
         target_acceleration_m_s2.fill([0.0; 3]);
@@ -2555,10 +2635,7 @@ impl<'grid> LayeredTendencySystem<'grid> {
             let mut conductance =
                 diffusivity_m2_s * permeability * edge.length_m() / edge.center_distance_m();
             let (first_depth, second_depth) = if actual_mass {
-                let depths = (
-                    self.fluid_layer_thickness_m(state, role, first)?,
-                    self.fluid_layer_thickness_m(state, role, second)?,
-                );
+                let depths = (column.at(first)?, column.at(second)?);
                 // Popinet (2020), Basilisk layered/diffusion.h:
                 // H du/dt = div(nu H grad u). A symmetric face depth and
                 // the adjoint (inverse) isometric transport make each face's
@@ -2652,13 +2729,14 @@ impl<'grid> LayeredTendencySystem<'grid> {
         .enumerate()
         {
             let velocity = state.velocity_m_s(role).expect("C2 atmosphere");
+            let column = self.fluid_layer_depths(state, role);
             // Reuse this existing f64 cell buffer for actual depth; the old
             // donor Hdot is no longer needed for explicit C2 atmosphere.
             for (cell, depth) in workspace.thickness_tendency_m_s.iter_mut().enumerate() {
                 if cell % 256 == 0 {
                     check_cancelled(cancellation)?;
                 }
-                *depth = self.fluid_layer_thickness_m(state, role, cell)?;
+                *depth = column.at(cell)?;
             }
             let operators = CirculationOperators::new(self.grid);
             let (volume_flux, face_depth) = operators.reconstruct_layer_faces_cancellable(
@@ -2677,8 +2755,7 @@ impl<'grid> LayeredTendencySystem<'grid> {
                 if cell % 256 == 0 {
                     check_cancelled(cancellation)?;
                 }
-                let volume =
-                    geometry.area_m2() * self.fluid_layer_thickness_m(state, role, cell)?;
+                let volume = geometry.area_m2() * workspace.thickness_tendency_m_s[cell];
                 let mut acceleration = [0.0_f64; 3];
                 let mut exchange_rate = 0.0;
                 let mut amount_rate = 0.0;
@@ -3431,7 +3508,7 @@ impl<'grid> LayeredTendencySystem<'grid> {
         tendency: &mut LayeredClimateTendency,
         cancellation: &BuildCancellation,
     ) -> Result<(), LayeredTendencyError> {
-        let layout = ClimateLayerLayout::for_profile(state.profile());
+        let layout = ClimateLayerLayout::canonical(state.profile());
         let lower_spec = layout
             .layers()
             .iter()
@@ -3502,7 +3579,7 @@ impl<'grid> LayeredTendencySystem<'grid> {
             .expect("C2 upper atmosphere");
         let upper_mass = moisture_column_mass_per_area(state, ClimateLayerRole::UpperAtmosphere);
         let upper_dry_mass = mass_per_area(state, ClimateLayerRole::UpperAtmosphere);
-        let layout = ClimateLayerLayout::for_profile(state.profile());
+        let layout = ClimateLayerLayout::canonical(state.profile());
         let upper_spec = layout
             .layers()
             .iter()
@@ -3616,7 +3693,7 @@ impl<'grid> LayeredTendencySystem<'grid> {
         cancellation: &BuildCancellation,
         tendency: &mut LayeredClimateTendency,
     ) -> Result<(), LayeredTendencyError> {
-        let layout = ClimateLayerLayout::for_profile(state.profile());
+        let layout = ClimateLayerLayout::canonical(state.profile());
         for exchange in layout
             .exchanges()
             .iter()
@@ -3632,6 +3709,11 @@ impl<'grid> LayeredTendencySystem<'grid> {
             let second_velocity = state.velocity_m_s(second_role).expect("pair role");
             let first_mass = mass_per_area(state, first_role);
             let second_mass = mass_per_area(state, second_role);
+            let upper_role = ClimateLayerRole::UpperAtmosphere;
+            let upper_mass = (state.profile() == ClimateModelProfile::C2LayeredV1
+                && first_role == ClimateLayerRole::LowerAtmosphere
+                && second_role == ClimateLayerRole::OceanMixedLayer)
+                .then(|| mass_per_area(state, upper_role));
             for cell in 0..self.grid.cell_count() {
                 if cell % 256 == 0 {
                     check_cancelled(cancellation)?;
@@ -3648,20 +3730,11 @@ impl<'grid> LayeredTendencySystem<'grid> {
                     self.momentum_mass_per_area(state, first_role, first_mass, cell)?;
                 let second_mass =
                     self.momentum_mass_per_area(state, second_role, second_mass, cell)?;
-                let surface_exchange = state.profile() == ClimateModelProfile::C2LayeredV1
-                    && first_role == ClimateLayerRole::LowerAtmosphere
-                    && second_role == ClimateLayerRole::OceanMixedLayer;
-                if surface_exchange {
-                    let upper_role = ClimateLayerRole::UpperAtmosphere;
+                if let Some(upper_mass) = upper_mass {
                     let roles = [first_role, upper_role, second_role];
                     let masses = [
                         first_mass,
-                        self.momentum_mass_per_area(
-                            state,
-                            upper_role,
-                            mass_per_area(state, upper_role),
-                            cell,
-                        )?,
+                        self.momentum_mass_per_area(state, upper_role, upper_mass, cell)?,
                         second_mass,
                     ];
                     let (boundary_velocity, weights) =
@@ -3771,7 +3844,7 @@ impl<'grid> LayeredTendencySystem<'grid> {
         if include_momentum_exchange {
             self.apply_pair_momentum_exchanges(state, forcing, cancellation, tendency)?;
         }
-        let layout = ClimateLayerLayout::for_profile(state.profile());
+        let layout = ClimateLayerLayout::canonical(state.profile());
         let upper_reference_c = if include_heat_exchange {
             upper_atmosphere_reference_air_temperature_c(
                 self.grid,
@@ -4715,7 +4788,7 @@ pub(super) fn atmospheric_thermal_buoyancy_difference_m_s2(
 }
 
 fn mass_per_area(state: &LayeredClimateState, role: ClimateLayerRole) -> f64 {
-    let layout = ClimateLayerLayout::for_profile(state.profile());
+    let layout = ClimateLayerLayout::canonical(state.profile());
     let layer = layout
         .layers()
         .iter()
@@ -4802,7 +4875,7 @@ fn implicit_pair_relaxation_factor(
 /// near-surface value while its dry-air mass spans the whole slab, and water
 /// is concentrated in the lowest couple of kilometres.
 fn moisture_column_mass_per_area(state: &LayeredClimateState, role: ClimateLayerRole) -> f64 {
-    ClimateLayerLayout::for_profile(state.profile()).moisture_column_mass_per_area(role)
+    ClimateLayerLayout::canonical(state.profile()).moisture_column_mass_per_area(role)
 }
 
 fn tangentize(vector: [f64; 3], radial: [f64; 3]) -> [f64; 3] {
@@ -6236,7 +6309,7 @@ mod tests {
                 &forcing,
                 &open,
                 &cancellation,
-                (&mut workspace, None),
+                ((&mut workspace, None), None),
             )
             .unwrap();
         let operators = CirculationOperators::new(&grid);
@@ -6404,11 +6477,11 @@ mod tests {
                     start,
                     (&forcing, &vec![1.0; grid.edges().len()]),
                     step,
-                    &declared,
+                    (&declared, None),
                     (
                         &cancellation,
                         &mut |_| {},
-                        &mut LayeredTendencyWorkspace::for_grid(&grid),
+                        (&mut LayeredTendencyWorkspace::for_grid(&grid), None),
                     ),
                 )
                 .unwrap()
@@ -7677,13 +7750,26 @@ mod tests {
                     &mut full_workspace,
                 )
                 .unwrap();
+            let initial_fast = system
+                .evaluate_fast_with_workspace_validated(
+                    &state,
+                    &forcing,
+                    &open,
+                    &cancellation,
+                    &mut fast_workspace,
+                )
+                .unwrap();
             let reused = integrator
                 .advance_with_declared_tendency_and_phase_observer(
                     &state,
                     (&forcing, &open),
                     step,
-                    &declared,
-                    (&cancellation, &mut |_| {}, &mut fast_workspace),
+                    (&declared, Some(initial_fast)),
+                    (
+                        &cancellation,
+                        &mut |_| {},
+                        (&mut fast_workspace, Some(&mut full_workspace)),
+                    ),
                 )
                 .unwrap();
             assert_eq!(reused, fresh);
@@ -7698,8 +7784,8 @@ mod tests {
                 &state,
                 (&forcing, &open),
                 step,
-                &declared,
-                (&cancellation, &mut |_| {}, &mut fast_workspace),
+                (&declared, None),
+                (&cancellation, &mut |_| {}, (&mut fast_workspace, None)),
             ),
             Err(super::super::ClimateIntegratorError::Cancelled)
         ));

@@ -308,6 +308,12 @@ impl GlobalCirculationGenerator {
         let mut formation_cycles = 0_u16;
         let mut guess = MechanicalGuessOutcome::OwnFas;
         let mut start_correction = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        let parallel_entry = profile == ClimateModelProfile::C2LayeredV1
+            && grid.face_resolution()
+                >= crate::world::natural::NaturalQualityProfile::Draft.climate_face_resolution();
+        #[cfg(all(test, not(target_arch = "wasm32")))]
+        let parallel_entry = parallel_entry && !offline::is_recording();
         for cycle in 0..maximum_formation_cycles {
             let mut cycle_budgets = BudgetAccumulator::new(&grid, &layout, &state, cancellation)?;
             let mut full_workspace = LayeredTendencyWorkspace::for_grid(&grid);
@@ -320,22 +326,51 @@ impl GlobalCirculationGenerator {
                         .map_err(map_state_error)?;
                     observer(GlobalCirculationPhase::TransportStarted);
                     check_cancelled(cancellation)?;
-                    let declared = tendency_system.evaluate_with_workspace_for_step(
-                        &before,
-                        planet,
-                        forcing.ocean_edge_permeability(),
-                        month,
-                        slow_step_seconds,
-                        cancellation,
-                        &mut full_workspace,
-                    )?;
+                    let mut evaluate_full = || {
+                        tendency_system.evaluate_with_workspace_for_step(
+                            &before,
+                            planet,
+                            forcing.ocean_edge_permeability(),
+                            month,
+                            slow_step_seconds,
+                            cancellation,
+                            &mut full_workspace,
+                        )
+                    };
+                    // Both tendencies use the same unmodified state. Only the
+                    // subsequent overturning correction needs the full result.
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let (declared, initial_fast) = if parallel_entry {
+                        let (full, fast) = rayon::join(evaluate_full, || {
+                            tendency_system.evaluate_fast_with_workspace_validated(
+                                &before,
+                                planet,
+                                forcing.ocean_edge_permeability(),
+                                cancellation,
+                                &mut fast_workspace,
+                            )
+                        });
+                        (full?, Some(fast?))
+                    } else {
+                        (evaluate_full()?, None)
+                    };
+                    #[cfg(target_arch = "wasm32")]
+                    let (declared, initial_fast) = (evaluate_full()?, None);
                     observer(GlobalCirculationPhase::TransportCompleted);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let independent_layers = parallel_entry.then_some(&mut full_workspace);
+                    #[cfg(target_arch = "wasm32")]
+                    let independent_layers = None;
                     let result = integrator.advance_with_declared_tendency_and_phase_observer(
                         &before,
                         (planet, forcing.ocean_edge_permeability()),
                         slow_step_seconds,
-                        &declared,
-                        (cancellation, &mut observer, &mut fast_workspace),
+                        (&declared, initial_fast),
+                        (
+                            cancellation,
+                            &mut observer,
+                            (&mut fast_workspace, independent_layers),
+                        ),
                     )?;
                     let diagnostics = result.diagnostics();
                     cycle_budgets.record(
@@ -1124,6 +1159,11 @@ pub(crate) mod offline {
         SCHEDULE.with(Cell::get).unwrap_or_default()
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn is_recording() -> bool {
+        SCHEDULE.with(Cell::get).is_some()
+    }
+
     pub(crate) fn record(update: impl FnOnce(&mut OfflineCapture)) {
         if SCHEDULE.with(Cell::get).is_some() {
             CAPTURE.with(|capture| update(&mut capture.borrow_mut()));
@@ -1268,8 +1308,8 @@ fn advance_mechanical_cycle(
                     state,
                     (context.forcing, context.ocean_edge_permeability),
                     dt,
-                    &declared,
-                    (cancellation, &mut |_| {}, &mut fast_workspace),
+                    (&declared, None),
+                    (cancellation, &mut |_| {}, (&mut fast_workspace, None)),
                 )?;
             *state = result.into_state();
             state.enforce_full_land_ocean_velocity(context.forcing, cancellation)?;
@@ -3838,11 +3878,11 @@ mod tests {
                 &before,
                 (&forcing, &permeability),
                 step,
-                &declared,
+                (&declared, None),
                 (
                     &cancellation,
                     &mut |_| {},
-                    &mut LayeredTendencyWorkspace::for_grid(&grid),
+                    (&mut LayeredTendencyWorkspace::for_grid(&grid), None),
                 ),
             )
             .unwrap();

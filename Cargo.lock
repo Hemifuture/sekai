@@ -700,6 +700,7 @@ dependencies = [
 name = "civ-atlas-terrain"
 version = "0.1.0"
 dependencies = [
+ "rayon",
  "robust",
  "serde",
  "thiserror 2.0.18",

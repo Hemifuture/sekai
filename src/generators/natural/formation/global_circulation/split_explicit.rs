@@ -4,11 +4,11 @@ use super::rk3::{
     validate_step, ClimateDerivative, ClimateIntegratorDiagnostics, ClimateIntegratorError,
     ClimateStepResult,
 };
-use super::tendency::AtmosphericGravityWaves;
+use super::tendency::{AtmosphericGravityWaves, FastWorkspaces};
 use super::{
     ClimateConservationInterpretation, ClimateIntegrationProcedure, FormationProcedureIdentity,
-    GlobalCirculationPhase, LayeredClimateState, LayeredClimateTendency, LayeredTendencyError,
-    LayeredTendencySystem, LayeredTendencyWorkspace,
+    GlobalCirculationPhase, LayeredClimateState, LayeredClimateTendency, LayeredTendencySystem,
+    LayeredTendencyWorkspace,
 };
 use crate::engine::BuildCancellation;
 use crate::generators::natural::circulation::{CirculationOperators, CubedSphereGrid};
@@ -236,8 +236,8 @@ impl<'grid> SplitExplicitRk3Integrator<'grid> {
                 macro_step_seconds,
                 cancellation,
                 observer,
-                &full,
-                &mut fast_workspace,
+                (&full, None),
+                (&mut fast_workspace, None),
             );
         }
 
@@ -267,8 +267,8 @@ impl<'grid> SplitExplicitRk3Integrator<'grid> {
                 slow_step_seconds,
                 cancellation,
                 observer,
-                &full,
-                &mut fast_workspace,
+                (&full, None),
+                (&mut fast_workspace, None),
             )?;
             drop(full);
             diagnostics.accumulate(result.diagnostics());
@@ -298,19 +298,16 @@ impl<'grid> SplitExplicitRk3Integrator<'grid> {
 
     /// Advances one production macro step from the exact full tendency that
     /// the generation driver already retained for its conservation ledger.
-    /// The caller retains scratch storage across steps on this same grid;
-    /// every state-dependent tendency is still recomputed for each endpoint.
+    /// The caller retains scratch storage across steps on this same grid.
+    /// An optional fast tendency must have been evaluated at this same entry
+    /// state with `fast_workspace`, before adding the declared overturning.
     pub(crate) fn advance_with_declared_tendency_and_phase_observer<F>(
         &self,
         state: &LayeredClimateState,
         (forcing, ocean_edge_permeability): (&PlanetForcing, &[f32]),
         macro_step_seconds: f64,
-        declared_full: &LayeredClimateTendency,
-        (cancellation, observer, fast_workspace): (
-            &BuildCancellation,
-            &mut F,
-            &mut LayeredTendencyWorkspace,
-        ),
+        entry: (&LayeredClimateTendency, Option<LayeredClimateTendency>),
+        (cancellation, observer, workspaces): (&BuildCancellation, &mut F, FastWorkspaces<'_>),
     ) -> Result<ClimateStepResult, ClimateIntegratorError>
     where
         F: FnMut(GlobalCirculationPhase),
@@ -328,8 +325,8 @@ impl<'grid> SplitExplicitRk3Integrator<'grid> {
             macro_step_seconds,
             cancellation,
             observer,
-            declared_full,
-            fast_workspace,
+            entry,
+            workspaces,
         )
     }
 
@@ -342,8 +339,8 @@ impl<'grid> SplitExplicitRk3Integrator<'grid> {
         macro_step_seconds: f64,
         cancellation: &BuildCancellation,
         observer: &mut F,
-        full: &LayeredClimateTendency,
-        fast_workspace: &mut LayeredTendencyWorkspace,
+        (full, initial_fast): (&LayeredClimateTendency, Option<LayeredClimateTendency>),
+        (fast_workspace, independent_layers): FastWorkspaces<'_>,
     ) -> Result<ClimateStepResult, ClimateIntegratorError>
     where
         F: FnMut(GlobalCirculationPhase),
@@ -361,13 +358,16 @@ impl<'grid> SplitExplicitRk3Integrator<'grid> {
             cancellation,
         )?;
         let mut endpoint_cfl = 0.0_f64;
-        let mut fast = system.evaluate_fast_with_workspace_validated(
-            state,
-            forcing,
-            ocean_edge_permeability,
-            cancellation,
-            fast_workspace,
-        )?;
+        let mut fast = match initial_fast {
+            Some(fast) => fast,
+            None => system.evaluate_fast_with_workspace_validated(
+                state,
+                forcing,
+                ocean_edge_permeability,
+                cancellation,
+                fast_workspace,
+            )?,
+        };
         if let Some(exchange) = full.overturning_exchange_m_s() {
             system.apply_declared_overturning_momentum(state, exchange, cancellation, &mut fast)?;
         }
@@ -419,7 +419,7 @@ impl<'grid> SplitExplicitRk3Integrator<'grid> {
                 (full, &slow, source_heat),
                 cancellation,
                 observer,
-                fast_workspace,
+                (fast_workspace, independent_layers),
             );
         }
         // Atmospheric T is fixed from this scalar endpoint through the fast
@@ -547,7 +547,7 @@ impl<'grid> SplitExplicitRk3Integrator<'grid> {
         (full, slow, source_heat): (&LayeredClimateTendency, &ClimateDerivative, f64),
         cancellation: &BuildCancellation,
         observer: &mut F,
-        fast_workspace: &mut LayeredTendencyWorkspace,
+        (fast_workspace, mut independent_layers): FastWorkspaces<'_>,
     ) -> Result<ClimateStepResult, ClimateIntegratorError>
     where
         F: FnMut(GlobalCirculationPhase),
@@ -557,9 +557,8 @@ impl<'grid> SplitExplicitRk3Integrator<'grid> {
         // stages, exactly as in the classic cycle.
         let endpoint_temperature =
             system.atmospheric_temperature_gradients(&advanced, Some(forcing), cancellation)?;
-        let open_edges = fast_workspace.open_edges().to_vec();
         let evaluate = |stage: &LayeredClimateState,
-                        workspace: &mut LayeredTendencyWorkspace|
+                        workspaces: FastWorkspaces<'_>|
          -> Result<
             (ClimateDerivative, AtmosphericGravityWaves, f64),
             ClimateIntegratorError,
@@ -569,7 +568,7 @@ impl<'grid> SplitExplicitRk3Integrator<'grid> {
                 forcing,
                 ocean_edge_permeability,
                 cancellation,
-                (workspace, Some(&endpoint_temperature)),
+                (workspaces, Some(&endpoint_temperature)),
             )?;
             if let Some(exchange) = full.overturning_exchange_m_s() {
                 system.apply_declared_overturning_momentum(
@@ -583,7 +582,10 @@ impl<'grid> SplitExplicitRk3Integrator<'grid> {
                 .add(slow, cancellation)?;
             Ok((derivative, waves, value.momentum_transport_rate_s_inv()))
         };
-        let first = evaluate(&advanced, fast_workspace)?;
+        let first = evaluate(
+            &advanced,
+            (fast_workspace, independent_layers.as_deref_mut()),
+        )?;
         // The scalar endpoint can change the actual depths; retain the
         // stricter of the entry and endpoint plans.
         let endpoint_plan =
@@ -611,7 +613,10 @@ impl<'grid> SplitExplicitRk3Integrator<'grid> {
                     Some(first) => first,
                     None => {
                         evaluations += 1;
-                        evaluate(stage.as_ref().unwrap_or(&advanced), fast_workspace)?
+                        evaluate(
+                            stage.as_ref().unwrap_or(&advanced),
+                            (fast_workspace, independent_layers.as_deref_mut()),
+                        )?
                     }
                 };
                 let stage_seconds = fast_step_seconds * fraction;
@@ -630,7 +635,7 @@ impl<'grid> SplitExplicitRk3Integrator<'grid> {
                     &derivative,
                     &waves,
                     (stage_seconds, small_steps as u32),
-                    &open_edges,
+                    fast_workspace,
                     cancellation,
                 )?);
             }
@@ -658,7 +663,7 @@ impl<'grid> SplitExplicitRk3Integrator<'grid> {
         derivative: &ClimateDerivative,
         waves: &AtmosphericGravityWaves,
         (stage_seconds, small_steps): (f64, u32),
-        open_edges: &[f32],
+        workspace: &mut LayeredTendencyWorkspace,
         cancellation: &BuildCancellation,
     ) -> Result<LayeredClimateState, ClimateIntegratorError> {
         const ROLES: [ClimateLayerRole; 2] = [
@@ -674,59 +679,58 @@ impl<'grid> SplitExplicitRk3Integrator<'grid> {
         let small_step_seconds = stage_seconds / f64::from(small_steps);
         let mut edge_flux = vec![0.0_f64; grid.edges().len()];
         let mut thickness_tendency = vec![0.0_f64; grid.cell_count()];
-        let gradients =
-            |heights: &[Vec<f32>; 2]| -> Result<[Vec<[f32; 3]>; 2], ClimateIntegratorError> {
-                let interface = operators
-                    .transient_gradient_with_permeability_cancellable(
-                        &heights[0],
-                        open_edges,
-                        cancellation,
-                    )
-                    .map_err(LayeredTendencyError::from)?;
-                let upper = operators
-                    .transient_gradient_with_permeability_cancellable(
-                        &heights[1],
-                        open_edges,
-                        cancellation,
-                    )
-                    .map_err(LayeredTendencyError::from)?;
-                Ok([interface, upper])
-            };
-        // Half kick of both velocities under the frozen pressure operator.
-        let kick = |velocities: &mut [Vec<[f32; 3]>; 2], gradient: &[Vec<[f32; 3]>; 2]| {
-            let half_step_seconds = 0.5 * small_step_seconds;
+        let gradients = |heights: &[Vec<f32>; 2], workspace: &mut LayeredTendencyWorkspace| {
+            workspace.atmospheric_height_gradients(
+                &operators,
+                [&heights[0], &heights[1]],
+                cancellation,
+            )
+        };
+        let velocity_tendencies = ROLES.map(|role| &derivative.layer(role).velocity);
+        let height_tendencies = ROLES.map(|role| &derivative.layer(role).height);
+        let half_step_seconds = 0.5 * small_step_seconds;
+        // Consecutive half kicks share the pressure and slow tendency. Each
+        // still projects and rounds its own velocity before the next kick.
+        let kick = |velocities: &mut [Vec<[f32; 3]>; 2],
+                    gradient: &[Vec<[f32; 3]>; 2],
+                    opens_next: bool| {
             for cell in 0..grid.cell_count() {
                 let accelerations =
                     waves.accelerations(grid, cell, gradient[0][cell], gradient[1][cell]);
-                for (layer, role) in ROLES.iter().enumerate() {
-                    let rest = derivative.layer(*role).velocity[cell];
-                    let velocity = &mut velocities[layer][cell];
-                    let advanced: [f32; 3] = std::array::from_fn(|component| {
-                        (f64::from(velocity[component])
-                            + half_step_seconds
-                                * (rest[component] + accelerations[layer][component]))
-                            as f32
+                for (layer, velocity) in velocities.iter_mut().enumerate() {
+                    let rest = velocity_tendencies[layer][cell];
+                    let delta: [f64; 3] = std::array::from_fn(|component| {
+                        half_step_seconds * (rest[component] + accelerations[layer][component])
                     });
-                    *velocity = operators.project_tangent_cell_validated(cell, advanced);
+                    let advance = |previous: [f32; 3]| {
+                        let next = std::array::from_fn(|component| {
+                            (f64::from(previous[component]) + delta[component]) as f32
+                        });
+                        operators.project_tangent_cell_validated(cell, next)
+                    };
+                    let velocity = &mut velocity[cell];
+                    *velocity = advance(*velocity);
+                    if opens_next {
+                        *velocity = advance(*velocity);
+                    }
                 }
             }
         };
-        let mut gradient = gradients(&heights)?;
-        for _ in 0..small_steps {
+        kick(&mut velocities, &gradients(&heights, workspace)?, false);
+        for step in 0..small_steps {
             if cancellation.is_cancelled() {
                 return Err(ClimateIntegratorError::Cancelled);
             }
-            kick(&mut velocities, &gradient);
-            for (layer, role) in ROLES.iter().enumerate() {
+            for (layer, height) in heights.iter_mut().enumerate() {
                 waves.thickness_tendency_into(
                     grid,
                     layer,
                     &velocities[layer],
-                    open_edges,
+                    workspace.open_edges(),
                     (&mut edge_flux, &mut thickness_tendency),
                 );
-                let rest = &derivative.layer(*role).height;
-                for (cell, height) in heights[layer].iter_mut().enumerate() {
+                let rest = height_tendencies[layer];
+                for (cell, height) in height.iter_mut().enumerate() {
                     let value = f64::from(*height)
                         + small_step_seconds * (f64::from(rest[cell]) + thickness_tendency[cell]);
                     if !value.is_finite() {
@@ -735,9 +739,11 @@ impl<'grid> SplitExplicitRk3Integrator<'grid> {
                     *height = value as f32;
                 }
             }
-            // The closing kick's gradient opens the next small step.
-            gradient = gradients(&heights)?;
-            kick(&mut velocities, &gradient);
+            kick(
+                &mut velocities,
+                &gradients(&heights, workspace)?,
+                step + 1 < small_steps,
+            );
         }
         let mut result = combine_state(grid, base, &[(stage_seconds, derivative)], cancellation)?;
         for (layer, role) in ROLES.iter().enumerate() {

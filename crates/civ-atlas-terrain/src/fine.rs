@@ -80,7 +80,7 @@ struct FineSource {
 impl FineSource {
     fn new(
         terrain: Arc<Terrain>,
-        cancel: &dyn Fn() -> bool,
+        cancel: &(dyn Fn() -> bool + Sync),
     ) -> Result<(Self, Vec<DenseRiver>), TerrainError> {
         check_cancel(cancel)?;
         let cover = Coverage::new(&terrain.mesh, cancel)?;
@@ -170,12 +170,12 @@ impl FineTerrain {
     /// Build the original fine terrain at one fixed source scale.
     ///
     /// `terrain` supplies the complete coarse author state; `scale` is fixed independently
-    /// of any camera. `cancel` interrupts initialization. Returns a finite bed evaluator
+    /// of any camera. Native raster workers may poll `cancel` concurrently. Returns a finite bed evaluator
     /// and unclosed lake priors, or `Cancelled`/`InvalidOutput` on failure.
     pub fn new(
         terrain: Arc<Terrain>,
         scale: FineScale,
-        cancel: &dyn Fn() -> bool,
+        cancel: &(dyn Fn() -> bool + Sync),
     ) -> Result<Self, TerrainError> {
         let (source, lines) = FineSource::new(terrain, cancel)?;
         Self::from_source(Arc::new(source), &lines, scale, cancel)
@@ -714,16 +714,14 @@ mod tests {
                     Err(TerrainError::Cancelled)
                 );
                 assert_eq!(calls.get(), 4);
-                let calls = std::cell::Cell::new(0);
-                let cancel = || {
-                    calls.set(calls.get() + 1);
-                    calls.get() == 10
-                };
+                use std::sync::atomic::{AtomicUsize, Ordering};
+                let calls = AtomicUsize::new(0);
+                let cancel = || calls.fetch_add(1, Ordering::Relaxed) + 1 >= 10;
                 assert!(matches!(
                     FineTerrain::new(Arc::clone(&source.terrain), scale, &cancel),
                     Err(TerrainError::Cancelled)
                 ));
-                assert_eq!(calls.get(), 10);
+                assert!(calls.load(Ordering::Relaxed) >= 10);
                 assert!(matches!(
                     fine.sample_surface([f64::NAN, 0., 0.]),
                     Err(TerrainError::InvalidDirection)

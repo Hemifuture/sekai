@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Civ Atlas raster.ts/rasterWindow.ts: spherical coverage, interpolation and blur.
+use std::f64::consts::{PI, TAU};
+
+#[cfg(not(target_arch = "wasm32"))]
+use rayon::prelude::*;
+
 use crate::{
     initial_sea_ice,
     mesh::{blur_field, Mesh},
@@ -7,7 +12,6 @@ use crate::{
     util::{check_cancel, smoothstep},
     TerrainError,
 };
-use std::f64::consts::{PI, TAU};
 pub(crate) const WIDTH: usize = crate::terrain::MAP_W as usize;
 pub(crate) const HEIGHT: usize = crate::terrain::MAP_H as usize;
 pub(crate) const BIN: usize = 16;
@@ -244,7 +248,7 @@ impl RasterBase {
     pub(crate) fn new(
         world: &Terrain,
         cover: &Coverage,
-        cancel: &dyn Fn() -> bool,
+        cancel: &(dyn Fn() -> bool + Sync),
     ) -> Result<Self, TerrainError> {
         let m = &world.mesh;
         let n = m.n;
@@ -330,9 +334,13 @@ impl RasterBase {
             })
             .collect();
         let mut elevation = vec![0_f32; WIDTH * HEIGHT];
-        for y in 0..HEIGHT {
+        #[cfg(not(target_arch = "wasm32"))]
+        let rows = elevation.par_chunks_mut(WIDTH);
+        #[cfg(target_arch = "wasm32")]
+        let rows = elevation.chunks_mut(WIDTH);
+        rows.enumerate().try_for_each(|(y, row)| {
             check_cancel(cancel)?;
-            for x in 0..WIDTH {
+            for (x, sample) in row.iter_mut().enumerate() {
                 let xy = [x as f64 + 0.5, y as f64 + 0.5];
                 let (t, w) =
                     cover
@@ -344,11 +352,12 @@ impl RasterBase {
                 let b = w[1] as f32 as f64;
                 let c = 1. - a - b;
                 let ids = cover.triangles[t].nodes;
-                elevation[y * WIDTH + x] = (a * signed[ids[0]] as f64
+                *sample = (a * signed[ids[0]] as f64
                     + b * signed[ids[1]] as f64
                     + c * signed[ids[2]] as f64) as f32;
             }
-        }
+            Ok::<_, TerrainError>(())
+        })?;
         let r = (m.spacing * 0.35 + 0.5).floor().max(1.) as usize;
         let mut scratch = vec![0_f32; elevation.len()];
         blur(&mut elevation, &mut scratch, r, cancel)?;
