@@ -1,3 +1,5 @@
+use std::cell::Cell;
+
 use thiserror::Error;
 
 use super::project::{
@@ -18,6 +20,9 @@ use crate::generators::natural::surface_water_geometry::build_surface_water_geom
 use crate::generators::spatial::{
     remap_extensive_f64_cancellable, remap_intensive_f32_cancellable, ConservativeRemapError,
     ConservativeSurfaceMapBuilder,
+};
+use crate::world::natural::atlas_terrain::{
+    ATLAS_MECHANICAL_COARSE_MIN_CYCLES, ATLAS_MECHANICAL_COARSE_RELATIVE_UPDATE_MAX,
 };
 use crate::world::natural::PlanetForcing;
 use crate::world::natural::{
@@ -110,6 +115,37 @@ impl GlobalCirculationGenerator {
             cancellation,
             |_| {},
         )
+    }
+
+    /// Try the Atlas Standard coarse stopping criterion on validated inputs.
+    /// Returns the validated climate and whether it used a shortened coarse solve.
+    /// A guess-dependent error from an early stop gets one fixed-budget retry.
+    pub(in crate::generators::natural::formation) fn generate_atlas_adaptive(
+        surface: &SphericalSurfaceSnapshot,
+        domain: &ClimateWorkDomainSnapshot,
+        forcing: &GlobalClimateForcing,
+        cancellation: &BuildCancellation,
+    ) -> Result<(GlobalCirculationSnapshot, bool), GlobalCirculationGenerationError> {
+        let profile = ClimateModelProfile::C2LayeredV1;
+        let stopped_early = Cell::new(false);
+        match Self::solve(
+            surface,
+            domain,
+            forcing,
+            profile,
+            SolveRole::AtlasAdaptive(&stopped_early),
+            cancellation,
+            |_| {},
+        ) {
+            Ok(solved) => Ok((solved.snapshot, stopped_early.get())),
+            Err(error) if stopped_early.get() && !error.is_independent_of_initial_guess() => {
+                check_cancelled(cancellation)?;
+                log::debug!("Atlas C2 retry after shortened guess: {error}");
+                Self::generate_from_validated(surface, domain, forcing, profile, cancellation)
+                    .map(|climate| (climate, false))
+            }
+            Err(error) => Err(error),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -430,7 +466,7 @@ impl GlobalCirculationGenerator {
                                     context,
                                     forcing,
                                     &work,
-                                    &mut state,
+                                    (&mut state, None),
                                     cancellation,
                                 )?;
                                 guess = MechanicalGuessOutcome::InjectionRejected;
@@ -439,11 +475,15 @@ impl GlobalCirculationGenerator {
                     }
                     _ => {
                         let guess_timer = trace.map(|_| crate::engine::StageTimer::now());
+                        let adaptive = match role {
+                            SolveRole::AtlasAdaptive(stopped) => Some(stopped),
+                            _ => None,
+                        };
                         let accepted = initialize_atmosphere_mechanics(
                             context,
                             forcing,
                             &work,
-                            &mut state,
+                            (&mut state, adaptive),
                             cancellation,
                         )?;
                         if let (Some(label), Some(guess_timer)) = (trace, guess_timer) {
@@ -631,7 +671,7 @@ fn initialize_atmosphere_mechanics(
     context: (&CubedSphereGrid, &SplitExplicitRk3Integrator<'_>, &[f32]),
     forcing: &GlobalClimateForcing,
     background: &WorkClimatology,
-    state: &mut LayeredClimateState,
+    (state, adaptive): (&mut LayeredClimateState, Option<&Cell<bool>>),
     cancellation: &BuildCancellation,
 ) -> Result<Option<MechanicalAmounts>, GlobalCirculationGenerationError> {
     let (fine_grid, fine_integrator, fine_terrain_floor) = context;
@@ -864,6 +904,10 @@ fn initialize_atmosphere_mechanics(
             .mechanical_coarse_cycles
             .unwrap_or(coarse_cycles);
         for coarse_cycle in 0..coarse_cycles {
+            let completed = coarse_cycle + 1;
+            let previous = adaptive
+                .filter(|_| completed >= ATLAS_MECHANICAL_COARSE_MIN_CYCLES && completed < coarse_cycles)
+                .map(|stop| (stop, std::mem::take(&mut y)));
             if coarse_cycle != 0 {
                 advance_mechanical_cycle(
                     &coarse_context,
@@ -889,6 +933,13 @@ fn initialize_atmosphere_mechanics(
                 cancellation,
             )?;
             candidate.enforce_full_land_ocean_velocity(&coarse_planet, cancellation)?;
+            if let Some((stop, previous)) = previous {
+                if coarse_atmosphere_update_is_small(&coarse_grid, (&restricted_entry, &previous, &y)) {
+                    stop.set(true);
+                    log::debug!("Atlas C2 coarse guess stopped after {completed} cycles");
+                    break;
+                }
+            }
         }
         drop((full_workspace, fast_workspace));
         add_scaled_mechanical_amounts(&mut y, -1.0, &restricted_entry, cancellation)?;
@@ -917,6 +968,7 @@ fn initialize_atmosphere_mechanics(
         Err(GlobalCirculationGenerationError::Cancelled) => {
             return Err(GlobalCirculationGenerationError::Cancelled);
         }
+        Err(error) if adaptive.is_some_and(Cell::get) => return Err(error),
         // Optional coarse rejection leaves the original fine entry unchanged.
         Err(_) => None,
     };
@@ -1075,6 +1127,7 @@ pub(crate) enum MechanicalGuessOutcome {
 #[derive(Debug, Clone, Copy)]
 enum SolveRole<'a> {
     Standalone,
+    AtlasAdaptive(&'a Cell<bool>),
     Start,
     Endpoint(MechanicalGuess<'a>),
 }
@@ -1083,6 +1136,7 @@ impl SolveRole<'_> {
     fn label(self) -> &'static str {
         match self {
             Self::Standalone => "standalone",
+            Self::AtlasAdaptive(_) => "atlas-adaptive",
             Self::Start => "start",
             Self::Endpoint(_) => "endpoint",
         }
@@ -1403,6 +1457,35 @@ const FAS_ATMOSPHERE_ROLES: [ClimateLayerRole; 2] = [
     ClimateLayerRole::LowerAtmosphere,
     ClimateLayerRole::UpperAtmosphere,
 ];
+
+// Each layer's area-weighted update must be small relative to the accumulated
+// correction. Dividing the squared extensive difference by area yields the
+// same norm as weighting an intensive difference by area.
+fn coarse_atmosphere_update_is_small(
+    grid: &CubedSphereGrid,
+    (origin, previous, current): (&MechanicalAmounts, &MechanicalAmounts, &MechanicalAmounts),
+) -> bool {
+    let squared_limit = ATLAS_MECHANICAL_COARSE_RELATIVE_UPDATE_MAX.powi(2);
+    (0..FAS_ATMOSPHERE_ROLES.len()).all(|layer| {
+        let mut increment = [0.0; 2];
+        let mut correction = [0.0; 2];
+        for (cell, geometry) in grid.cells().iter().enumerate() {
+            let inverse_area = geometry.area_m2().recip();
+            for axis in 0..4 {
+                let quantity = usize::from(axis != 0);
+                let current = current[layer][cell][axis];
+                increment[quantity] +=
+                    inverse_area * (current - previous[layer][cell][axis]).powi(2);
+                correction[quantity] +=
+                    inverse_area * (current - origin[layer][cell][axis]).powi(2);
+            }
+        }
+        increment
+            .into_iter()
+            .zip(correction)
+            .all(|(step, total)| step <= squared_limit * total)
+    })
+}
 
 fn pack_mechanical_amounts(
     grid: &CubedSphereGrid,
@@ -3520,6 +3603,31 @@ impl From<ClimateValidationError> for GlobalCirculationGenerationError {
 mod tests {
     use super::*;
     use crate::world::natural::global_circulation_tendency_cell_bytes;
+
+    #[test]
+    fn atlas_coarse_stop_requires_stability_in_both_atmosphere_layers_and_quantities() {
+        let grid =
+            CubedSphereGrid::new(2, crate::world::natural::EARTH_WATER_REFERENCE_RADIUS_M).unwrap();
+        let amounts = |volume, momentum| {
+            vec![vec![[volume, momentum, 0.0, 0.0]; grid.cell_count()]; FAS_ATMOSPHERE_ROLES.len()]
+        };
+        let origin = amounts(100.0, 0.0);
+        let current = amounts(120.0, 30.0);
+        let tolerance = ATLAS_MECHANICAL_COARSE_RELATIVE_UPDATE_MAX;
+        let near = amounts(120.0 - 10.0 * tolerance, 30.0 - 15.0 * tolerance);
+        assert!(coarse_atmosphere_update_is_small(
+            &grid,
+            (&origin, &near, &current)
+        ));
+        for (component, scale) in [(0, 20.0), (1, 30.0)] {
+            let mut far = near.clone();
+            far[1][0][component] -= 2.0 * scale * tolerance * grid.cell_count() as f64;
+            assert!(!coarse_atmosphere_update_is_small(
+                &grid,
+                (&origin, &far, &current)
+            ));
+        }
+    }
 
     #[test]
     fn fas_first_coarse_update_has_the_restricted_fine_image_and_fixed_point() {

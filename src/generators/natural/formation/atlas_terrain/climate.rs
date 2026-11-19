@@ -1,20 +1,95 @@
 //! Same-authority C2 boundary fields; lakes are not connected ocean.
 use super::super::global_circulation::{
-    ClimateBoundaryFields, GlobalClimateForcing, GlobalClimateForcingBuilder,
+    ClimateBoundaryFields, GlobalCirculationGenerator, GlobalClimateForcing,
+    GlobalClimateForcingBuilder,
 };
 use super::{geometry::BuiltGeometry, AtlasGenerationError};
-use crate::engine::BuildCancellation;
+use crate::engine::{BuildCancellation, StageTimer};
 use crate::generators::natural::circulation::CubedSphereGrid;
 use crate::generators::spatial::remap_intensive_f32_cancellable;
 use crate::world::natural::atlas_terrain::AtlasSiteWater;
 use crate::world::natural::{
-    formation_runoff_fraction, ClimateSpec, ClimateWorkDomainSnapshot,
+    formation_runoff_fraction, AtlasCellFields, ClimateModelProfile, ClimateSpec,
+    ClimateWorkDomainSnapshot, GlobalCirculationSnapshot, NaturalQualityProfile,
+    NaturalQualityReport, QualityMetricStatus,
     GLOBAL_CIRCULATION_MECHANICAL_COARSE_RESOLUTION_DIVISOR,
 };
 use crate::world::spatial::{SphericalSurfaceSnapshot, SurfaceRef};
 use civ_atlas_terrain::FineTerrain;
 #[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
+
+/// Solve and validate current climate on the Atlas source bed. A shortlisted
+/// Standard guess must also pass the same physical diagnostics used by the map.
+pub(super) fn solve(
+    (surface, domain, forcing): (
+        &SphericalSurfaceSnapshot,
+        &ClimateWorkDomainSnapshot,
+        &GlobalClimateForcing,
+    ),
+    fields: (&AtlasCellFields, [u8; 32]),
+    cancellation: &BuildCancellation,
+) -> Result<(GlobalCirculationSnapshot, NaturalQualityReport), AtlasGenerationError> {
+    let quality = |climate: &GlobalCirculationSnapshot| -> Result<_, AtlasGenerationError> {
+        use crate::generators::natural::quality::{
+            evaluate_global_circulation_quality_for_atlas_cancellable,
+            validate_global_circulation_quality_report,
+        };
+
+        let report = evaluate_global_circulation_quality_for_atlas_cancellable(
+            surface,
+            fields,
+            forcing,
+            climate,
+            cancellation,
+        )?;
+        validate_global_circulation_quality_report(
+            &report,
+            SurfaceRef::for_spherical(surface),
+            climate.checkpoint().fingerprint(),
+        )
+        .map_err(AtlasGenerationError::Geometry)?;
+        Ok(report)
+    };
+
+    let mut adaptive_elapsed = std::time::Duration::ZERO;
+    if domain.profile() == NaturalQualityProfile::Standard {
+        let start = StageTimer::now();
+        let (climate, shortened) = GlobalCirculationGenerator::generate_atlas_adaptive(
+            surface,
+            domain,
+            forcing,
+            cancellation,
+        )?;
+        adaptive_elapsed = start.elapsed();
+        let report = quality(&climate)?;
+        if !shortened
+            || !report
+                .metrics()
+                .iter()
+                .any(|metric| metric.status() == QualityMetricStatus::Fail)
+        {
+            log::debug!("Atlas C2 ms={}", adaptive_elapsed.as_millis());
+            return Ok((climate, report));
+        }
+        log::debug!("Atlas C2 shortened guess failed a climate diagnostic, retrying fixed budget");
+    }
+
+    let start = StageTimer::now();
+    let climate = GlobalCirculationGenerator::generate_from_validated(
+        surface,
+        domain,
+        forcing,
+        ClimateModelProfile::C2LayeredV1,
+        cancellation,
+    )?;
+    log::debug!(
+        "Atlas C2 ms={}",
+        (adaptive_elapsed + start.elapsed()).as_millis()
+    );
+    let report = quality(&climate)?;
+    Ok((climate, report))
+}
 
 pub(super) fn build_forcing(
     input: (

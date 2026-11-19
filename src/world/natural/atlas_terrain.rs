@@ -19,8 +19,14 @@ use crate::world::CellId;
 /// Identity version for fixed-bed water classes, material prior and current runoff.
 /// Version 5 resolves marine inundation from submerged pathways to source ocean sites.
 pub const ATLAS_TERRAIN_MODEL_VERSION: u32 = 5;
-/// Atomic Atlas product epoch, including its climate-derived potential vegetation.
-pub const ATLAS_CURRENT_VERSION: u32 = 8;
+/// Atomic Atlas product epoch. Version 9 includes the Atlas Standard coarse climate stop.
+pub const ATLAS_CURRENT_VERSION: u32 = 9;
+/// Earliest successful coarse budget measured for both Atlas Standard reference recipes.
+pub(crate) const ATLAS_MECHANICAL_COARSE_MIN_CYCLES: u16 = 36;
+/// Atlas Standard relative area-weighted change for each atmospheric mechanical quantity.
+/// Rounded down from the smaller of the measured worst relative changes at the minimum
+/// budget. See the Atlas coarse-budget measurements and the C2 convergence amendment.
+pub(crate) const ATLAS_MECHANICAL_COARSE_RELATIVE_UPDATE_MAX: f64 = 0.004;
 /// Fixed original zoom scale; camera LOD never changes the author bed.
 pub const ATLAS_FINE_SCALE: civ_atlas_terrain::FineScale = civ_atlas_terrain::FineScale::Four;
 /// Fan quadrature level of the cell water fields: each source fan triangle is

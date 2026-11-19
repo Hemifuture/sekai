@@ -1,5 +1,9 @@
 # Atlas 配方与来源兼容
 
+## Atlas 当前态阶段 9 的 Standard 气候早停
+
+Standard 的 Atlas 机械初猜在现有粗网格上按实测条件停止。候选气候经既有水热和质量检查，随后重算径流、河网及潜在植被。ATLAS_CURRENT_VERSION 进入配方的阶段身份，保存为阶段 8 的配方经现有流程提示升级副本。固定上游来源和海岸连通采用模型 5。[停止规则](superpowers/specs/2026-11-19-atlas-standard-coarse-stopping.md)
+
 ## Atlas 模型 5：由连通地形决定海岸
 
 海源使用真实位于海平面以下的上游海站点。细床上的过水路径决定海水能进入哪些低地，

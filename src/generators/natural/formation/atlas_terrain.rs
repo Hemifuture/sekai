@@ -17,9 +17,9 @@ use crate::engine::{
 };
 use crate::generators::spatial::build_source_voronoi_surface;
 use crate::world::natural::{
-    AtlasTerrainSnapshot, AtlasTerrainValidationError, ClimateModelProfile, ClimateSpec,
-    ClimateWorkDomainSnapshot, HydroErosionSpec, NaturalQualityProfile, ATLAS_CURRENT_VERSION,
-    ATLAS_FINE_SCALE, ATLAS_SUPPORT_DEPTH, EARTH_WATER_REFERENCE_RADIUS_M,
+    AtlasTerrainSnapshot, AtlasTerrainValidationError, ClimateSpec, ClimateWorkDomainSnapshot,
+    HydroErosionSpec, NaturalQualityProfile, ATLAS_CURRENT_VERSION, ATLAS_FINE_SCALE,
+    ATLAS_SUPPORT_DEPTH, EARTH_WATER_REFERENCE_RADIUS_M,
 };
 use crate::world::spatial::{SphericalSurfaceSnapshot, UnitVector3};
 use crate::world::Meters;
@@ -148,24 +148,12 @@ fn finish_current(
         cancellation,
     )?;
     log::debug!("Atlas forcing ms={}", phase.elapsed().as_millis());
-    let phase = crate::engine::StageTimer::now();
-    let climate = super::GlobalCirculationGenerator::generate_from_validated(
-        &surface,
-        domain,
-        &forcing,
-        ClimateModelProfile::C2LayeredV1,
+    let (climate, climate_quality) = climate::solve(
+        (&surface, domain, &forcing),
+        (&geometry.fields, terrain_fingerprint),
         cancellation,
     )?;
-    log::debug!("Atlas C2 ms={}", phase.elapsed().as_millis());
     let phase = crate::engine::StageTimer::now();
-    let climate_quality = crate::generators::natural::quality::evaluate_global_circulation_quality_for_atlas_cancellable(
-        &surface, (&geometry.fields, terrain_fingerprint), &forcing, &climate, cancellation)?;
-    crate::generators::natural::quality::validate_global_circulation_quality_report(
-        &climate_quality,
-        crate::world::spatial::SurfaceRef::for_spherical(&surface),
-        climate.checkpoint().fingerprint(),
-    )
-    .map_err(AtlasGenerationError::Geometry)?;
     let (rivers, runoff_budget) = runoff::build_current_runoff(
         fine.coarse_terrain(),
         &surface,
@@ -174,10 +162,7 @@ fn finish_current(
         &request.hydrology,
         cancellation,
     )?;
-    log::debug!(
-        "Atlas quality/current routing ms={}",
-        phase.elapsed().as_millis()
-    );
+    log::debug!("Atlas current routing ms={}", phase.elapsed().as_millis());
     let phase = crate::engine::StageTimer::now();
     let initial_water_inventory_m3 = geometry
         .fields
