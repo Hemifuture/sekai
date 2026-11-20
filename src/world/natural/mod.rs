@@ -177,9 +177,11 @@ pub use global_circulation::{
     WILD_GLOBAL_LATENT_HEAT_FLUX_MIN_W_M2,
 };
 pub(crate) use global_circulation::{
-    atmosphere_strain_triangle_count, atmosphere_surface_wind_weights,
-    atmospheric_reference_surface_height_m, global_circulation_axisymmetric_band_count,
-    held_suarez_land_friction_forces_n_m2, neutral_surface_momentum_transfer_velocity_m_s,
+    atlas_standard_circulation_model_fingerprint, atmosphere_strain_triangle_count,
+    atmosphere_surface_wind_weights, atmospheric_reference_surface_height_m,
+    expected_global_circulation_dense_state_bytes_at_resolution,
+    global_circulation_axisymmetric_band_count, held_suarez_land_friction_forces_n_m2,
+    mechanical_coarse_face_resolution, neutral_surface_momentum_transfer_velocity_m_s,
     observed_transient_eddy_acceleration_m_s2, p4_momentum_constants_fingerprint,
     p4_thermodynamic_constants_fingerprint, reconstruct_atmosphere_surface_wind_m_s,
     AtmosphereStrainTriangle, ATMOSPHERE_COLUMN_DEPTH_M, BAROCLINIC_REYNOLDS_STRESS_EFFICIENCY,

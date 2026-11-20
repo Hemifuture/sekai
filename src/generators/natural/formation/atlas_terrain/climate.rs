@@ -3,33 +3,75 @@ use super::super::global_circulation::{
     ClimateBoundaryFields, GlobalCirculationGenerator, GlobalClimateForcing,
     GlobalClimateForcingBuilder,
 };
+use super::super::ClimateWorkDomainBuilder;
 use super::{geometry::BuiltGeometry, AtlasGenerationError};
 use crate::engine::{BuildCancellation, StageTimer};
 use crate::generators::natural::circulation::CubedSphereGrid;
 use crate::generators::spatial::remap_intensive_f32_cancellable;
 use crate::world::natural::atlas_terrain::AtlasSiteWater;
 use crate::world::natural::{
-    formation_runoff_fraction, AtlasCellFields, ClimateModelProfile, ClimateSpec,
+    formation_runoff_fraction, mechanical_coarse_face_resolution, ClimateModelProfile, ClimateSpec,
     ClimateWorkDomainSnapshot, GlobalCirculationSnapshot, NaturalQualityProfile,
     NaturalQualityReport, QualityMetricStatus,
-    GLOBAL_CIRCULATION_MECHANICAL_COARSE_RESOLUTION_DIVISOR,
 };
 use crate::world::spatial::{SphericalSurfaceSnapshot, SurfaceRef};
 use civ_atlas_terrain::FineTerrain;
 #[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
 
-/// Solves and validates current climate on the Atlas source bed. The Standard
-/// schedule must also pass the same physical diagnostics used by the map.
+type TerrainClimateInput<'a> = (
+    &'a FineTerrain,
+    &'a SphericalSurfaceSnapshot,
+    &'a BuiltGeometry,
+    [u8; 32],
+);
+
+type CompletedClimate = (GlobalCirculationSnapshot, NaturalQualityReport, [u8; 32]);
+
+/// Publishes a complete climate and the identity of the forcing that produced it.
 pub(super) fn solve(
-    (surface, domain, forcing): (
-        &SphericalSurfaceSnapshot,
-        &ClimateWorkDomainSnapshot,
-        &GlobalClimateForcing,
-    ),
-    fields: (&AtlasCellFields, [u8; 32]),
+    input: TerrainClimateInput<'_>,
+    domain: &ClimateWorkDomainSnapshot,
+    spec: &ClimateSpec,
     cancellation: &BuildCancellation,
-) -> Result<(GlobalCirculationSnapshot, NaturalQualityReport), AtlasGenerationError> {
+) -> Result<CompletedClimate, AtlasGenerationError> {
+    let candidate = solve_on_domain(input, domain, spec, cancellation);
+    if !domain.uses_atlas_standard_resolution() {
+        return candidate;
+    }
+    match candidate {
+        Ok((_, ref report, _)) if quality_rejected(report) => {
+            log::debug!("Atlas reduced C2 grid failed a quality diagnostic");
+        }
+        Err(AtlasGenerationError::Climate(error)) if !error.is_independent_of_initial_guess() => {
+            log::debug!("Atlas reduced C2 grid rejected: {error}");
+        }
+        accepted => return accepted,
+    }
+
+    super::check_cancelled(cancellation)?;
+    let reference = ClimateWorkDomainBuilder::build(input.1, domain.profile(), cancellation)?;
+    solve_on_domain(input, &reference, spec, cancellation)
+}
+
+fn quality_rejected(report: &NaturalQualityReport) -> bool {
+    report
+        .metrics()
+        .iter()
+        .any(|metric| metric.status() == QualityMetricStatus::Fail)
+}
+
+fn solve_on_domain(
+    input: TerrainClimateInput<'_>,
+    domain: &ClimateWorkDomainSnapshot,
+    spec: &ClimateSpec,
+    cancellation: &BuildCancellation,
+) -> Result<CompletedClimate, AtlasGenerationError> {
+    let (_, surface, geometry, terrain_fingerprint) = input;
+    let phase = StageTimer::now();
+    let forcing = build_forcing(input, domain, spec, cancellation)?;
+    log::debug!("Atlas forcing ms={}", phase.elapsed().as_millis());
+    let forcing_fingerprint = *forcing.fingerprint();
     let quality = |climate: &GlobalCirculationSnapshot| -> Result<_, AtlasGenerationError> {
         use crate::generators::natural::quality::{
             evaluate_global_circulation_quality_for_atlas_cancellable,
@@ -38,8 +80,8 @@ pub(super) fn solve(
 
         let report = evaluate_global_circulation_quality_for_atlas_cancellable(
             surface,
-            fields,
-            forcing,
+            (&geometry.fields, terrain_fingerprint),
+            &forcing,
             climate,
             cancellation,
         )?;
@@ -58,19 +100,17 @@ pub(super) fn solve(
         let (climate, used_atlas_schedule) = GlobalCirculationGenerator::generate_atlas_adaptive(
             surface,
             domain,
-            forcing,
+            &forcing,
             cancellation,
         )?;
         adaptive_elapsed = start.elapsed();
         let report = quality(&climate)?;
-        if !used_atlas_schedule
-            || !report
-                .metrics()
-                .iter()
-                .any(|metric| metric.status() == QualityMetricStatus::Fail)
+        if domain.uses_atlas_standard_resolution()
+            || !used_atlas_schedule
+            || !quality_rejected(&report)
         {
             log::debug!("Atlas C2 ms={}", adaptive_elapsed.as_millis());
-            return Ok((climate, report));
+            return Ok((climate, report, forcing_fingerprint));
         }
         log::debug!(
             "Atlas C2 schedule failed a climate diagnostic, retrying the original schedule"
@@ -81,7 +121,7 @@ pub(super) fn solve(
     let climate = GlobalCirculationGenerator::generate_from_validated(
         surface,
         domain,
-        forcing,
+        &forcing,
         ClimateModelProfile::C2LayeredV1,
         cancellation,
     )?;
@@ -90,16 +130,11 @@ pub(super) fn solve(
         (adaptive_elapsed + start.elapsed()).as_millis()
     );
     let report = quality(&climate)?;
-    Ok((climate, report))
+    Ok((climate, report, forcing_fingerprint))
 }
 
 pub(super) fn build_forcing(
-    input: (
-        &FineTerrain,
-        &SphericalSurfaceSnapshot,
-        &BuiltGeometry,
-        [u8; 32],
-    ),
+    input: TerrainClimateInput<'_>,
     domain: &ClimateWorkDomainSnapshot,
     spec: &ClimateSpec,
     cancellation: &BuildCancellation,
@@ -146,7 +181,7 @@ pub(super) fn build_forcing(
         cancellation,
     )?;
     let coarse = CubedSphereGrid::new_cancellable(
-        domain.face_resolution() / GLOBAL_CIRCULATION_MECHANICAL_COARSE_RESOLUTION_DIVISOR,
+        mechanical_coarse_face_resolution(domain.face_resolution()),
         surface.radius().get(),
         &|| cancellation.is_cancelled(),
     )

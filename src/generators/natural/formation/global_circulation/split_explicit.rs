@@ -24,15 +24,15 @@ pub struct SplitExplicitRk3Integrator<'grid> {
     grid: &'grid CubedSphereGrid,
     tendency_system: LayeredTendencySystem<'grid>,
     maximum_fast_step_seconds: f64,
+    maximum_slow_step_seconds: f64,
     gravity_wave_small_step_cfl: f64,
 }
 
 impl<'grid> SplitExplicitRk3Integrator<'grid> {
     /// Splits a validated forcing-phase duration into equal slow steps.
     /// Generation uses this same plan to account for every retained endpoint.
-    pub(crate) fn slow_step_plan(macro_step_seconds: f64) -> (u32, f64) {
-        let count =
-            (macro_step_seconds / GLOBAL_CIRCULATION_MAXIMUM_SLOW_STEP_SECONDS).ceil() as u32;
+    pub(super) fn slow_step_plan(&self, macro_step_seconds: f64) -> (u32, f64) {
+        let count = (macro_step_seconds / self.maximum_slow_step_seconds).ceil() as u32;
         (count, macro_step_seconds / f64::from(count))
     }
 
@@ -49,6 +49,7 @@ impl<'grid> SplitExplicitRk3Integrator<'grid> {
             grid,
             tendency_system: LayeredTendencySystem::new(grid),
             maximum_fast_step_seconds,
+            maximum_slow_step_seconds: GLOBAL_CIRCULATION_MAXIMUM_SLOW_STEP_SECONDS,
             gravity_wave_small_step_cfl: GLOBAL_CIRCULATION_GRAVITY_WAVE_SMALL_STEP_CFL_TARGET,
         })
     }
@@ -85,16 +86,28 @@ impl<'grid> SplitExplicitRk3Integrator<'grid> {
         Ok(integrator)
     }
 
-    /// Use a validated policy target for the C2 gravity-wave substeps.
-    pub(super) fn with_gravity_wave_small_step_cfl(mut self, target: f64) -> Self {
-        debug_assert!(target.is_finite() && target > 0.0);
-        self.gravity_wave_small_step_cfl = target;
+    /// Returns an integrator using the validated slow duration bound and wave CFL target.
+    pub(super) fn with_time_splitting(
+        mut self,
+        maximum_slow_step_seconds: f64,
+        gravity_wave_small_step_cfl: f64,
+    ) -> Self {
+        debug_assert!(maximum_slow_step_seconds.is_finite() && maximum_slow_step_seconds > 0.0);
+        debug_assert!(gravity_wave_small_step_cfl.is_finite() && gravity_wave_small_step_cfl > 0.0);
+        self.maximum_slow_step_seconds = maximum_slow_step_seconds;
+        self.gravity_wave_small_step_cfl = gravity_wave_small_step_cfl;
         self
     }
 
-    /// Returns the C2 small-step target for the matching coarse solve.
-    pub(super) const fn gravity_wave_small_step_cfl(&self) -> f64 {
-        self.gravity_wave_small_step_cfl
+    /// Inherits the fine time splitting and keeps this grid's fast-step bound.
+    pub(super) fn with_inherited_time_splitting(
+        self,
+        fine: &SplitExplicitRk3Integrator<'_>,
+    ) -> Self {
+        self.with_time_splitting(
+            fine.maximum_slow_step_seconds,
+            fine.gravity_wave_small_step_cfl,
+        )
     }
 
     pub(crate) const fn tendency_system(&self) -> LayeredTendencySystem<'grid> {
@@ -231,7 +244,7 @@ impl<'grid> SplitExplicitRk3Integrator<'grid> {
         validate_step(self.grid, state, macro_step_seconds, cancellation)?;
         let mut full_workspace = LayeredTendencyWorkspace::for_grid(self.grid);
         let mut fast_workspace = LayeredTendencyWorkspace::for_grid(self.grid);
-        let (slow_step_count, slow_step_seconds) = Self::slow_step_plan(macro_step_seconds);
+        let (slow_step_count, slow_step_seconds) = self.slow_step_plan(macro_step_seconds);
         if slow_step_count == 1 {
             validate_step(self.grid, state, macro_step_seconds, cancellation)?;
             let full = self.tendency_system.evaluate_with_workspace_for_step(
@@ -327,7 +340,7 @@ impl<'grid> SplitExplicitRk3Integrator<'grid> {
         F: FnMut(GlobalCirculationPhase),
     {
         validate_step(self.grid, state, macro_step_seconds, cancellation)?;
-        if Self::slow_step_plan(macro_step_seconds).0 != 1 {
+        if self.slow_step_plan(macro_step_seconds).0 != 1 {
             return Err(ClimateIntegratorError::InvalidTimeStep {
                 found: macro_step_seconds,
             });
@@ -816,5 +829,30 @@ fn clear_scalar_components(derivative: &mut ClimateDerivative, profile: ClimateM
     }
     if let Some(deep_temperature) = &mut derivative.deep_temperature {
         deep_temperature.fill(0.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SplitExplicitRk3Integrator;
+    use crate::generators::natural::circulation::CubedSphereGrid;
+    use crate::world::natural::atlas_terrain::{
+        ATLAS_GRAVITY_WAVE_SMALL_STEP_CFL_TARGET, ATLAS_STANDARD_MAXIMUM_SLOW_STEP_SECONDS,
+    };
+    use crate::world::natural::GLOBAL_CIRCULATION_MACRO_STEP_SECONDS;
+
+    #[test]
+    fn reduced_atlas_step_plan_keeps_the_complete_forcing_phase() {
+        let grid = CubedSphereGrid::new(2, 6_371_000.0).unwrap();
+        let reference = SplitExplicitRk3Integrator::new(&grid, 300.0).unwrap();
+        let candidate = reference.with_time_splitting(
+            ATLAS_STANDARD_MAXIMUM_SLOW_STEP_SECONDS,
+            ATLAS_GRAVITY_WAVE_SMALL_STEP_CFL_TARGET,
+        );
+        let coarse = reference.with_inherited_time_splitting(&candidate);
+        let phase = GLOBAL_CIRCULATION_MACRO_STEP_SECONDS;
+        assert_eq!(reference.slow_step_plan(phase), (2, phase / 2.0));
+        assert_eq!(candidate.slow_step_plan(phase), (1, phase));
+        assert_eq!(coarse.slow_step_plan(phase), (1, phase));
     }
 }

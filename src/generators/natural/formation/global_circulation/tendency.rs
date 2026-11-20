@@ -6572,10 +6572,8 @@ mod tests {
         let target = crate::world::natural::GLOBAL_CIRCULATION_GRAVITY_WAVE_SMALL_STEP_CFL_TARGET;
         let step = 0.95 * target / entry_rate;
         assert!(step * endpoint_rate > target);
-        assert_eq!(
-            super::super::SplitExplicitRk3Integrator::slow_step_plan(step).0,
-            1
-        );
+        let integrator = super::super::SplitExplicitRk3Integrator::new(&grid, step).unwrap();
+        assert_eq!(integrator.slow_step_plan(step).0, 1);
         let advance = |start: &LayeredClimateState, cooling_k: f32| {
             let mut declared = LayeredClimateTendency::zeroed(start);
             for role in [
@@ -6588,8 +6586,7 @@ mod tests {
                     .temperature_tendency_k_s
                     .fill((-f64::from(cooling_k) / step) as f32);
             }
-            super::super::SplitExplicitRk3Integrator::new(&grid, step)
-                .unwrap()
+            integrator
                 .advance_with_declared_tendency_and_phase_observer(
                     start,
                     (&forcing, &vec![1.0; grid.edges().len()]),
@@ -7845,10 +7842,9 @@ mod tests {
         let system = integrator.tendency_system();
         let mut full_workspace = LayeredTendencyWorkspace::for_grid(&grid);
         let mut fast_workspace = LayeredTendencyWorkspace::for_grid(&grid);
-        let step = super::super::SplitExplicitRk3Integrator::slow_step_plan(
-            super::GLOBAL_CIRCULATION_MACRO_STEP_SECONDS,
-        )
-        .1;
+        let step = integrator
+            .slow_step_plan(super::GLOBAL_CIRCULATION_MACRO_STEP_SECONDS)
+            .1;
         for month in 0..2 {
             state
                 .temperature_c_mut(ClimateLayerRole::LowerAtmosphere)

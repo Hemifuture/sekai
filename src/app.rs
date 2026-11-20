@@ -3174,9 +3174,10 @@ impl eframe::App for TemplateApp {
                             Some(profile) => format!(
                                 "{} 个球面单元｜{}｜单位球呈现",
                                 presentation.globe().cell_count(),
-                                if presentation.document().atlas().is_some() {
+                                if let Some(atlas) = presentation.document().atlas() {
                                     crate::ui::field::localization::atlas_climate_quality_label(
                                         profile,
+                                        atlas.climate_face_resolution(),
                                     )
                                 } else {
                                     quality_tier_short_label(profile).to_owned()

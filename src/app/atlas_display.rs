@@ -12,6 +12,7 @@ use crate::view::{
     SphericalPresentationSource,
 };
 use crate::world::fields::{FieldId, FieldRegistry};
+use crate::world::natural::atlas_terrain::atlas_climate_face_resolution;
 use crate::world::natural::{
     atlas_field_registry, circulation_surface_albedo_field_id, land_ocean_field_id,
     surface_elevation_m_field_id, surface_water_kind_field_id, AtlasTerrainSnapshot,
@@ -113,6 +114,11 @@ impl AtlasFieldDocument {
     pub fn quality_profile(&self) -> NaturalQualityProfile {
         self.snapshot().climate().checkpoint().quality_profile()
     }
+
+    /// Returns the published work grid, including any reference-grid retry.
+    pub(super) fn climate_face_resolution(&self) -> u16 {
+        self.snapshot().climate().work_face_resolution()
+    }
 }
 
 impl FieldDocument for AtlasFieldDocument {
@@ -172,7 +178,7 @@ pub(super) fn show_summary(ui: &mut egui::Ui, document: &AtlasFieldDocument) {
             civ_atlas_terrain::UPSTREAM_PACKAGE_VERSION,
             civ_atlas_terrain::UPSTREAM_REVISION,
         ));
-        let climate_resolution = document.quality_profile().climate_face_resolution();
+        let climate_resolution = document.climate_face_resolution();
         ui.label(text::atlas_source_scales(
             crate::world::natural::ATLAS_FINE_SCALE.pixels_per_unit(),
             document.source_cell_spacing_m(),
@@ -241,6 +247,7 @@ pub(super) fn show_author_controls(
     egui::ComboBox::from_label(text::ATLAS_QUALITY_LABEL)
         .selected_text(text::atlas_climate_quality_label(
             inputs.formation_quality_profile,
+            atlas_climate_face_resolution(inputs.formation_quality_profile),
         ))
         .show_ui(ui, |ui| {
             for profile in [
@@ -251,7 +258,10 @@ pub(super) fn show_author_controls(
                 ui.selectable_value(
                     &mut inputs.formation_quality_profile,
                     profile,
-                    text::atlas_climate_quality_label(profile),
+                    text::atlas_climate_quality_label(
+                        profile,
+                        atlas_climate_face_resolution(profile),
+                    ),
                 );
             }
         });

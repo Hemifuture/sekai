@@ -94,8 +94,11 @@ impl AtlasTerrainGenerator {
         };
         let build_domain = || {
             let phase = crate::engine::StageTimer::now();
-            let domain =
-                super::ClimateWorkDomainBuilder::build(&surface, request.quality, cancellation);
+            let domain = super::ClimateWorkDomainBuilder::build_for_atlas(
+                &surface,
+                request.quality,
+                cancellation,
+            );
             log::debug!(
                 "Atlas climate work domain ms={}",
                 phase.elapsed().as_millis()
@@ -140,17 +143,10 @@ fn finish_current(
         depth,
     );
     log::debug!("Atlas terrain identity ms={}", phase.elapsed().as_millis());
-    let phase = crate::engine::StageTimer::now();
-    let forcing = climate::build_forcing(
+    let (climate, climate_quality, forcing_fingerprint) = climate::solve(
         (&fine, &surface, &geometry, terrain_fingerprint),
         domain,
         &request.climate,
-        cancellation,
-    )?;
-    log::debug!("Atlas forcing ms={}", phase.elapsed().as_millis());
-    let (climate, climate_quality) = climate::solve(
-        (&surface, domain, &forcing),
-        (&geometry.fields, terrain_fingerprint),
         cancellation,
     )?;
     let phase = crate::engine::StageTimer::now();
@@ -181,7 +177,7 @@ fn finish_current(
         vegetation,
         fingerprint: [0; 32],
         terrain_fingerprint,
-        forcing_fingerprint: *forcing.fingerprint(),
+        forcing_fingerprint,
         surface_ref: crate::world::spatial::SurfaceRef::for_spherical(&surface),
         support_depth: depth,
         initial_water_inventory_m3,

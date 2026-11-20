@@ -223,10 +223,11 @@ impl GlobalClimateForcing {
             });
         }
         if let Some(edges) = &self.mechanical_ocean_edge_permeability {
-            let divisor = usize::from(
-                crate::world::natural::GLOBAL_CIRCULATION_MECHANICAL_COARSE_RESOLUTION_DIVISOR,
-            );
-            let expected = domain.climate_surface().edges().len() / divisor.pow(2);
+            let fine = usize::from(domain.face_resolution());
+            let coarse = usize::from(crate::world::natural::mechanical_coarse_face_resolution(
+                domain.face_resolution(),
+            ));
+            let expected = domain.climate_surface().edges().len() / fine.pow(2) * coarse.pow(2);
             if edges.len() != expected {
                 return Err(GlobalClimateForcingError::FieldLengthMismatch {
                     field: "mechanical_ocean_edge_permeability",

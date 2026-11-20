@@ -3,6 +3,7 @@ use thiserror::Error;
 use super::super::circulation::{CubedSphereGrid, CubedSphereGridError};
 use crate::engine::BuildCancellation;
 use crate::generators::spatial::{ConservativeRemapError, ConservativeSurfaceMapBuilder};
+use crate::world::natural::atlas_terrain::atlas_climate_face_resolution;
 use crate::world::natural::{
     climate_work_domain_schema_for_source, ClimateWorkDomainSnapshot,
     ClimateWorkDomainValidationError, NaturalQualityProfile,
@@ -19,8 +20,35 @@ impl ClimateWorkDomainBuilder {
         profile: NaturalQualityProfile,
         cancellation: &BuildCancellation,
     ) -> Result<ClimateWorkDomainSnapshot, ClimateWorkDomainBuildError> {
+        Self::build_at_resolution(
+            source,
+            profile,
+            profile.climate_face_resolution(),
+            cancellation,
+        )
+    }
+
+    /// Builds the preferred Atlas domain for the requested quality.
+    pub(super) fn build_for_atlas(
+        source: &SphericalSurfaceSnapshot,
+        profile: NaturalQualityProfile,
+        cancellation: &BuildCancellation,
+    ) -> Result<ClimateWorkDomainSnapshot, ClimateWorkDomainBuildError> {
+        Self::build_at_resolution(
+            source,
+            profile,
+            atlas_climate_face_resolution(profile),
+            cancellation,
+        )
+    }
+
+    fn build_at_resolution(
+        source: &SphericalSurfaceSnapshot,
+        profile: NaturalQualityProfile,
+        resolution: u16,
+        cancellation: &BuildCancellation,
+    ) -> Result<ClimateWorkDomainSnapshot, ClimateWorkDomainBuildError> {
         check_cancelled(cancellation)?;
-        let resolution = profile.climate_face_resolution();
         let grid = CubedSphereGrid::new_cancellable(resolution, source.radius().get(), &|| {
             cancellation.is_cancelled()
         })

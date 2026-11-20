@@ -70,6 +70,7 @@ pub(crate) fn atlas_current_flow_range(min: f64, max: f64) -> String {
 }
 pub(crate) fn atlas_climate_quality_label(
     profile: crate::world::natural::NaturalQualityProfile,
+    face_resolution: u16,
 ) -> String {
     use crate::world::natural::NaturalQualityProfile;
     let label = match profile {
@@ -77,10 +78,7 @@ pub(crate) fn atlas_climate_quality_label(
         NaturalQualityProfile::Standard => "标准",
         NaturalQualityProfile::High => "高",
     };
-    format!(
-        "{label} · C2 面分辨率 {}",
-        profile.climate_face_resolution()
-    )
+    format!("{label} · C2 面分辨率 {face_resolution}")
 }
 
 /// Formats a measured climate advisory using the report's registered bounds;

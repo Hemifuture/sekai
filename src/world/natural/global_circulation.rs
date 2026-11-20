@@ -4,6 +4,11 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
 
+use super::atlas_terrain::{
+    ATLAS_GRAVITY_WAVE_SMALL_STEP_CFL_TARGET, ATLAS_MECHANICAL_COARSE_MIN_CYCLES,
+    ATLAS_STANDARD_CLIMATE_FACE_RESOLUTION, ATLAS_STANDARD_MAXIMUM_SLOW_STEP_SECONDS,
+    ATLAS_STANDARD_MECHANICAL_FACE_RESOLUTION,
+};
 use super::{
     MonthlyScalarField, MonthlyVector3Field, NaturalQualityProfile, CLIMATE_MONTH_COUNT,
     CLIMATOLOGICAL_YEAR_SECONDS, MEAN_SOLAR_DAY_SECONDS, SECONDS_PER_CLIMATOLOGICAL_MONTH,
@@ -173,6 +178,32 @@ pub const GLOBAL_CIRCULATION_FORMATION_CYCLES_MAX: u16 = 12;
 /// injection (SNESFAS/NASM). This ratio is a numerical work-domain candidate;
 /// the finer-grid comparison and final quality acceptance remain pending.
 pub(crate) const GLOBAL_CIRCULATION_MECHANICAL_COARSE_RESOLUTION_DIVISOR: u16 = 4;
+
+/// Mechanical face resolution paired with a supported C2 work grid.
+pub(crate) const fn mechanical_coarse_face_resolution(fine: u16) -> u16 {
+    if fine == ATLAS_STANDARD_CLIMATE_FACE_RESOLUTION {
+        ATLAS_STANDARD_MECHANICAL_FACE_RESOLUTION
+    } else {
+        fine / GLOBAL_CIRCULATION_MECHANICAL_COARSE_RESOLUTION_DIVISOR
+    }
+}
+
+/// Identity of the reduced Atlas Standard model and its measured formation schedule.
+pub(crate) fn atlas_standard_circulation_model_fingerprint() -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"sekai.atlas-standard-c2-work-grid.v1\0");
+    hasher.update(
+        &crate::generators::natural::formation::global_circulation_model_fingerprint(
+            ClimateModelProfile::C2LayeredV1,
+        ),
+    );
+    hasher.update(&ATLAS_STANDARD_CLIMATE_FACE_RESOLUTION.to_le_bytes());
+    hasher.update(&ATLAS_STANDARD_MECHANICAL_FACE_RESOLUTION.to_le_bytes());
+    hasher.update(&ATLAS_MECHANICAL_COARSE_MIN_CYCLES.to_le_bytes());
+    hasher.update(&ATLAS_GRAVITY_WAVE_SMALL_STEP_CFL_TARGET.to_le_bytes());
+    hasher.update(&ATLAS_STANDARD_MAXIMUM_SLOW_STEP_SECONDS.to_le_bytes());
+    *hasher.finalize().as_bytes()
+}
 /// Candidate number of coarse fixed-background mechanical cycles per FAS update.
 ///
 /// The same-operator iteration-doubling comparison in P4 water-cycle/tropics
@@ -1375,7 +1406,19 @@ pub fn expected_global_circulation_dense_state_bytes(
     profile: ClimateModelProfile,
     output_cells: u32,
 ) -> Option<u64> {
-    let face_resolution = quality_profile.climate_face_resolution();
+    expected_global_circulation_dense_state_bytes_at_resolution(
+        quality_profile.climate_face_resolution(),
+        profile,
+        output_cells,
+    )
+}
+
+/// Dense ownership for an explicit canonical work resolution and source cell count.
+pub(crate) fn expected_global_circulation_dense_state_bytes_at_resolution(
+    face_resolution: u16,
+    profile: ClimateModelProfile,
+    output_cells: u32,
+) -> Option<u64> {
     let band_count = global_circulation_axisymmetric_band_count(face_resolution) as u64;
     let face_resolution = u64::from(face_resolution);
     let climate_cells = 6_u64
@@ -2164,6 +2207,24 @@ impl ClimateCheckpoint {
 
     pub const fn model_fingerprint(&self) -> &[u8; 32] {
         &self.model_fingerprint
+    }
+
+    fn resolved_work_face_resolution(&self) -> Option<u16> {
+        if self.model_fingerprint
+            == crate::generators::natural::formation::global_circulation_model_fingerprint(
+                self.profile,
+            )
+        {
+            Some(self.quality_profile.climate_face_resolution())
+        } else if self.quality_profile == NaturalQualityProfile::Standard
+            && self.profile == ClimateModelProfile::C2LayeredV1
+            && self.integrator == ProductionIntegratorId::SplitExplicitRk3V1
+            && self.model_fingerprint == atlas_standard_circulation_model_fingerprint()
+        {
+            Some(ATLAS_STANDARD_CLIMATE_FACE_RESOLUTION)
+        } else {
+            None
+        }
     }
 
     pub const fn input_fingerprint(&self) -> &[u8; 32] {
@@ -4214,15 +4275,18 @@ impl GlobalCirculationSnapshot {
                 },
             );
         }
-        if self.checkpoint.model_fingerprint()
-            != &crate::generators::natural::formation::global_circulation_model_fingerprint(profile)
-        {
-            return Err(
+        let work_face_resolution = self
+            .checkpoint
+            .resolved_work_face_resolution()
+            .filter(|&resolution| {
+                resolution != ATLAS_STANDARD_CLIMATE_FACE_RESOLUTION
+                    || self.surface_ref.geometry_kind() == SurfaceGeometryKind::SphericalPolygonV3
+            })
+            .ok_or(
                 GlobalCirculationValidationError::CheckpointIdentityMismatch {
                     field: "model_fingerprint",
                 },
-            );
-        }
+            )?;
         let expected_phase_steps = u32::from(self.solve_report.formation_cycles())
             .checked_mul(CLIMATE_MONTH_COUNT as u32)
             .ok_or(GlobalCirculationValidationError::SolveWorkMismatch {
@@ -4259,14 +4323,15 @@ impl GlobalCirculationSnapshot {
                 field: "fast_substeps",
             });
         }
-        let expected_dense_state_bytes = expected_global_circulation_dense_state_bytes(
-            self.checkpoint.quality_profile(),
-            profile,
-            self.surface_ref.cell_count(),
-        )
-        .ok_or(GlobalCirculationValidationError::SolveWorkMismatch {
-            field: "dense_state_bytes",
-        })?;
+        let expected_dense_state_bytes =
+            expected_global_circulation_dense_state_bytes_at_resolution(
+                work_face_resolution,
+                profile,
+                self.surface_ref.cell_count(),
+            )
+            .ok_or(GlobalCirculationValidationError::SolveWorkMismatch {
+                field: "dense_state_bytes",
+            })?;
         if self.solve_report.dense_state_bytes() != expected_dense_state_bytes {
             return Err(GlobalCirculationValidationError::SolveWorkMismatch {
                 field: "dense_state_bytes",
@@ -4336,13 +4401,13 @@ impl GlobalCirculationSnapshot {
         let reconstructed_grid = match cancellation {
             Some(cancelled) => {
                 crate::generators::natural::circulation::CubedSphereGrid::new_cancellable(
-                    self.checkpoint.quality_profile().climate_face_resolution(),
+                    self.work_face_resolution(),
                     surface.radius().get(),
                     cancelled,
                 )
             }
             None => crate::generators::natural::circulation::CubedSphereGrid::new(
-                self.checkpoint.quality_profile().climate_face_resolution(),
+                self.work_face_resolution(),
                 surface.radius().get(),
             ),
         }
@@ -4410,6 +4475,13 @@ impl GlobalCirculationSnapshot {
 
     pub const fn checkpoint(&self) -> &ClimateCheckpoint {
         &self.checkpoint
+    }
+
+    /// Actual work resolution carried by the validated climate model identity.
+    pub(crate) fn work_face_resolution(&self) -> u16 {
+        self.checkpoint
+            .resolved_work_face_resolution()
+            .expect("validated circulation model identity")
     }
 
     pub const fn solve_report(&self) -> &ClimateSolveReport {
@@ -4785,7 +4857,10 @@ impl ClimateWorkDomainSnapshot {
             });
         }
         let expected_resolution = self.profile.climate_face_resolution();
-        if self.face_resolution != expected_resolution {
+        if self.face_resolution != expected_resolution
+            && !(self.uses_atlas_standard_resolution()
+                && self.source_ref.geometry_kind() == SurfaceGeometryKind::SphericalPolygonV3)
+        {
             return Err(ClimateWorkDomainValidationError::FaceResolutionMismatch {
                 profile: self.profile,
                 found: self.face_resolution,
@@ -5034,6 +5109,12 @@ impl ClimateWorkDomainSnapshot {
 
     pub const fn face_resolution(&self) -> u16 {
         self.face_resolution
+    }
+
+    /// Whether the validated domain is reserved for Atlas Standard's reduced solve.
+    pub(crate) const fn uses_atlas_standard_resolution(&self) -> bool {
+        matches!(self.profile, NaturalQualityProfile::Standard)
+            && self.face_resolution == ATLAS_STANDARD_CLIMATE_FACE_RESOLUTION
     }
 
     pub const fn source_ref(&self) -> SurfaceRef {
@@ -5304,6 +5385,61 @@ mod memory_inventory_tests {
         LayeredClimateState, LayeredTendencySystem, LayeredTendencyWorkspace,
     };
     use crate::world::natural::PlanetForcing;
+
+    #[test]
+    fn atlas_model_identity_resolves_only_the_standard_c2_work_grid() {
+        let checkpoint = |quality, profile, model, integrator| {
+            ClimateCheckpoint::new(
+                quality,
+                profile,
+                integrator,
+                [1; 32],
+                [2; 32],
+                model,
+                [3; 32],
+                ClimateQuantizationId::DeterministicF64V1,
+                CLIMATE_MONTH_COUNT as u32,
+                [4; 32],
+            )
+            .unwrap()
+        };
+        let standard = NaturalQualityProfile::Standard;
+        let c2 = ClimateModelProfile::C2LayeredV1;
+        let split_explicit = ProductionIntegratorId::SplitExplicitRk3V1;
+        let atlas = atlas_standard_circulation_model_fingerprint();
+        let encoded = serde_json::to_vec(&checkpoint(standard, c2, atlas, split_explicit)).unwrap();
+        let decoded: ClimateCheckpoint = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(
+            decoded.resolved_work_face_resolution(),
+            Some(ATLAS_STANDARD_CLIMATE_FACE_RESOLUTION)
+        );
+        let original =
+            crate::generators::natural::formation::global_circulation_model_fingerprint(c2);
+        assert_eq!(
+            checkpoint(standard, c2, original, split_explicit).resolved_work_face_resolution(),
+            Some(standard.climate_face_resolution())
+        );
+        assert_eq!(
+            checkpoint(NaturalQualityProfile::Draft, c2, atlas, split_explicit)
+                .resolved_work_face_resolution(),
+            None
+        );
+        assert_eq!(
+            checkpoint(
+                standard,
+                ClimateModelProfile::C1SingleLayerV1,
+                atlas,
+                split_explicit,
+            )
+            .resolved_work_face_resolution(),
+            None
+        );
+        let wrong_integrator = ProductionIntegratorId::ImexCrankNicolsonV1;
+        assert_eq!(
+            checkpoint(standard, c2, atlas, wrong_integrator).resolved_work_face_resolution(),
+            None
+        );
+    }
 
     #[test]
     fn formation_memory_inventory_includes_every_workspace_buffer() {

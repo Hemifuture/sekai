@@ -86,7 +86,7 @@ fn inputs(world: &SphericalWorldFieldDocument) -> Option<SiteClimatologyInputs<'
             climate: document.snapshot().climate(),
             surface_water: &document.water,
             elevation_m: document.snapshot().fields().exposed_elevation_m(),
-            climate_face_resolution: document.quality_profile().climate_face_resolution(),
+            climate_face_resolution: document.climate_face_resolution(),
         });
     }
     let document = world.formation()?;

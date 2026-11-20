@@ -24,21 +24,22 @@ use crate::generators::spatial::{
 use crate::world::natural::atlas_terrain::{
     ATLAS_CURRENT_VERSION, ATLAS_GRAVITY_WAVE_SMALL_STEP_CFL_TARGET,
     ATLAS_MECHANICAL_COARSE_MIN_CYCLES, ATLAS_MECHANICAL_COARSE_RELATIVE_UPDATE_MAX,
+    ATLAS_STANDARD_CLIMATE_FACE_RESOLUTION, ATLAS_STANDARD_MAXIMUM_SLOW_STEP_SECONDS,
 };
 use crate::world::natural::PlanetForcing;
 use crate::world::natural::{
-    atmosphere_surface_wind_weights, expected_global_circulation_dense_state_bytes,
-    global_circulation_schema_for_source, reconstruct_atmosphere_surface_wind_m_s,
-    water_cycle_relative_imbalance, ClimateBudgetReport, ClimateCapabilitySet, ClimateCheckpoint,
-    ClimateCheckpointError, ClimateLayerLayout, ClimateLayerRole, ClimateModelProfile,
-    ClimateQuantizationId, ClimateRemapReport, ClimateReportError, ClimateSolveReport,
-    ClimateValidationError, ClimateWorkDomainSnapshot, ClimateWorkDomainValidationError,
-    GlobalCirculationFields, GlobalCirculationSnapshot, GlobalCirculationValidationError,
-    MonthlyScalarField, MonthlyVector3Field, CLIMATE_MONTH_COUNT,
+    atlas_standard_circulation_model_fingerprint, atmosphere_surface_wind_weights,
+    expected_global_circulation_dense_state_bytes_at_resolution,
+    global_circulation_schema_for_source, mechanical_coarse_face_resolution,
+    reconstruct_atmosphere_surface_wind_m_s, water_cycle_relative_imbalance, ClimateBudgetReport,
+    ClimateCapabilitySet, ClimateCheckpoint, ClimateCheckpointError, ClimateLayerLayout,
+    ClimateLayerRole, ClimateModelProfile, ClimateQuantizationId, ClimateRemapReport,
+    ClimateReportError, ClimateSolveReport, ClimateValidationError, ClimateWorkDomainSnapshot,
+    ClimateWorkDomainValidationError, GlobalCirculationFields, GlobalCirculationSnapshot,
+    GlobalCirculationValidationError, MonthlyScalarField, MonthlyVector3Field, CLIMATE_MONTH_COUNT,
     EARTH_NOMINAL_TOTAL_SOLAR_IRRADIANCE_W_M2, EARTH_ROTATION_RATE_RAD_S,
     GLOBAL_CIRCULATION_FAST_CFL_TARGET, GLOBAL_CIRCULATION_MACRO_STEP_SECONDS,
-    GLOBAL_CIRCULATION_MECHANICAL_COARSE_CYCLES,
-    GLOBAL_CIRCULATION_MECHANICAL_COARSE_RESOLUTION_DIVISOR,
+    GLOBAL_CIRCULATION_MAXIMUM_SLOW_STEP_SECONDS, GLOBAL_CIRCULATION_MECHANICAL_COARSE_CYCLES,
     GLOBAL_CIRCULATION_REFERENCE_WAVE_SPEED_M_S, GLOBAL_CIRCULATION_TOA_NET_ABS_MAX_W_M2,
     GLOBAL_CIRCULATION_WATER_CYCLE_RELATIVE_IMBALANCE_MAX, WATER_VAPORIZATION_LATENT_HEAT_J_KG,
 };
@@ -120,7 +121,8 @@ impl GlobalCirculationGenerator {
 
     /// Tries the Atlas Standard C2 schedule on validated inputs.
     /// Returns the validated climate and whether the Atlas schedule produced it.
-    /// A numerical rejection gets one retry with the original schedule.
+    /// The reference grid can retry its original schedule. A numerical rejection
+    /// on the reduced grid is returned to Atlas to rebuild its reference forcing.
     pub(in crate::generators::natural::formation) fn generate_atlas_adaptive(
         surface: &SphericalSurfaceSnapshot,
         domain: &ClimateWorkDomainSnapshot,
@@ -139,7 +141,10 @@ impl GlobalCirculationGenerator {
             |_| {},
         ) {
             Ok(solved) => Ok((solved.snapshot, true)),
-            Err(error) if !error.is_independent_of_initial_guess() => {
+            Err(error)
+                if !domain.uses_atlas_standard_resolution()
+                    && !error.is_independent_of_initial_guess() =>
+            {
                 check_cancelled(cancellation)?;
                 log::debug!("Atlas C2 retry with the original schedule: {error}");
                 Self::generate_from_validated(surface, domain, forcing, profile, cancellation)
@@ -275,6 +280,16 @@ impl GlobalCirculationGenerator {
             }
         })?;
         domain.validate_binding_against(surface)?;
+        let atlas_standard_policy = matches!(role, SolveRole::AtlasAdaptive(_));
+        let reduced_atlas_domain = domain.uses_atlas_standard_resolution();
+        if reduced_atlas_domain && !atlas_standard_policy {
+            return Err(ClimateWorkDomainValidationError::FaceResolutionMismatch {
+                profile: domain.profile(),
+                found: domain.face_resolution(),
+                expected: domain.profile().climate_face_resolution(),
+            }
+            .into());
+        }
         check_cancelled(cancellation)?;
         forcing.validate_payload_against_cancellable(domain, cancellation)?;
         check_cancelled(cancellation)?;
@@ -317,9 +332,16 @@ impl GlobalCirculationGenerator {
             &terrain_floor_m,
             fast_step_seconds,
         )?;
-        let atlas_standard_policy = matches!(role, SolveRole::AtlasAdaptive(_));
-        let integrator = if atlas_standard_policy {
-            integrator.with_gravity_wave_small_step_cfl(ATLAS_GRAVITY_WAVE_SMALL_STEP_CFL_TARGET)
+        let integrator = if reduced_atlas_domain {
+            integrator.with_time_splitting(
+                ATLAS_STANDARD_MAXIMUM_SLOW_STEP_SECONDS,
+                ATLAS_GRAVITY_WAVE_SMALL_STEP_CFL_TARGET,
+            )
+        } else if atlas_standard_policy {
+            integrator.with_time_splitting(
+                GLOBAL_CIRCULATION_MAXIMUM_SLOW_STEP_SECONDS,
+                ATLAS_GRAVITY_WAVE_SMALL_STEP_CFL_TARGET,
+            )
         } else {
             integrator
         };
@@ -345,7 +367,7 @@ impl GlobalCirculationGenerator {
         let mut work = WorkClimatology::new(grid.cell_count(), profile);
         let tendency_system = integrator.tendency_system();
         let (slow_step_count, slow_step_seconds) =
-            SplitExplicitRk3Integrator::slow_step_plan(GLOBAL_CIRCULATION_MACRO_STEP_SECONDS);
+            integrator.slow_step_plan(GLOBAL_CIRCULATION_MACRO_STEP_SECONDS);
         observer(GlobalCirculationPhase::SolverEntered);
         check_cancelled(cancellation)?;
 
@@ -528,7 +550,7 @@ impl GlobalCirculationGenerator {
             if needs_moisture_preconditioning {
                 precondition_periodic_moisture(
                     &grid,
-                    &tendency_system,
+                    &integrator,
                     planet,
                     forcing.ocean_edge_permeability(),
                     &work,
@@ -578,8 +600,8 @@ impl GlobalCirculationGenerator {
         )?;
         #[cfg(test)]
         offline::record(|capture| capture.fields = Some(fields.clone()));
-        let dense_state_bytes = expected_global_circulation_dense_state_bytes(
-            domain.profile(),
+        let dense_state_bytes = expected_global_circulation_dense_state_bytes_at_resolution(
+            domain.face_resolution(),
             profile,
             surface.cells().len() as u32,
         )
@@ -610,11 +632,16 @@ impl GlobalCirculationGenerator {
             }
             _ => None,
         };
+        let model_fingerprint = if reduced_atlas_domain {
+            atlas_standard_circulation_model_fingerprint()
+        } else {
+            super::global_circulation_model_fingerprint(profile)
+        };
         let input_fingerprint = input_fingerprint(
             surface_ref,
             domain,
             forcing,
-            &layout,
+            &model_fingerprint,
             (reused, atlas_standard_policy),
             cancellation,
         )?;
@@ -624,7 +651,7 @@ impl GlobalCirculationGenerator {
             SELECTED_PRODUCTION_INTEGRATOR,
             *grid.fingerprint(),
             *forcing.fingerprint(),
-            super::global_circulation_model_fingerprint(profile),
+            model_fingerprint,
             input_fingerprint,
             ClimateQuantizationId::DeterministicF64V1,
             u32::from(formation_cycles) * CLIMATE_MONTH_COUNT as u32,
@@ -688,6 +715,7 @@ fn initialize_atmosphere_mechanics(
     cancellation: &BuildCancellation,
 ) -> Result<Option<MechanicalAmounts>, GlobalCirculationGenerationError> {
     let (fine_grid, fine_integrator, fine_terrain_floor) = context;
+    let reduced_atlas_grid = fine_grid.face_resolution() == ATLAS_STANDARD_CLIMATE_FACE_RESOLUTION;
     let cancelled = || cancellation.is_cancelled();
     let fine_planet = forcing.planet_forcing();
     let fine_context = MechanicalCycleContext {
@@ -744,7 +772,7 @@ fn initialize_atmosphere_mechanics(
         GlobalCirculationGenerationError,
     > {
         let coarse_grid = CubedSphereGrid::new_cancellable(
-            fine_grid.face_resolution() / GLOBAL_CIRCULATION_MECHANICAL_COARSE_RESOLUTION_DIVISOR,
+            mechanical_coarse_face_resolution(fine_grid.face_resolution()),
             fine_grid.radius_m(),
             &cancelled,
         )
@@ -821,7 +849,7 @@ fn initialize_atmosphere_mechanics(
             ),
             stable_fast_step_seconds(&coarse_grid),
         )?
-        .with_gravity_wave_small_step_cfl(fine_integrator.gravity_wave_small_step_cfl());
+        .with_inherited_time_splitting(fine_integrator);
         let air_temperature = monthly(&background.air_temperature)?;
         let upper_temperature = monthly(
             background
@@ -912,7 +940,11 @@ fn initialize_atmosphere_mechanics(
         // Thus tau=R Phi_f(x)-Phi_c(Rx), and y_next=Phi_c(y)+tau.
         // This first coarse evaluation serves both tau and update number one.
         let (tau, mut y) = fas_first_coarse_update(tau, first_coarse_image, cancellation)?;
-        let coarse_cycles = GLOBAL_CIRCULATION_MECHANICAL_COARSE_CYCLES;
+        let coarse_cycles = if reduced_atlas_grid {
+            ATLAS_MECHANICAL_COARSE_MIN_CYCLES
+        } else {
+            GLOBAL_CIRCULATION_MECHANICAL_COARSE_CYCLES
+        };
         #[cfg(test)]
         let coarse_cycles = offline::schedule()
             .mechanical_coarse_cycles
@@ -982,7 +1014,7 @@ fn initialize_atmosphere_mechanics(
         Err(GlobalCirculationGenerationError::Cancelled) => {
             return Err(GlobalCirculationGenerationError::Cancelled);
         }
-        Err(error) if adaptive.is_some_and(Cell::get) => return Err(error),
+        Err(error) if reduced_atlas_grid || adaptive.is_some_and(Cell::get) => return Err(error),
         // Optional coarse rejection leaves the original fine entry unchanged.
         Err(_) => None,
     };
@@ -1301,8 +1333,7 @@ fn parallel_layer_evaluation(profile: ClimateModelProfile, grid: &CubedSphereGri
     }
     cfg!(not(target_arch = "wasm32"))
         && profile == ClimateModelProfile::C2LayeredV1
-        && grid.face_resolution()
-            >= crate::world::natural::NaturalQualityProfile::Draft.climate_face_resolution()
+        && grid.face_resolution() >= ATLAS_STANDARD_CLIMATE_FACE_RESOLUTION
 }
 
 fn evaluate_slow_step(
@@ -1351,8 +1382,9 @@ fn advance_mechanical_cycle(
     ),
     cancellation: &BuildCancellation,
 ) -> Result<(), GlobalCirculationGenerationError> {
-    let (slow_steps, dt) =
-        SplitExplicitRk3Integrator::slow_step_plan(GLOBAL_CIRCULATION_MACRO_STEP_SECONDS);
+    let (slow_steps, dt) = context
+        .integrator
+        .slow_step_plan(GLOBAL_CIRCULATION_MACRO_STEP_SECONDS);
     let parallel_entry = parallel_layer_evaluation(state.profile(), context.grid);
     for month in 0..CLIMATE_MONTH_COUNT {
         let previous = (month + CLIMATE_MONTH_COUNT - 1) % CLIMATE_MONTH_COUNT;
@@ -1822,7 +1854,7 @@ fn periodic_moisture_root_target() -> f64 {
 /// existing formation-cycle horizon.
 fn precondition_periodic_moisture(
     grid: &CubedSphereGrid,
-    tendency_system: &LayeredTendencySystem<'_>,
+    integrator: &SplitExplicitRk3Integrator<'_>,
     forcing: &crate::world::natural::PlanetForcing,
     ocean_edge_permeability: &[f32],
     monthly_background: &WorkClimatology,
@@ -1834,7 +1866,7 @@ fn precondition_periodic_moisture(
         .map_err(map_state_error)?;
     let base_budget = probe_thermodynamic_water_cycle(
         grid,
-        tendency_system,
+        integrator,
         forcing,
         ocean_edge_permeability,
         monthly_background,
@@ -1853,7 +1885,7 @@ fn precondition_periodic_moisture(
     let (initial_boundary_scale, initial_midpoint_scale) = initial_moisture_probe_scales(wet);
     let mut boundary_probe = evaluate_scaled_moisture_probe(
         grid,
-        tendency_system,
+        integrator,
         forcing,
         ocean_edge_permeability,
         monthly_background,
@@ -1864,7 +1896,7 @@ fn precondition_periodic_moisture(
     )?;
     let midpoint_probe = evaluate_scaled_moisture_probe(
         grid,
-        tendency_system,
+        integrator,
         forcing,
         ocean_edge_permeability,
         monthly_background,
@@ -1901,7 +1933,7 @@ fn precondition_periodic_moisture(
             };
             boundary_probe = evaluate_scaled_moisture_probe(
                 grid,
-                tendency_system,
+                integrator,
                 forcing,
                 ocean_edge_permeability,
                 monthly_background,
@@ -1948,7 +1980,7 @@ fn precondition_periodic_moisture(
         } else {
             evaluate_scaled_moisture_probe(
                 grid,
-                tendency_system,
+                integrator,
                 forcing,
                 ocean_edge_permeability,
                 monthly_background,
@@ -1988,7 +2020,7 @@ fn precondition_periodic_moisture(
         };
         let candidate = evaluate_scaled_moisture_probe(
             grid,
-            tendency_system,
+            integrator,
             forcing,
             ocean_edge_permeability,
             monthly_background,
@@ -2046,7 +2078,7 @@ const fn initial_moisture_probe_scales(wet: bool) -> (f64, f64) {
 #[allow(clippy::too_many_arguments)]
 fn evaluate_scaled_moisture_probe(
     grid: &CubedSphereGrid,
-    tendency_system: &LayeredTendencySystem<'_>,
+    integrator: &SplitExplicitRk3Integrator<'_>,
     forcing: &crate::world::natural::PlanetForcing,
     ocean_edge_permeability: &[f32],
     monthly_background: &WorkClimatology,
@@ -2061,7 +2093,7 @@ fn evaluate_scaled_moisture_probe(
     scale_moisture(base, boundary, scale, &mut initial);
     let budget = probe_thermodynamic_water_cycle(
         grid,
-        tendency_system,
+        integrator,
         forcing,
         ocean_edge_permeability,
         monthly_background,
@@ -2182,7 +2214,7 @@ fn scale_moisture_value(base: f32, boundary: f32, scale: f64) -> f32 {
 
 fn probe_thermodynamic_water_cycle(
     grid: &CubedSphereGrid,
-    tendency_system: &LayeredTendencySystem<'_>,
+    integrator: &SplitExplicitRk3Integrator<'_>,
     forcing: &crate::world::natural::PlanetForcing,
     ocean_edge_permeability: &[f32],
     monthly_background: &WorkClimatology,
@@ -2199,8 +2231,9 @@ fn probe_thermodynamic_water_cycle(
     let total_area = grid.cells().iter().map(|cell| cell.area_m2()).sum::<f64>();
     let mut evaporation = 0.0_f64;
     let mut precipitation = 0.0_f64;
+    let tendency_system = integrator.tendency_system();
     let (slow_step_count, slow_step_seconds) =
-        SplitExplicitRk3Integrator::slow_step_plan(GLOBAL_CIRCULATION_MACRO_STEP_SECONDS);
+        integrator.slow_step_plan(GLOBAL_CIRCULATION_MACRO_STEP_SECONDS);
     let phase_weight = slow_step_seconds / GLOBAL_CIRCULATION_MACRO_STEP_SECONDS;
     for month in 0..CLIMATE_MONTH_COUNT {
         check_cancelled(cancellation)?;
@@ -3390,7 +3423,7 @@ fn input_fingerprint(
     surface_ref: SurfaceRef,
     domain: &ClimateWorkDomainSnapshot,
     forcing: &GlobalClimateForcing,
-    layout: &ClimateLayerLayout,
+    model_fingerprint: &[u8; 32],
     (reused, atlas_standard_policy): (Option<&StartAtmosphereFasCorrection>, bool),
     cancellation: &BuildCancellation,
 ) -> Result<[u8; 32], GlobalCirculationGenerationError> {
@@ -3410,9 +3443,7 @@ fn input_fingerprint(
         })?;
     hasher.update(&domain_fingerprint);
     hasher.update(forcing.fingerprint());
-    hasher.update(&super::global_circulation_model_fingerprint(
-        layout.profile(),
-    ));
+    hasher.update(model_fingerprint);
     // A8b §6.2 (correcting A1 §4.2): a guess taken from another solve is an
     // input, so the reused data are appended after the v1 bytes.
     if let Some(correction) = reused {
@@ -3517,7 +3548,9 @@ pub enum GlobalCirculationGenerationError {
 
 impl GlobalCirculationGenerationError {
     /// A8b §2.3: input failures that a cold endpoint re-solve would repeat.
-    fn is_independent_of_initial_guess(&self) -> bool {
+    pub(in crate::generators::natural::formation) fn is_independent_of_initial_guess(
+        &self,
+    ) -> bool {
         matches!(
             self,
             Self::Cancelled
@@ -4041,9 +4074,10 @@ mod tests {
             .fill(35.0);
         let cancellation = BuildCancellation::new();
         let permeability = vec![1.0; grid.edges().len()];
-        let step =
-            SplitExplicitRk3Integrator::slow_step_plan(GLOBAL_CIRCULATION_MACRO_STEP_SECONDS).1;
         let integrator = SplitExplicitRk3Integrator::new(&grid, 300.0).unwrap();
+        let step = integrator
+            .slow_step_plan(GLOBAL_CIRCULATION_MACRO_STEP_SECONDS)
+            .1;
         let declared = integrator
             .tendency_system()
             .evaluate_for_step(&before, &forcing, &permeability, 0, step, &cancellation)

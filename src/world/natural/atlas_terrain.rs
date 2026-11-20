@@ -10,8 +10,8 @@ use serde::Serialize;
 use thiserror::Error;
 
 use super::{
-    GlobalCirculationSnapshot, LandOceanField, NaturalQualityReport, SurfaceWaterField,
-    SurfaceWaterKind, CLIMATE_MONTH_COUNT, WATER_VOLUME_RELATIVE_TOLERANCE,
+    GlobalCirculationSnapshot, LandOceanField, NaturalQualityProfile, NaturalQualityReport,
+    SurfaceWaterField, SurfaceWaterKind, CLIMATE_MONTH_COUNT, WATER_VOLUME_RELATIVE_TOLERANCE,
 };
 use crate::world::spatial::{dot, SphericalSurfaceSnapshot, SurfaceRef, UnitVector3};
 use crate::world::CellId;
@@ -19,8 +19,24 @@ use crate::world::CellId;
 /// Identity version for fixed-bed water classes, material prior and current runoff.
 /// Version 6 selects the measured R5 starting scale for coastal refinement.
 pub const ATLAS_TERRAIN_MODEL_VERSION: u32 = 6;
-/// Atomic Atlas product epoch. Version 10 includes the R5 coast and Standard C2 schedule.
-pub const ATLAS_CURRENT_VERSION: u32 = 10;
+/// Atomic Atlas product epoch. Version 11 binds the Atlas Standard grid and time splitting.
+pub const ATLAS_CURRENT_VERSION: u32 = 11;
+/// Measured Atlas Standard C2 face resolution (2026-11-20 work-grid comparisons).
+pub(crate) const ATLAS_STANDARD_CLIMATE_FACE_RESOLUTION: u16 = 16;
+/// Keep the measured Standard FAS grid independently of the fine work resolution.
+pub(crate) const ATLAS_STANDARD_MECHANICAL_FACE_RESOLUTION: u16 = 5;
+/// One slow update per forcing phase for the reduced Atlas Standard solve.
+/// A7 time splitting and the 2026-11-20 paired grid and step measurements.
+pub(crate) const ATLAS_STANDARD_MAXIMUM_SLOW_STEP_SECONDS: f64 =
+    super::GLOBAL_CIRCULATION_MACRO_STEP_SECONDS;
+
+/// Preferred C2 work resolution for an Atlas generation request.
+pub(crate) const fn atlas_climate_face_resolution(profile: NaturalQualityProfile) -> u16 {
+    match profile {
+        NaturalQualityProfile::Standard => ATLAS_STANDARD_CLIMATE_FACE_RESOLUTION,
+        _ => profile.climate_face_resolution(),
+    }
+}
 /// Earliest successful coarse budget measured for both Atlas Standard reference recipes.
 pub(crate) const ATLAS_MECHANICAL_COARSE_MIN_CYCLES: u16 = 24;
 /// Atlas Standard relative area-weighted change for each atmospheric mechanical quantity.
