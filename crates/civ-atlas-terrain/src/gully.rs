@@ -3,6 +3,8 @@
 use std::{f64::consts::TAU, sync::LazyLock};
 const LUT_N: usize = 1024;
 const MAX_OCT: usize = 7;
+// Squared support radius of the original Civ Atlas gully kernel.
+const SUPPORT_RADIUS_SQUARED: f64 = 3.;
 static LUT: LazyLock<[[f32; 2]; LUT_N + 1]> = LazyLock::new(|| {
     std::array::from_fn(|i| {
         let a = i as f64 / LUT_N as f64 * TAU;
@@ -22,68 +24,62 @@ fn hash3(seed: u32, p: [i32; 3]) -> u32 {
 struct Layer {
     seed: u32,
     cell: Option<[i32; 3]>,
-    jitter: [u32; 125],
+    // Jittered neighbours within kernel reach of the current unit cell, in source order.
+    points: Vec<[f64; 3]>,
 }
 impl Layer {
+    fn rebuild_points(&mut self, cell: [i32; 3]) {
+        self.cell = Some(cell);
+        self.points.clear();
+        for ix in -2..=2 {
+            for iy in -2..=2 {
+                for iz in -2..=2 {
+                    let offset = [ix, iy, iz];
+                    let bits = hash3(
+                        self.seed,
+                        std::array::from_fn(|axis| cell[axis] + offset[axis]),
+                    );
+                    let point = std::array::from_fn(|axis| {
+                        f64::from(offset[axis]) + f64::from((bits >> (10 * axis)) & 1023) / 1024.
+                    });
+                    // The squared distance to the closed unit cube is a lower bound
+                    // for every sample in this cell. All jitter coordinates are dyadic.
+                    let gap = point.map(|v| v - v.clamp(0., 1.));
+                    if gap[0] * gap[0] + gap[1] * gap[1] + gap[2] * gap[2] < SUPPORT_RADIUS_SQUARED
+                    {
+                        self.points.push(point);
+                    }
+                }
+            }
+        }
+    }
+
     fn at(&mut self, p: [f64; 3], d: [f64; 3]) -> [f64; 4] {
         let cell = p.map(|v| v.floor() as i32);
         if self.cell != Some(cell) {
-            self.cell = Some(cell);
-            self.jitter.fill(0);
+            self.rebuild_points(cell);
         }
-        let f = std::array::from_fn::<_, 3, _>(|i| p[i] - cell[i] as f64);
-        let gaps = f.map(|f| {
-            [
-                (f + 1.) * (f + 1.),
-                f * f,
-                0.,
-                (1. - f) * (1. - f),
-                (2. - f) * (2. - f),
-            ]
-        });
+        let f: [f64; 3] = std::array::from_fn(|i| p[i] - cell[i] as f64);
         let (mut wt, mut h, mut g) = (0., 0., 0.);
         let lut = &*LUT;
-        for (ix, &gap_x) in gaps[0].iter().enumerate() {
-            if gap_x >= 3. {
+        for &point in &self.points {
+            let [vx, vy, vz]: [f64; 3] = std::array::from_fn(|i| f[i] - point[i]);
+            let d2 = vx * vx + vy * vy + vz * vz;
+            if d2 >= SUPPORT_RADIUS_SQUARED {
                 continue;
             }
-            for (iy, &gap_y) in gaps[1].iter().enumerate() {
-                let axy = gap_x + gap_y;
-                if axy >= 3. {
-                    continue;
-                }
-                for (iz, &gap_z) in gaps[2].iter().enumerate() {
-                    if axy + gap_z >= 3. {
-                        continue;
-                    }
-                    let offsets = [ix as i32 - 2, iy as i32 - 2, iz as i32 - 2];
-                    let cached = &mut self.jitter[(ix * 5 + iy) * 5 + iz];
-                    if *cached == 0 {
-                        let neighbor = std::array::from_fn(|axis| cell[axis] + offsets[axis]);
-                        *cached = hash3(self.seed, neighbor) | (1 << 31);
-                    }
-                    let [vx, vy, vz] = std::array::from_fn(|axis| {
-                        let jitter = ((*cached >> (10 * axis)) & 1023) as f64 / 1024.;
-                        f[axis] - (f64::from(offsets[axis]) + jitter)
-                    });
-                    let d2 = vx * vx + vy * vy + vz * vz;
-                    if d2 >= 3. {
-                        continue;
-                    }
-                    let t = 1. - d2 / 3.;
-                    let w = t * t * t;
-                    wt += w;
-                    let mut m = vx * d[0] + vy * d[1] + vz * d[2];
-                    m -= m.floor();
-                    let f = m * LUT_N as f64;
-                    let i0 = f as usize;
-                    let a = f - i0 as f64;
-                    let c = lut[i0].map(f64::from);
-                    let n = lut[i0 + 1].map(f64::from);
-                    h += (c[0] + (n[0] - c[0]) * a) * w;
-                    g -= (c[1] + (n[1] - c[1]) * a) * w;
-                }
-            }
+            let t = 1. - d2 / SUPPORT_RADIUS_SQUARED;
+            let w = t * t * t;
+            wt += w;
+            let mut m = vx * d[0] + vy * d[1] + vz * d[2];
+            m -= m.floor();
+            let f = m * LUT_N as f64;
+            let i0 = f as usize;
+            let a = f - i0 as f64;
+            let c = lut[i0].map(f64::from);
+            let n = lut[i0 + 1].map(f64::from);
+            h += (c[0] + (n[0] - c[0]) * a) * w;
+            g -= (c[1] + (n[1] - c[1]) * a) * w;
         }
         let inv = if wt > 0. { 1. / wt } else { 0. };
         let s = g * inv * TAU;
@@ -101,7 +97,7 @@ impl Gullies {
             layers: std::array::from_fn(|i| Layer {
                 seed: seed.wrapping_add((i as u32 + 1).wrapping_mul(0x632be5ab)),
                 cell: None,
-                jitter: [0; 125],
+                points: Vec::new(),
             }),
         }
     }
@@ -140,8 +136,13 @@ mod tests {
     #[test]
     fn erosion_noise_matches_original_zoom_octaves() {
         let exact = crate::geometry_reference::trig_matches();
+        let mut sampler = Gullies::new(42);
         for &(input, scale, expected) in crate::fine_reference::GULLY {
-            let value = Gullies::new(42).height(input, scale);
+            let value = sampler.height(input, scale);
+            assert_eq!(
+                value.to_bits(),
+                Gullies::new(42).height(input, scale).to_bits()
+            );
             assert!(value.is_finite());
             if exact {
                 assert_eq!(value.to_bits(), expected);

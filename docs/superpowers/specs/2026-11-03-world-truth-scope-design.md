@@ -291,3 +291,10 @@ Sekai 自己在任何离散层上重新求海盆连通与湖泊溢口，就会�
   采样检验结果，不能把估计斜率当成证明。[论文](https://doi.org/10.1016/0041-5553(72)90115-2)
 - 边的共享二分取自既有球面层级几何与固定 Civ Atlas 来源三角剖分。采样尺度、初版遗留水下
   分界数、同床对照及耗时依据本次生产探针，详见本次海岸修复测量。
+
+## 修订 R4（2026-11-19） 细床查询的等值加速
+
+R3 的海岸真值仍由固定细床及海源连通决定。细床查询预先排除支撑无法覆盖查询位置的候选，保留实际距离检查、取值顺序及浮点舍入。
+
+- 河谷分箱引用经度周期副本，按线段支撑的外接矩形覆盖分箱。只要副本可能对查询点产生非零贡献，其外接矩形必和查询点所在分箱相交。周期副本与分箱后的精确距离检查参照 LAMMPS 的周期 ghost 和 neighbor bins。分箱宽度 `BIN` 由实际河谷语料测定。Civ Atlas 既有线段投影、距离和河谷剖面取自固定上游版本。 [LAMMPS 周期副本](https://docs.lammps.org/stable/Developer_par_comm.html) · [LAMMPS 邻居分箱](https://docs.lammps.org/stable/Developer_par_neigh.html) · [Civ Atlas 移植出处](../../../crates/civ-atlas-terrain/NOTICE.md) · [分箱实测](../measurements/2026-11-19-atlas-coast-sampling-cost.md)
+- 沟蚀噪声对每层最近访问的单位立方体保存候选扰动点。到闭盒的最短距离由逐轴截取求得，是到立方体内任意采样点距离的下界。仅保留最短距离平方小于 `SUPPORT_RADIUS_SQUARED` 的点。以原采样点距离检查核支撑，按原索引顺序累加。核、支撑半径和扰动取自固定 Civ Atlas 源码。最近点算法见 David Eberly（2025）的 Geometric Tools 实现。 [点到轴对齐盒](https://github.com/davideberly/GeometricTools/blob/master/GTE/Mathematics/DistPointCanonicalBox.h) · [Civ Atlas 移植出处](../../../crates/civ-atlas-terrain/NOTICE.md)

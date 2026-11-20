@@ -29,7 +29,7 @@ pub(crate) struct Valleys {
     width: f64,
 }
 // Lookup acceleration only: this does not change the source support or sampling.
-const BIN: f64 = 16.;
+const BIN: f64 = 8.;
 impl Valleys {
     pub(crate) fn new(lines: &[DenseRiver], threshold: f64, scale: f64, size: [f64; 2]) -> Self {
         let cols = (size[0] / BIN).ceil() as usize;
@@ -66,17 +66,6 @@ impl Valleys {
                 let a = [d.x[i] * scale, d.y[i] * scale];
                 let b = [d.x[j] * scale, d.y[j] * scale];
                 let delta = [b[0] - a[0], b[1] - a[1]];
-                let segment = Segment {
-                    a,
-                    d: delta,
-                    length2: delta[0] * delta[0] + delta[1] * delta[1],
-                    depth: if cf < 1. { depth * cf } else { depth },
-                    flat,
-                    wall,
-                    reach,
-                };
-                let idx = out.segments.len();
-                out.segments.push(segment);
                 let y0 =
                     (((a[1].min(b[1]) - reach) / scale / BIN).floor() as isize).max(0) as usize;
                 let y1 = (((a[1].max(b[1]) + reach) / scale / BIN).floor() as isize)
@@ -84,6 +73,21 @@ impl Valleys {
                 for shift in [0., -size[0], size[0]] {
                     let x0 = (((a[0].min(b[0]) - reach) / scale + shift) / BIN).floor() as isize;
                     let x1 = (((a[0].max(b[0]) + reach) / scale + shift) / BIN).floor() as isize;
+                    if x1 < 0 || x0 >= cols as isize || y0 as isize > y1 {
+                        continue;
+                    }
+                    // A bin refers to the particular periodic image that intersects it.
+                    // The closest-point projection can use its translated start directly.
+                    let idx = out.segments.len();
+                    out.segments.push(Segment {
+                        a: [a[0] + shift * scale, a[1]],
+                        d: delta,
+                        length2: delta[0] * delta[0] + delta[1] * delta[1],
+                        depth: if cf < 1. { depth * cf } else { depth },
+                        flat,
+                        wall,
+                        reach,
+                    });
                     for y in y0 as isize..=y1 {
                         for x in x0.max(0)..=x1.min(cols as isize - 1) {
                             out.bins[y as usize * cols + x as usize].push(idx);
@@ -104,29 +108,27 @@ impl Valleys {
         let mut calm = 0_f32;
         for &id in &self.bins[by * self.cols + bx] {
             let s = &self.segments[id];
-            for shift in [0., -self.width, self.width] {
-                let qx = x * self.scale - (s.a[0] + shift * self.scale);
-                let qy = y * self.scale - s.a[1];
-                let t = if s.length2 > 0. {
-                    ((qx * s.d[0] + qy * s.d[1]) / s.length2).clamp(0., 1.)
-                } else {
-                    0.
-                };
-                let ex = qx - t * s.d[0];
-                let ey = qy - t * s.d[1];
-                let d2 = ex * ex + ey * ey;
-                if d2 >= s.reach * s.reach {
-                    continue;
-                }
-                let dist = d2.sqrt();
-                let cv = s.depth * (1. - smoothstep(s.flat, s.wall, dist));
-                if cv > carve as f64 {
-                    carve = cv as f32;
-                }
-                let q = 1. - smoothstep(s.flat, s.reach, dist);
-                if q > calm as f64 {
-                    calm = q as f32;
-                }
+            let qx = x * self.scale - s.a[0];
+            let qy = y * self.scale - s.a[1];
+            let t = if s.length2 > 0. {
+                ((qx * s.d[0] + qy * s.d[1]) / s.length2).clamp(0., 1.)
+            } else {
+                0.
+            };
+            let ex = qx - t * s.d[0];
+            let ey = qy - t * s.d[1];
+            let d2 = ex * ex + ey * ey;
+            if d2 >= s.reach * s.reach {
+                continue;
+            }
+            let dist = d2.sqrt();
+            let cv = s.depth * (1. - smoothstep(s.flat, s.wall, dist));
+            if cv > carve as f64 {
+                carve = cv as f32;
+            }
+            let q = 1. - smoothstep(s.flat, s.reach, dist);
+            if q > calm as f64 {
+                calm = q as f32;
             }
         }
         [carve, calm]

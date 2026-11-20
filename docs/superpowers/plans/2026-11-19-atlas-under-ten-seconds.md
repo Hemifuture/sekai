@@ -14,6 +14,12 @@
 - [x] 对照局部更新分界和复用细床查询。两组完整产物或地形强迫指纹复现，未测出稳定海岸收益。
 - [x] 在 Atlas 生产入口完成 Standard 的数值、阶段身份和原生首帧验证。海湾端到端实测有收益，默认平面仍受海岸阶段的耗时波动影响。[本轮测量](../measurements/2026-11-19-atlas-adaptive-generation.md)
 
+## 细网格耦合与海岸首轮
+
+- [x] 分离两个 Standard 配方每个细网格周期的入口倾向、积分推进、账本与月场记录，记录首轮海岸局部细化及分界水道处理。
+- [x] 离线比较细床河谷周期索引与沟蚀核候选点复用，核对完整产物指纹。
+- [x] 接入原生 UI，对照首帧、当前视图 LOD、GPU 回读和海陆点选。补跑默认 13.477 s、海湾 13.067–13.090 s，十秒目标继续保留。 [实测与验收入口](../measurements/2026-11-19-atlas-coast-sampling-cost.md)
+
 ## 每项承重技术的出处
 
 - 海岸查询与发布保持[真值范围规格 R3](../specs/2026-11-03-world-truth-scope-design.md)；采样器复用基于现有 Civ Atlas `Gullies` 的局部噪声缓存，索引并行见 [Rayon `IndexedParallelIterator`](https://docs.rs/rayon/latest/rayon/iter/trait.IndexedParallelIterator.html)。球面归一化仍按既有最大分量缩放与 `hypot` 补偿路径，保留派生格网直接路径的舍入顺序。
@@ -21,3 +27,5 @@
 - 首帧、运行环境、配方及冷缓存判定沿用[上轮实测记录](../measurements/2026-11-19-atlas-standard-latency.md)。
 
 - 自适应收敛判定见 [PETSc SNES 手册](https://petsc.org/release/manual/snes/)。机械粗解是现有 FAS 的季节周期固定点。Anderson 外推与接受判定的候选依据为 Walker 与 Ni（2011）及 [Zhang、O'Donoghue 与 Boyd（2020）](https://web.stanford.edu/~boyd/papers/nonexp_global_aa1.html)，C2 的可接受域需要用生产算子实测。
+
+- 细床的周期分箱借鉴 LAMMPS，立方体候选排除采用 Geometric Tools 的点到轴对齐盒距离下界。 [规格 R4](../specs/2026-11-03-world-truth-scope-design.md) · [细床查询实测](../measurements/2026-11-19-atlas-coast-sampling-cost.md)
