@@ -305,8 +305,12 @@ impl<'grid> CirculationOperators<'grid> {
     /// that the public operators keep for final fields. Measured on Draft
     /// seed 42 (2026-09-02, milestone A1): the correction was 15 % of the P4
     /// solve with no effect on cycle counts or residuals.
+    /// Returns the signed donor volume rates in m³/s for immediate tracer reuse.
+    /// Closed edges and omitted continuity contribute zero.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn gradient_and_donor_layer_thickness_tendency_into_cancellable_validated(
+    pub(crate) fn gradient_and_donor_layer_thickness_tendency_into_cancellable_validated<
+        'workspace,
+    >(
         &self,
         height_anomaly_m: &[f32],
         velocity_m_s: &[[f32; 3]],
@@ -316,9 +320,9 @@ impl<'grid> CirculationOperators<'grid> {
         include_donor_continuity: bool,
         gradient_output: &mut [[f32; 3]],
         thickness_tendency_m_s: &mut [f64],
-        workspace: &mut SecondOrderTransportWorkspace,
+        workspace: &'workspace mut SecondOrderTransportWorkspace,
         cancellation: &BuildCancellation,
-    ) -> Result<(), CirculationOperatorError> {
+    ) -> Result<&'workspace [f64], CirculationOperatorError> {
         debug_assert_eq!(height_anomaly_m.len(), self.grid.cell_count());
         debug_assert_eq!(velocity_m_s.len(), self.grid.cell_count());
         debug_assert_eq!(edge_permeability.len(), self.grid.edges().len());
@@ -363,14 +367,18 @@ impl<'grid> CirculationOperators<'grid> {
                 -(edge_value - second_value) * length,
             );
 
-            if include_donor_continuity && permeability > 0.0 {
+            let amount_rate_m3_s = if include_donor_continuity && permeability > 0.0 {
                 let amount_rate_m3_s =
                     donor_layer_edge_amount_rate_m3_s(edge, edge_permeability, transport_fields);
                 thickness_tendency_m_s[first] -=
                     amount_rate_m3_s / self.grid.cells()[first].area_m2();
                 thickness_tendency_m_s[second] +=
                     amount_rate_m3_s / self.grid.cells()[second].area_m2();
-            }
+                amount_rate_m3_s
+            } else {
+                0.0
+            };
+            workspace.edge_face_value[edge_index] = amount_rate_m3_s;
         }
         for (index, ((cell, value), target)) in self
             .grid
@@ -385,7 +393,8 @@ impl<'grid> CirculationOperators<'grid> {
                 project_tangent(scale(*value, cell.area_m2().recip()), cell.center_unit());
             *target = to_f32_vector(gradient);
         }
-        check_operator_cancelled(Some(cancellation))
+        check_operator_cancelled(Some(cancellation))?;
+        Ok(&workspace.edge_face_value)
     }
 
     pub(crate) fn gradient_f64_with_permeability(
@@ -1645,6 +1654,12 @@ impl SecondOrderTransportWorkspace {
         [&mut self.edge_volume_flux_m2_s, &mut self.edge_face_value]
     }
 
+    /// Lends reusable cell arrays for the strain step's projected velocities
+    /// and actual layer depths before transport reconstruction starts.
+    pub(crate) fn strain_cell_scratch(&mut self) -> (&mut [[f64; 3]], &mut [f64]) {
+        (&mut self.gradients, &mut self.bounded_values)
+    }
+
     /// Capacity fingerprint used by tests and diagnostics to prove reuse.
     pub fn allocation_signature(&self) -> [usize; 12] {
         [
@@ -2713,7 +2728,7 @@ mod tests {
         let allocation = workspace.allocation_signature();
         let mut gradient = vec![[f32::NAN; 3]; grid.cell_count()];
         let mut thickness = vec![0.0; grid.cell_count()];
-        operators
+        let donor_amounts = operators
             .gradient_and_donor_layer_thickness_tendency_into_cancellable_validated(
                 &scalar,
                 &velocity,
@@ -2727,6 +2742,20 @@ mod tests {
                 &cancellation,
             )
             .unwrap();
+        let transport_fields = LayerTransportFields {
+            velocity_m_s: &velocity,
+            height_anomaly_m: &scalar,
+            reference_thickness_m: 6_000.0,
+            terrain_floor_m: None,
+        };
+        for ((edge, &permeability), &amount) in
+            grid.edges().iter().zip(&permeability).zip(donor_amounts)
+        {
+            assert_eq!(
+                amount,
+                donor_layer_edge_amount_rate_m3_s(edge, permeability, transport_fields)
+            );
+        }
         let coriolis = velocity
             .iter()
             .enumerate()

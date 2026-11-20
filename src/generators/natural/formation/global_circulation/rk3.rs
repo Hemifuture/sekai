@@ -703,6 +703,20 @@ pub(crate) fn combine_state<const TERM_COUNT: usize>(
     terms: &[(f64, &ClimateDerivative); TERM_COUNT],
     cancellation: &BuildCancellation,
 ) -> Result<LayeredClimateState, ClimateIntegratorError> {
+    combine_state_with_wave_endpoint(grid, base, terms, cancellation, None)
+}
+
+type WaveEndpoint<'a> = [(&'a [f32], &'a [[f32; 3]]); 2];
+
+/// Combines the RK stage with the heights and velocities already advanced by
+/// the gravity-wave substeps. Validates the assembled state against the grid.
+pub(super) fn combine_state_with_wave_endpoint<const TERM_COUNT: usize>(
+    grid: &CubedSphereGrid,
+    base: &LayeredClimateState,
+    terms: &[(f64, &ClimateDerivative); TERM_COUNT],
+    cancellation: &BuildCancellation,
+    atmosphere: Option<WaveEndpoint<'_>>,
+) -> Result<LayeredClimateState, ClimateIntegratorError> {
     let mut result = base.clone_cancellable(cancellation)?;
     let operators = CirculationOperators::new(grid);
     for role in base.active_roles() {
@@ -713,33 +727,51 @@ pub(crate) fn combine_state<const TERM_COUNT: usize>(
         let conservative = conservative_ocean_layer(base.profile(), *role);
         let layer_terms =
             terms.map(|(coefficient, derivative)| (coefficient, derivative.layer(*role)));
-        for (index, target) in result
-            .height_anomaly_m_mut(*role)
-            .expect("active role")
-            .iter_mut()
-            .enumerate()
-        {
-            poll_integrator_cancelled(index, Some(cancellation))?;
-            *target = accumulate_scalar(base_height[index], &layer_terms, |derivative| {
-                derivative.height[index]
-            })?;
-        }
-        for (index, (target, original)) in result
-            .velocity_m_s_mut(*role)
-            .expect("active role")
-            .iter_mut()
-            .zip(base_velocity)
-            .enumerate()
-        {
-            poll_integrator_cancelled(index, Some(cancellation))?;
-            let mut value = [0.0_f32; 3];
-            for component in 0..3 {
-                value[component] =
-                    accumulate_scalar(original[component], &layer_terms, |derivative| {
-                        derivative.velocity[index][component]
-                    })?;
+        let wave_endpoint = atmosphere.and_then(|layers| match role {
+            ClimateLayerRole::LowerAtmosphere => Some(layers[0]),
+            ClimateLayerRole::UpperAtmosphere => Some(layers[1]),
+            ClimateLayerRole::OceanMixedLayer
+            | ClimateLayerRole::OceanThermocline
+            | ClimateLayerRole::DeepOceanReservoir => None,
+        });
+        if let Some((height, velocity)) = wave_endpoint {
+            result
+                .height_anomaly_m_mut(*role)
+                .expect("active role")
+                .copy_from_slice(height);
+            result
+                .velocity_m_s_mut(*role)
+                .expect("active role")
+                .copy_from_slice(velocity);
+        } else {
+            for (index, target) in result
+                .height_anomaly_m_mut(*role)
+                .expect("active role")
+                .iter_mut()
+                .enumerate()
+            {
+                poll_integrator_cancelled(index, Some(cancellation))?;
+                *target = accumulate_scalar(base_height[index], &layer_terms, |derivative| {
+                    derivative.height[index]
+                })?;
             }
-            *target = operators.project_tangent_cell_validated(index, value);
+            for (index, (target, original)) in result
+                .velocity_m_s_mut(*role)
+                .expect("active role")
+                .iter_mut()
+                .zip(base_velocity)
+                .enumerate()
+            {
+                poll_integrator_cancelled(index, Some(cancellation))?;
+                let mut value = [0.0_f32; 3];
+                for component in 0..3 {
+                    value[component] =
+                        accumulate_scalar(original[component], &layer_terms, |derivative| {
+                            derivative.velocity[index][component]
+                        })?;
+                }
+                *target = operators.project_tangent_cell_validated(index, value);
+            }
         }
         let temperature = result.temperature_c_mut(*role).expect("active role");
         for (index, (target, &base_temperature)) in
@@ -1295,6 +1327,35 @@ mod tests {
             deep_temperature: Some(vec![0.0; count]),
         };
         (grid, forcing, state, derivative)
+    }
+
+    #[test]
+    fn wave_stage_validates_the_supplied_atmosphere_endpoint() {
+        let (grid, _, base, mut derivative) = fixture();
+        let lower = ClimateLayerRole::LowerAtmosphere;
+        let upper = ClimateLayerRole::UpperAtmosphere;
+        derivative
+            .layers
+            .iter_mut()
+            .find(|layer| layer.role == lower)
+            .unwrap()
+            .height
+            .fill(-f32::MAX);
+        let endpoints = [lower, upper].map(|role| {
+            (
+                base.height_anomaly_m(role).unwrap(),
+                base.velocity_m_s(role).unwrap(),
+            )
+        });
+        let terms = [(1.0, &derivative)];
+        let cancel = BuildCancellation::new();
+
+        assert!(combine_state(&grid, &base, &terms, &cancel).is_err());
+        let stage =
+            combine_state_with_wave_endpoint(&grid, &base, &terms, &cancel, Some(endpoints))
+                .unwrap();
+
+        assert_eq!(stage, base);
     }
 
     #[test]

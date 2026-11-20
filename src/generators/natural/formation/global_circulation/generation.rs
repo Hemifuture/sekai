@@ -22,6 +22,7 @@ use crate::generators::spatial::{
     ConservativeSurfaceMapBuilder,
 };
 use crate::world::natural::atlas_terrain::{
+    ATLAS_CURRENT_VERSION, ATLAS_GRAVITY_WAVE_SMALL_STEP_CFL_TARGET,
     ATLAS_MECHANICAL_COARSE_MIN_CYCLES, ATLAS_MECHANICAL_COARSE_RELATIVE_UPDATE_MAX,
 };
 use crate::world::natural::PlanetForcing;
@@ -117,9 +118,9 @@ impl GlobalCirculationGenerator {
         )
     }
 
-    /// Try the Atlas Standard coarse stopping criterion on validated inputs.
-    /// Returns the validated climate and whether it used a shortened coarse solve.
-    /// A guess-dependent error from an early stop gets one fixed-budget retry.
+    /// Tries the Atlas Standard C2 schedule on validated inputs.
+    /// Returns the validated climate and whether the Atlas schedule produced it.
+    /// A numerical rejection gets one retry with the original schedule.
     pub(in crate::generators::natural::formation) fn generate_atlas_adaptive(
         surface: &SphericalSurfaceSnapshot,
         domain: &ClimateWorkDomainSnapshot,
@@ -137,10 +138,10 @@ impl GlobalCirculationGenerator {
             cancellation,
             |_| {},
         ) {
-            Ok(solved) => Ok((solved.snapshot, stopped_early.get())),
-            Err(error) if stopped_early.get() && !error.is_independent_of_initial_guess() => {
+            Ok(solved) => Ok((solved.snapshot, true)),
+            Err(error) if !error.is_independent_of_initial_guess() => {
                 check_cancelled(cancellation)?;
-                log::debug!("Atlas C2 retry after shortened guess: {error}");
+                log::debug!("Atlas C2 retry with the original schedule: {error}");
                 Self::generate_from_validated(surface, domain, forcing, profile, cancellation)
                     .map(|climate| (climate, false))
             }
@@ -316,6 +317,12 @@ impl GlobalCirculationGenerator {
             &terrain_floor_m,
             fast_step_seconds,
         )?;
+        let atlas_standard_policy = matches!(role, SolveRole::AtlasAdaptive(_));
+        let integrator = if atlas_standard_policy {
+            integrator.with_gravity_wave_small_step_cfl(ATLAS_GRAVITY_WAVE_SMALL_STEP_CFL_TARGET)
+        } else {
+            integrator
+        };
         let mut state = LayeredClimateState::from_annual_mean_forcing_cancellable(
             &grid,
             &layout,
@@ -603,8 +610,14 @@ impl GlobalCirculationGenerator {
             }
             _ => None,
         };
-        let input_fingerprint =
-            input_fingerprint(surface_ref, domain, forcing, &layout, reused, cancellation)?;
+        let input_fingerprint = input_fingerprint(
+            surface_ref,
+            domain,
+            forcing,
+            &layout,
+            (reused, atlas_standard_policy),
+            cancellation,
+        )?;
         let checkpoint = ClimateCheckpoint::new(
             domain.profile(),
             profile,
@@ -807,7 +820,8 @@ fn initialize_atmosphere_mechanics(
                 forcing.sea_level_m(),
             ),
             stable_fast_step_seconds(&coarse_grid),
-        )?;
+        )?
+        .with_gravity_wave_small_step_cfl(fine_integrator.gravity_wave_small_step_cfl());
         let air_temperature = monthly(&background.air_temperature)?;
         let upper_temperature = monthly(
             background
@@ -3377,7 +3391,7 @@ fn input_fingerprint(
     domain: &ClimateWorkDomainSnapshot,
     forcing: &GlobalClimateForcing,
     layout: &ClimateLayerLayout,
-    reused: Option<&StartAtmosphereFasCorrection>,
+    (reused, atlas_standard_policy): (Option<&StartAtmosphereFasCorrection>, bool),
     cancellation: &BuildCancellation,
 ) -> Result<[u8; 32], GlobalCirculationGenerationError> {
     let mut hasher = blake3::Hasher::new();
@@ -3403,6 +3417,10 @@ fn input_fingerprint(
     // input, so the reused data are appended after the v1 bytes.
     if let Some(correction) = reused {
         correction.record_reuse(&mut hasher, cancellation)?;
+    }
+    if atlas_standard_policy {
+        hasher.update(b"sekai.atlas-standard-policy\0");
+        hasher.update(&ATLAS_CURRENT_VERSION.to_le_bytes());
     }
     Ok(*hasher.finalize().as_bytes())
 }

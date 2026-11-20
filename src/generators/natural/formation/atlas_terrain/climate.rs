@@ -19,8 +19,8 @@ use civ_atlas_terrain::FineTerrain;
 #[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
 
-/// Solve and validate current climate on the Atlas source bed. A shortlisted
-/// Standard guess must also pass the same physical diagnostics used by the map.
+/// Solves and validates current climate on the Atlas source bed. The Standard
+/// schedule must also pass the same physical diagnostics used by the map.
 pub(super) fn solve(
     (surface, domain, forcing): (
         &SphericalSurfaceSnapshot,
@@ -55,7 +55,7 @@ pub(super) fn solve(
     let mut adaptive_elapsed = std::time::Duration::ZERO;
     if domain.profile() == NaturalQualityProfile::Standard {
         let start = StageTimer::now();
-        let (climate, shortened) = GlobalCirculationGenerator::generate_atlas_adaptive(
+        let (climate, used_atlas_schedule) = GlobalCirculationGenerator::generate_atlas_adaptive(
             surface,
             domain,
             forcing,
@@ -63,7 +63,7 @@ pub(super) fn solve(
         )?;
         adaptive_elapsed = start.elapsed();
         let report = quality(&climate)?;
-        if !shortened
+        if !used_atlas_schedule
             || !report
                 .metrics()
                 .iter()
@@ -72,7 +72,9 @@ pub(super) fn solve(
             log::debug!("Atlas C2 ms={}", adaptive_elapsed.as_millis());
             return Ok((climate, report));
         }
-        log::debug!("Atlas C2 shortened guess failed a climate diagnostic, retrying fixed budget");
+        log::debug!(
+            "Atlas C2 schedule failed a climate diagnostic, retrying the original schedule"
+        );
     }
 
     let start = StageTimer::now();

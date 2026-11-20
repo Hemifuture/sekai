@@ -38,6 +38,8 @@ fn perimeter(wet: [bool; 6]) -> Perimeter {
 struct WetStencil {
     corners: [[f64; 3]; 3],
     wet_rim: [bool; 6],
+    /// Wider leaves need wet evidence throughout their sampled stencil.
+    require_wet_stencil: bool,
     /// The ordered endpoint pair names the half from its first endpoint to the midpoint.
     vertices: [u32; 3],
 }
@@ -148,6 +150,10 @@ where
     let mut directions = Vec::new();
     for (i, (stencil, bed)) in stencils.iter().zip(sample(&centres)?).enumerate() {
         let wet_centre = bed < 0.0;
+        if stencil.require_wet_stencil && (!wet_centre || stencil.wet_rim.contains(&false)) {
+            separate[i] = true;
+            continue;
+        }
         match perimeter(stencil.wet_rim) {
             // Refining a submerged interior surrounded by dry samples preserves
             // the bowl as its own potential inland floor.
@@ -206,12 +212,13 @@ where
     for (i, stencil, wet_centre, range) in single_runs {
         let paths = &links[range];
         if paths.iter().any(|&(_, _, path)| !submerged[path])
-            && !stencil.connected(
-                wet_centre,
-                spacing,
-                paths.iter().map(|&(i, j, path)| (i, j, submerged[path])),
-                &sample,
-            )?
+            && (stencil.require_wet_stencil
+                || !stencil.connected(
+                    wet_centre,
+                    spacing,
+                    paths.iter().map(|&(i, j, path)| (i, j, submerged[path])),
+                    &sample,
+                )?)
         {
             separate[i] = true;
         }
@@ -229,12 +236,12 @@ impl MidpointBeds {
     fn sample(
         fine: &FineTerrain,
         mesh: &Mesh,
-        nodes: &[u32],
+        nodes: &[(u32, bool)],
         cancel: &BuildCancellation,
     ) -> Result<Self, AtlasGenerationError> {
         let mut slots = FxHashMap::default();
         let mut directions = Vec::new();
-        for &node in nodes {
+        for &(node, _) in nodes {
             check_cancelled(cancel)?;
             for edge in edges(mesh.node_vertices(node)) {
                 if mesh.existing_midpoint(edge).is_none() {
@@ -256,13 +263,19 @@ impl MidpointBeds {
         }
     }
 
-    fn stencil(&self, mesh: &Mesh, beds: &[f64], node: u32) -> WetStencil {
+    fn stencil(
+        &self,
+        mesh: &Mesh,
+        beds: &[f64],
+        (node, require_wet_stencil): (u32, bool),
+    ) -> WetStencil {
         let vertices = mesh.node_vertices(node);
         let [a, b, c] = vertices.map(|v| beds[v as usize] < 0.0);
         let [ab, bc, ca] = edges(vertices).map(|edge| self.on_edge(mesh, beds, edge) < 0.0);
         WetStencil {
             corners: vertices.map(|v| mesh.directions[v as usize]),
             wet_rim: [a, ab, b, bc, c, ca],
+            require_wet_stencil,
             vertices,
         }
     }
@@ -321,6 +334,8 @@ pub(super) fn adapt(
     let parent_step = native
         * f64::from(fine.scale().pixels_per_unit())
         * f64::from(ATLAS_COAST_PARENT_RASTER_INTERVALS);
+    // One finer dyadic level protects dry rims and submerged bowls near land.
+    let near_land_step = parent_step / 2.0;
     extend_beds(fine, mesh, beds, cancel)?;
     while !pending.is_empty() {
         let mut inspect = Vec::new();
@@ -328,10 +343,16 @@ pub(super) fn adapt(
         for node in pending.drain(..) {
             check_cancelled(cancel)?;
             let span = leaf_diameter(mesh, node);
-            if span > parent_step {
+            let wide = span > near_land_step;
+            let dry_corner = wide
+                && mesh
+                    .node_vertices(node)
+                    .iter()
+                    .any(|&v| beds[v as usize] >= 0.0);
+            if span > parent_step || dry_corner {
                 next.extend(mesh.split(node)?);
             } else if span > native {
-                inspect.push(node);
+                inspect.push((node, wide));
             }
         }
         extend_beds(fine, mesh, beds, cancel)?;
@@ -359,9 +380,8 @@ pub(super) fn adapt(
                     })?;
                     Ok(nodes
                         .iter()
-                        .copied()
                         .zip(separate)
-                        .filter_map(|(node, split)| split.then_some(node))
+                        .filter_map(|(&(node, _), split)| split.then_some(node))
                         .collect::<Vec<_>>())
                 })
                 .collect::<Result<Vec<_>, AtlasGenerationError>>()?;
@@ -401,6 +421,7 @@ mod tests {
             let stencil = WetStencil {
                 corners: [[1., -1., 0.], [1., 1., 0.], [1., 0., 3.]],
                 wet_rim: [true, false, east_bay, false, false, false],
+                require_wet_stencil: false,
                 vertices: [0, 1, 2],
             };
             let connected = |ridge_m: f64| {
@@ -450,6 +471,7 @@ mod tests {
                 let mut stencil = WetStencil {
                     corners,
                     wet_rim: [false; 6],
+                    require_wet_stencil: false,
                     vertices: [0, 1, 2],
                 };
                 stencil.wet_rim = stencil.rim().map(|p| bed(p) < 0.0);
@@ -473,6 +495,7 @@ mod tests {
         let bowl = WetStencil {
             corners,
             wet_rim: [false; 6],
+            require_wet_stencil: false,
             vertices: [0, 1, 2],
         };
         assert_eq!(
@@ -487,6 +510,7 @@ mod tests {
             let mut stencil = WetStencil {
                 corners: [[1., -1., 0.], [1., 1., 0.], [1., 0., 3.]],
                 wet_rim: [false; 6],
+                require_wet_stencil: false,
                 vertices: [0, 1, 2],
             };
             let bed = |[radial, east, north]: [f64; 3]| {
@@ -506,6 +530,7 @@ mod tests {
                 corners: [stencil.corners[1], [1., 2., 3.], stencil.corners[2]],
                 vertices: [1, 3, 2],
                 wet_rim: [false; 6],
+                require_wet_stencil: false,
             };
             let separate = separate_water(&[stencil, neighbour], 0.1, |points| {
                 Ok(points.iter().copied().map(bed).collect::<Vec<_>>())

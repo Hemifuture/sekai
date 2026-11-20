@@ -107,25 +107,27 @@ impl LayeredTendencySystem<'_> {
         spectral_row_bounds.fill(0.0);
         let velocities = state.velocity_m_s(role).expect("active atmosphere layer");
         let column = self.fluid_layer_depths(state, role);
+        let (projected_velocities, column_depths) = workspace.transport.strain_cell_scratch();
+        for (cell, velocity) in velocities.iter().enumerate() {
+            if cell % 256 == 0 {
+                check_cancelled(cancellation)?;
+            }
+            column_depths[cell] = column.at(cell)?;
+            projected_velocities[cell] = tangentize(
+                velocity.map(f64::from),
+                self.grid.cells()[cell].center_unit(),
+            );
+        }
         for (triangle_index, triangle) in cache.triangles.iter().enumerate() {
             if triangle_index % 256 == 0 {
                 check_cancelled(cancellation)?;
             }
             let nodes = triangle.nodes.map(|cell| cell as usize);
-            let depths = [
-                column.at(nodes[0])?,
-                column.at(nodes[1])?,
-                column.at(nodes[2])?,
-            ];
+            let depths = nodes.map(|cell| column_depths[cell]);
             let mean_depth = depths.iter().sum::<f64>() / 3.0;
             let conductance =
                 ATMOSPHERE_HORIZONTAL_EDDY_VISCOSITY_M2_S * triangle.area_m2 * mean_depth;
-            let nodal_velocities = nodes.map(|cell| {
-                tangentize(
-                    velocities[cell].map(f64::from),
-                    self.grid.cells()[cell].center_unit(),
-                )
-            });
+            let nodal_velocities = nodes.map(|cell| projected_velocities[cell]);
             let strain = atmosphere_deviatoric_strain(triangle, nodal_velocities);
             let gradient_norms = triangle.gradients_m_inv.map(norm);
             let gradient_norm_sum = gradient_norms.iter().sum::<f64>();

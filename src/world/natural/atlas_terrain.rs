@@ -17,16 +17,20 @@ use crate::world::spatial::{dot, SphericalSurfaceSnapshot, SurfaceRef, UnitVecto
 use crate::world::CellId;
 
 /// Identity version for fixed-bed water classes, material prior and current runoff.
-/// Version 5 resolves marine inundation from submerged pathways to source ocean sites.
-pub const ATLAS_TERRAIN_MODEL_VERSION: u32 = 5;
-/// Atomic Atlas product epoch. Version 9 includes the Atlas Standard coarse climate stop.
-pub const ATLAS_CURRENT_VERSION: u32 = 9;
+/// Version 6 selects the measured R5 starting scale for coastal refinement.
+pub const ATLAS_TERRAIN_MODEL_VERSION: u32 = 6;
+/// Atomic Atlas product epoch. Version 10 includes the R5 coast and Standard C2 schedule.
+pub const ATLAS_CURRENT_VERSION: u32 = 10;
 /// Earliest successful coarse budget measured for both Atlas Standard reference recipes.
-pub(crate) const ATLAS_MECHANICAL_COARSE_MIN_CYCLES: u16 = 36;
+pub(crate) const ATLAS_MECHANICAL_COARSE_MIN_CYCLES: u16 = 24;
 /// Atlas Standard relative area-weighted change for each atmospheric mechanical quantity.
-/// Rounded down from the smaller of the measured worst relative changes at the minimum
-/// budget. See the Atlas coarse-budget measurements and the C2 convergence amendment.
-pub(crate) const ATLAS_MECHANICAL_COARSE_RELATIVE_UPDATE_MAX: f64 = 0.004;
+/// Rounded up from the measured worst relative update after the minimum budget
+/// on the two reference recipes. See the Atlas Standard C2 convergence amendment.
+pub(crate) const ATLAS_MECHANICAL_COARSE_RELATIVE_UPDATE_MAX: f64 = 0.016;
+/// Atlas Standard small-step target for the A7 Störmer–Verlet gravity-wave solve.
+/// The 2026-11-20 Atlas comparisons retain the coupled cycle counts and all gates
+/// at this target. A larger tested step changed the bay's published wind and rain.
+pub(crate) const ATLAS_GRAVITY_WAVE_SMALL_STEP_CFL_TARGET: f64 = 0.3;
 /// Fixed original zoom scale; camera LOD never changes the author bed.
 pub const ATLAS_FINE_SCALE: civ_atlas_terrain::FineScale = civ_atlas_terrain::FineScale::Four;
 /// Fan quadrature level of the cell water fields: each source fan triangle is
@@ -36,10 +40,10 @@ pub const ATLAS_FINE_SCALE: civ_atlas_terrain::FineScale = civ_atlas_terrain::Fi
 /// on mixed cells, against 6.9% at level 1 and 0.85% at level 3 at about 3.9x
 /// the evaluation cost (`measurements/2026-11-03-truth-layer-cell-quadrature.md` §2-§3).
 pub const ATLAS_SUPPORT_DEPTH: u8 = 2;
-/// One dyadic parent of the original atlas raster is the initial coastal search scale.
-/// The R3 comparison measured the one-pixel and two-pixel starts, then subdivided
-/// only where actual submerged paths did not resolve the local topology.
-pub(crate) const ATLAS_COAST_PARENT_RASTER_INTERVALS: u8 = 2;
+/// Starting dyadic span in source raster pixels for the R5 coastal search.
+/// The reference recipes measured fewer compartments than the previous start
+/// and less subsequent subdivision than the next coarser dyadic start.
+pub(crate) const ATLAS_COAST_PARENT_RASTER_INTERVALS: u8 = 4;
 /// Subdivisions of the source angular pixel used only to verify possible coastal basin divides.
 /// The recorded 55.5 km regression uses this spacing. A native-pixel-only flood left
 /// 790 further wet cut edges at this verification scale on the same world (R3 measurements).

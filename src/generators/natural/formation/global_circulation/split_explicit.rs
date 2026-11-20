@@ -1,8 +1,8 @@
 use super::rk3::{
-    apply_scalar_endpoint, combine_state, conservative_ocean_layer, copy_field, estimate_cfl,
-    estimate_reference_wave_cfl, ocean_mass_source_heat_j, rk3_step_with, rk3_step_with_first,
-    validate_step, ClimateDerivative, ClimateIntegratorDiagnostics, ClimateIntegratorError,
-    ClimateStepResult,
+    apply_scalar_endpoint, combine_state_with_wave_endpoint, conservative_ocean_layer, copy_field,
+    estimate_cfl, estimate_reference_wave_cfl, ocean_mass_source_heat_j, rk3_step_with,
+    rk3_step_with_first, validate_step, ClimateDerivative, ClimateIntegratorDiagnostics,
+    ClimateIntegratorError, ClimateStepResult,
 };
 use super::tendency::{AtmosphericGravityWaves, FastWorkspaces};
 use super::{
@@ -24,6 +24,7 @@ pub struct SplitExplicitRk3Integrator<'grid> {
     grid: &'grid CubedSphereGrid,
     tendency_system: LayeredTendencySystem<'grid>,
     maximum_fast_step_seconds: f64,
+    gravity_wave_small_step_cfl: f64,
 }
 
 impl<'grid> SplitExplicitRk3Integrator<'grid> {
@@ -48,6 +49,7 @@ impl<'grid> SplitExplicitRk3Integrator<'grid> {
             grid,
             tendency_system: LayeredTendencySystem::new(grid),
             maximum_fast_step_seconds,
+            gravity_wave_small_step_cfl: GLOBAL_CIRCULATION_GRAVITY_WAVE_SMALL_STEP_CFL_TARGET,
         })
     }
 
@@ -81,6 +83,18 @@ impl<'grid> SplitExplicitRk3Integrator<'grid> {
         let mut integrator = Self::new(grid, maximum_fast_step_seconds)?;
         integrator.tendency_system = tendency_system;
         Ok(integrator)
+    }
+
+    /// Use a validated policy target for the C2 gravity-wave substeps.
+    pub(super) fn with_gravity_wave_small_step_cfl(mut self, target: f64) -> Self {
+        debug_assert!(target.is_finite() && target > 0.0);
+        self.gravity_wave_small_step_cfl = target;
+        self
+    }
+
+    /// Returns the C2 small-step target for the matching coarse solve.
+    pub(super) const fn gravity_wave_small_step_cfl(&self) -> f64 {
+        self.gravity_wave_small_step_cfl
     }
 
     pub(crate) const fn tendency_system(&self) -> LayeredTendencySystem<'grid> {
@@ -618,7 +632,7 @@ impl<'grid> SplitExplicitRk3Integrator<'grid> {
                 };
                 let stage_seconds = fast_step_seconds * fraction;
                 let small_steps = (stage_seconds * wave_cfl_per_second
-                    / GLOBAL_CIRCULATION_GRAVITY_WAVE_SMALL_STEP_CFL_TARGET)
+                    / self.gravity_wave_small_step_cfl)
                     .ceil()
                     .max(1.0);
                 if small_steps > f64::from(u32::MAX) {
@@ -742,19 +756,13 @@ impl<'grid> SplitExplicitRk3Integrator<'grid> {
             )?;
             kick(&mut velocities, &gradients, step + 1 < small_steps);
         }
-        let mut result = combine_state(grid, base, &[(stage_seconds, derivative)], cancellation)?;
-        for (layer, role) in ROLES.iter().enumerate() {
-            result
-                .height_anomaly_m_mut(*role)
-                .expect("C2 atmosphere")
-                .copy_from_slice(&heights[layer]);
-            result
-                .velocity_m_s_mut(*role)
-                .expect("C2 atmosphere")
-                .copy_from_slice(&velocities[layer]);
-        }
-        result.validate_against_cancellable(grid, cancellation)?;
-        Ok(result)
+        combine_state_with_wave_endpoint(
+            grid,
+            base,
+            &[(stage_seconds, derivative)],
+            cancellation,
+            Some([(&heights[0], &velocities[0]), (&heights[1], &velocities[1])]),
+        )
     }
 
     /// One fast step of the time-split C2 cycle, or one classic fast RK3

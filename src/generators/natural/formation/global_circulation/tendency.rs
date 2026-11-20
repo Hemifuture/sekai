@@ -802,6 +802,12 @@ pub(super) type FastWorkspaces<'a> = (
     Option<&'a mut LayeredTendencyWorkspace>,
 );
 
+#[derive(Clone, Copy)]
+enum OceanTemperatureTransport {
+    Compute,
+    AlreadyComputed,
+}
+
 #[derive(Debug)]
 /// Transient T gradients owned by one scalar endpoint and borrowed by fast stages.
 pub(super) struct AtmosphericTemperatureGradients {
@@ -1941,7 +1947,7 @@ impl<'grid> LayeredTendencySystem<'grid> {
                 state,
                 ocean_edge_permeability,
                 cancellation,
-                workspace,
+                (workspace, OceanTemperatureTransport::Compute),
                 &mut tendency,
             )?;
         }
@@ -2388,7 +2394,7 @@ impl<'grid> LayeredTendencySystem<'grid> {
                     workspace.thickness_tendency_m_s.fill(0.0);
                     0.0
                 } else {
-                    operators
+                    let donor_amount_rates = operators
                         .gradient_and_donor_layer_thickness_tendency_into_cancellable_validated(
                             height,
                             velocity,
@@ -2402,6 +2408,21 @@ impl<'grid> LayeredTendencySystem<'grid> {
                             &mut workspace.transport,
                             cancellation,
                         )?;
+                    if ocean && state.profile() == ClimateModelProfile::C2LayeredV1 {
+                        self.ocean_temperature_tendency_from_flux(
+                            (state, role),
+                            |edge| donor_amount_rates[edge],
+                            &mut workspace.scalar_scratch,
+                            cancellation,
+                        )?;
+                        for (target, rate) in layer
+                            .temperature_tendency_k_s
+                            .iter_mut()
+                            .zip(&workspace.scalar_scratch)
+                        {
+                            *target += rate;
+                        }
+                    }
                     role_constants(state.profile(), role).0
                 };
                 for (cell, &cell_velocity) in velocity.iter().enumerate() {
@@ -2516,7 +2537,7 @@ impl<'grid> LayeredTendencySystem<'grid> {
             state,
             ocean_edge_permeability,
             cancellation,
-            workspace,
+            (workspace, OceanTemperatureTransport::AlreadyComputed),
             &mut tendency,
         )?;
         self.validate_tendency(&tendency, cancellation)?;
@@ -2531,7 +2552,7 @@ impl<'grid> LayeredTendencySystem<'grid> {
         state: &LayeredClimateState,
         permeability: &[f32],
         cancellation: &BuildCancellation,
-        workspace: &mut LayeredTendencyWorkspace,
+        (workspace, transport): (&mut LayeredTendencyWorkspace, OceanTemperatureTransport),
         tendency: &mut LayeredClimateTendency,
     ) -> Result<(), LayeredTendencyError> {
         if state.profile() != ClimateModelProfile::C2LayeredV1 {
@@ -2542,23 +2563,26 @@ impl<'grid> LayeredTendencySystem<'grid> {
             ClimateLayerRole::OceanMixedLayer,
             ClimateLayerRole::OceanThermocline,
         ] {
-            // The C2 ocean branch supplies an instantaneous derivative; its
-            // interval belongs to the RK stages, not the scalar endpoint.
-            self.temperature_transport_tendency_for_step(
-                state,
-                (role, permeability),
-                1.0,
-                workspace,
-                cancellation,
-            )?;
-            let layer = tendency.layer_mut(role).expect("C2 ocean layer");
-            for (target, transport) in layer
-                .temperature_tendency_k_s
-                .iter_mut()
-                .zip(&workspace.scalar_scratch)
-            {
-                *target += transport;
+            if matches!(transport, OceanTemperatureTransport::Compute) {
+                // The C2 ocean branch supplies an instantaneous derivative; its
+                // interval belongs to the RK stages, not the scalar endpoint.
+                self.temperature_transport_tendency_for_step(
+                    state,
+                    (role, permeability),
+                    1.0,
+                    workspace,
+                    cancellation,
+                )?;
+                let layer = tendency.layer_mut(role).expect("C2 ocean layer");
+                for (target, transport) in layer
+                    .temperature_tendency_k_s
+                    .iter_mut()
+                    .zip(&workspace.scalar_scratch)
+                {
+                    *target += transport;
+                }
             }
+            let layer = tendency.layer_mut(role).expect("C2 ocean layer");
             let coefficient = role_constants(state.profile(), role).3;
             if coefficient == 0.0 {
                 continue;
@@ -3324,7 +3348,6 @@ impl<'grid> LayeredTendencySystem<'grid> {
     ) -> Result<(), LayeredTendencyError> {
         let (role, ocean_edge_permeability) = layer;
         if state.profile() == ClimateModelProfile::C2LayeredV1 && !is_atmosphere_role(role) {
-            let temperature = state.temperature_c(role).expect("C2 ocean temperature");
             let fields = LayerTransportFields {
                 velocity_m_s: state.velocity_m_s(role).expect("C2 ocean velocity"),
                 height_anomaly_m: state.height_anomaly_m(role).expect("C2 ocean height"),
@@ -3333,34 +3356,18 @@ impl<'grid> LayeredTendencySystem<'grid> {
                 ),
                 terrain_floor_m: None,
             };
-            for (cell, geometry) in self.grid.cells().iter().enumerate() {
-                if cell % 256 == 0 {
-                    check_cancelled(cancellation)?;
-                }
-                let mut content_difference_rate = 0.0;
-                for &edge_index in geometry.edges() {
-                    let edge = &self.grid.edges()[edge_index as usize];
-                    let flux = donor_layer_edge_amount_rate_m3_s(
-                        edge,
-                        ocean_edge_permeability[edge_index as usize],
+            return self.ocean_temperature_tendency_from_flux(
+                (state, role),
+                |index| {
+                    donor_layer_edge_amount_rate_m3_s(
+                        &self.grid.edges()[index],
+                        ocean_edge_permeability[index],
                         fields,
-                    );
-                    let [first, second] = edge.cells().map(|index| index as usize);
-                    let outward_flux = if cell == first { flux } else { -flux };
-                    if outward_flux < 0.0 {
-                        let donor = if cell == first { second } else { first };
-                        content_difference_rate -= outward_flux
-                            * (f64::from(temperature[donor]) - f64::from(temperature[cell]));
-                    }
-                }
-                // This is (HTdot - T*Hdot)/H, with outgoing terms cancelled
-                // before rounding. The integrator reconstructs HTdot and
-                // advances H and HT with identical RK stage weights.
-                workspace.scalar_scratch[cell] = (content_difference_rate
-                    / (geometry.area_m2() * self.fluid_layer_thickness_m(state, role, cell)?))
-                    as f32;
-            }
-            return Ok(());
+                    )
+                },
+                &mut workspace.scalar_scratch,
+                cancellation,
+            );
         }
         let operators = CirculationOperators::new(self.grid);
         let temperature = state.temperature_c(role).expect("active role");
@@ -3426,6 +3433,41 @@ impl<'grid> LayeredTendencySystem<'grid> {
             }
         }
 
+        Ok(())
+    }
+
+    // Incoming donor heat minus the local temperature carried by the same
+    // volume flux. Differences retain the common temperature-origin contract.
+    fn ocean_temperature_tendency_from_flux(
+        &self,
+        (state, role): (&LayeredClimateState, ClimateLayerRole),
+        amount_rate: impl Fn(usize) -> f64,
+        output: &mut [f32],
+        cancellation: &BuildCancellation,
+    ) -> Result<(), LayeredTendencyError> {
+        let temperature = state.temperature_c(role).expect("C2 ocean temperature");
+        let column = self.fluid_layer_depths(state, role);
+        for (cell, (target, geometry)) in output.iter_mut().zip(self.grid.cells()).enumerate() {
+            if cell % 256 == 0 {
+                check_cancelled(cancellation)?;
+            }
+            let mut content_difference_rate = 0.0;
+            for &edge_index in geometry.edges() {
+                let edge = &self.grid.edges()[edge_index as usize];
+                let flux = amount_rate(edge_index as usize);
+                let [first, second] = edge.cells().map(|index| index as usize);
+                let outward_flux = if cell == first { flux } else { -flux };
+                if outward_flux < 0.0 {
+                    let donor = if cell == first { second } else { first };
+                    content_difference_rate -= outward_flux
+                        * (f64::from(temperature[donor]) - f64::from(temperature[cell]));
+                }
+            }
+            // This is (HTdot - T*Hdot)/H, with outgoing terms cancelled
+            // before rounding. The integrator reconstructs HTdot and
+            // advances H and HT with identical RK stage weights.
+            *target = (content_difference_rate / (geometry.area_m2() * column.at(cell)?)) as f32;
+        }
         Ok(())
     }
 

@@ -298,3 +298,9 @@ R3 的海岸真值仍由固定细床及海源连通决定。细床查询预先�
 
 - 河谷分箱引用经度周期副本，按线段支撑的外接矩形覆盖分箱。只要副本可能对查询点产生非零贡献，其外接矩形必和查询点所在分箱相交。周期副本与分箱后的精确距离检查参照 LAMMPS 的周期 ghost 和 neighbor bins。分箱宽度 `BIN` 由实际河谷语料测定。Civ Atlas 既有线段投影、距离和河谷剖面取自固定上游版本。 [LAMMPS 周期副本](https://docs.lammps.org/stable/Developer_par_comm.html) · [LAMMPS 邻居分箱](https://docs.lammps.org/stable/Developer_par_neigh.html) · [Civ Atlas 移植出处](../../../crates/civ-atlas-terrain/NOTICE.md) · [分箱实测](../measurements/2026-11-19-atlas-coast-sampling-cost.md)
 - 沟蚀噪声对每层最近访问的单位立方体保存候选扰动点。到闭盒的最短距离由逐轴截取求得，是到立方体内任意采样点距离的下界。仅保留最短距离平方小于 `SUPPORT_RADIUS_SQUARED` 的点。以原采样点距离检查核支撑，按原索引顺序累加。核、支撑半径和扰动取自固定 Civ Atlas 源码。最近点算法见 David Eberly（2025）的 Geometric Tools 实现。 [点到轴对齐盒](https://github.com/davideberly/GeometricTools/blob/master/GTE/Mathematics/DistPointCanonicalBox.h) · [Civ Atlas 移植出处](../../../crates/civ-atlas-terrain/NOTICE.md)
+
+## 修订 R5（2026-11-20） 海岸起始细分跨度
+
+初筛跨度试用四像素。只在角点、边中点、中心和已查证的连接路径全部低于海面时保留较宽叶片。出现干燥证据的区域按一个二分层恢复 R3 较细尺度。纯四像素试验将封闭洼地误判为海洋，混合策略恢复了真实干凹地及海湾见证。进入局部细分后仍用规范细床样点、共享通道及同一分界复核，未能证实内部通路的区域继续细分。地形取值、海平面和通水尺度沿用 R3。`ATLAS_COAST_PARENT_RASTER_INTERVALS` 依据二、四和八像素的实测。八像素初筛在两个场景都导致更多后续细分。
+
+重新计算来源格水量、连通后的通水强迫、气候与河流。`ATLAS_TERRAIN_MODEL_VERSION` 升版，旧配方通过原升级路径进入新版本。需要真实海湾与封闭低地回归、独立的分界密集采样和原生端到端验收。 [R3 的图连通依据](#r3-出处) · [本轮测量](../measurements/2026-11-20-atlas-under-ten.md)
