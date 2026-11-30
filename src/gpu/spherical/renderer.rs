@@ -513,7 +513,6 @@ pub struct SphericalGpuPacket {
 
 impl SphericalGpuPacket {
     /// Binds independently revised map/globe geometry to one shared field packet.
-    #[allow(dead_code)]
     pub(crate) const fn new(
         map: Arc<PreparedProjectedMap>,
         map_geometry_revision: DisplayRevision,
