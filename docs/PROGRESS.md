@@ -1,5 +1,11 @@
 # Sekai 项目进度
 
+## 2026-11-30 Atlas 快速诊断气候（阶段 12）与仓库整合
+
+将 `dyzdyz010/atlas-adaptive-generation`（`a23b0ed`）无损整合进 `main`，清理已合并的冗余工作树、本地分支、未引用杂项文件与无消费者资源别名。
+
+按用户裁定实施两步提速的第一步：为 Atlas 草稿档与标准档接入正交的快速诊断气候模型 `ClimateModelProfile::DiagnosticSeasonalV1`，直接在 Atlas 来源 Voronoi 格网上求解 North 扩散季节能量平衡、Gill/Ekman 诊断风与热力季风、Holton–Hakim 热成风垂直切变（供 Voxim 站点导出计算 Eady 增长率）及 Smith–Barstad 迎风有限体积水汽输运与背风雨影；高档继续保留 C2 流体精算。`ATLAS_CURRENT_VERSION` 升至 12，旧配方经既有升级副本流程显式处理。规格见 [快速诊断气候规格](superpowers/specs/2026-11-30-atlas-diagnostic-climate-design.md)。第二步海岸分级待本步复核后推进。
+
 ## 2026-11-18 非主分支研究收口
 
 核对基线 `0ad6a2a`。清理前有五条远端研究分支、一个本地工作树，GitHub 没有开放的 Issue 或 PR。

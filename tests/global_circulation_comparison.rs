@@ -198,6 +198,9 @@ fn same_equation_suite_selects_only_a_candidate_that_passes_every_gate() {
         ProductionCandidateSelection::Selected(ProductionIntegratorId::ImexCrankNicolsonV1) => {
             assert!(report.imex().qualifies());
         }
+        ProductionCandidateSelection::Selected(ProductionIntegratorId::DiagnosticSeasonalV1) => {
+            panic!("layered integrator comparison cannot select the diagnostic solver")
+        }
         ProductionCandidateSelection::NoQualifiedCandidate => {
             panic!("comparison selected no passing production candidate")
         }

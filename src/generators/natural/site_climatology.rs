@@ -8,13 +8,13 @@ use std::f64::consts::PI;
 
 use crate::world::natural::{
     saturation_specific_humidity_kg_kg, AnchorAssessment, ClimateCapabilityAvailability,
-    ClimateCapabilityId, ClimateLayerRole, GlobalCirculationSnapshot, SiteAvailability,
-    SiteCapabilityId, SiteCapabilityReason, SiteCapabilityStatus, SiteClimatology,
-    SiteClimatologyError, SiteClimatologyMonth, SiteClimatologySource, SiteElevationSummary,
-    SiteMethods, SiteRegion, SiteRegionSummary, SiteSubstitute, SurfaceWaterField,
-    SurfaceWaterKind, ANCHOR_INLAND_MIN_CLIMATE_SPACINGS, ANCHOR_RECOMMENDATION_COUNT,
-    CELSIUS_TO_KELVIN_OFFSET_K, CLIMATE_MONTH_COUNT, CLIMATE_OROGRAPHIC_LAPSE_RATE_C_PER_M,
-    EADY_GROWTH_RATE_COEFFICIENT, EARTH_ROTATION_RATE_RAD_S,
+    ClimateCapabilityId, ClimateLayerRole, ClimateModelProfile, GlobalCirculationSnapshot,
+    SiteAvailability, SiteCapabilityId, SiteCapabilityReason, SiteCapabilityStatus,
+    SiteClimatology, SiteClimatologyError, SiteClimatologyMonth, SiteClimatologySource,
+    SiteElevationSummary, SiteMethods, SiteRegion, SiteRegionSummary, SiteSubstitute,
+    SurfaceWaterField, SurfaceWaterKind, ANCHOR_INLAND_MIN_CLIMATE_SPACINGS,
+    ANCHOR_RECOMMENDATION_COUNT, CELSIUS_TO_KELVIN_OFFSET_K, CLIMATE_MONTH_COUNT,
+    CLIMATE_OROGRAPHIC_LAPSE_RATE_C_PER_M, EADY_GROWTH_RATE_COEFFICIENT, EARTH_ROTATION_RATE_RAD_S,
     P4_DRY_AIR_SPECIFIC_HEAT_CAPACITY_J_KG_K, SITE_CLIMATOLOGY_SCHEMA_VERSION,
     STANDARD_GRAVITY_M_S2, WET_DAY_THRESHOLD_MM,
 };
@@ -125,15 +125,19 @@ impl SiteFootprint {
             .cell(region.anchor_cell())
             .ok_or(SiteClimatologyError::UnknownAnchor)?
             .centroid;
+        let climate_spacing_m = if inputs.climate.profile()
+            == ClimateModelProfile::DiagnosticSeasonalV1
+        {
+            (inputs.surface.total_cell_area().get() / inputs.surface.cells().len() as f64).sqrt()
+        } else {
+            climate_grid_spacing_m(inputs.radius_m(), inputs.climate_face_resolution)
+        };
         Ok(Self {
             anchor,
             radius_m: inputs.radius_m(),
             heading_rad: region.heading_deg().to_radians(),
             requested_side_m: 2.0 * region.scale() * region.half_extent_m(),
-            climate_spacing_m: climate_grid_spacing_m(
-                inputs.radius_m(),
-                inputs.climate_face_resolution,
-            ),
+            climate_spacing_m,
         })
     }
 
@@ -599,7 +603,13 @@ pub fn sample_site_climatology(
             wind_projection: "tangent_vector_onto_anchor_east_north_v1",
             relative_humidity: "cell_q_over_p4_bolton_saturation_area_mean_v1",
             steering_flow_bearing: "toward_bearing_atan2_east_north_v1",
-            eady_growth_rate: "lindzen_farrell_1980_dry_standard_lapse_v1",
+            eady_growth_rate: if inputs.climate.profile()
+                == ClimateModelProfile::DiagnosticSeasonalV1
+            {
+                "thermal_wind_lindzen_farrell_1980_v1"
+            } else {
+                "lindzen_farrell_1980_dry_standard_lapse_v1"
+            },
             wet_day_threshold: "new_et_al_2002_cru_cl_2_0_gt_0_1_mm",
         },
     })

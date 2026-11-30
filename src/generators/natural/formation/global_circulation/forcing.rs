@@ -928,7 +928,7 @@ fn validate_formation_terrain_against_surface(
     check_cancelled(cancellation)
 }
 
-fn daily_mean_insolation(latitude: f64, declination: f64) -> f64 {
+pub(crate) fn daily_mean_insolation(latitude: f64, declination: f64) -> f64 {
     let argument = (-latitude.tan() * declination.tan()).clamp(-1.0, 1.0);
     let sunset_hour_angle = argument.acos();
     ((sunset_hour_angle * latitude.sin() * declination.sin()

@@ -179,6 +179,7 @@ pub use global_circulation::{
 pub(crate) use global_circulation::{
     atlas_standard_circulation_model_fingerprint, atmosphere_strain_triangle_count,
     atmosphere_surface_wind_weights, atmospheric_reference_surface_height_m,
+    diagnostic_seasonal_model_fingerprint, expected_diagnostic_climate_dense_state_bytes,
     expected_global_circulation_dense_state_bytes_at_resolution,
     global_circulation_axisymmetric_band_count, held_suarez_land_friction_forces_n_m2,
     mechanical_coarse_face_resolution, neutral_surface_momentum_transfer_velocity_m_s,

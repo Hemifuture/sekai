@@ -2021,7 +2021,7 @@ impl<'grid> LayeredTendencySystem<'grid> {
             ClimateModelProfile::C2LayeredV1 => {
                 crate::world::natural::MARINE_ATMOSPHERIC_SHORTWAVE_SHARE
             }
-            ClimateModelProfile::C1SingleLayerV1 => 0.0,
+            ClimateModelProfile::C1SingleLayerV1 | ClimateModelProfile::DiagnosticSeasonalV1 => 0.0,
         };
         for cell in 0..self.grid.cell_count() {
             if cell % 256 == 0 {

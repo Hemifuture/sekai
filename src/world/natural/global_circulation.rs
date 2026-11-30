@@ -204,6 +204,40 @@ pub(crate) fn atlas_standard_circulation_model_fingerprint() -> [u8; 32] {
     hasher.update(&ATLAS_STANDARD_MAXIMUM_SLOW_STEP_SECONDS.to_le_bytes());
     *hasher.finalize().as_bytes()
 }
+
+/// Identity of the fast seasonal diagnostic climate model (`DiagnosticSeasonalV1`).
+///
+/// Covers the North (1975) diffusive seasonal EBM, Gill (1980) / Ekman diagnostic
+/// winds, Holton & Hakim (2013) thermal-wind vertical shear, and Smith & Barstad
+/// (2004) upwind finite-volume moisture transport on the source surface.
+pub(crate) fn diagnostic_seasonal_model_fingerprint() -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"sekai.diagnostic-seasonal-climate.v1\0");
+    hasher.update(&(CLIMATE_MONTH_COUNT as u64).to_le_bytes());
+    for value in [
+        CLIMATE_OROGRAPHIC_LAPSE_RATE_C_PER_M,
+        P4_OPEN_OCEAN_SURFACE_ALBEDO,
+        P4_SNOW_FREE_LAND_SURFACE_ALBEDO_INCREMENT,
+        P4_HIGHLAND_SURFACE_ALBEDO_INCREMENT,
+        P4_HIGHLAND_ALBEDO_RAMP_ONSET_M,
+        P4_HIGHLAND_ALBEDO_RAMP_SPAN_M,
+        EARTH_NOMINAL_TOTAL_SOLAR_IRRADIANCE_W_M2,
+        EARTH_ATMOSPHERIC_SHORTWAVE_REFLECTANCE,
+        STEFAN_BOLTZMANN_CONSTANT_W_M2_K4,
+        EARTH_GRAY_GREENHOUSE_OFFSET_K,
+        REFERENCE_SURFACE_RELATIVE_HUMIDITY,
+        BULK_MOISTURE_TRANSFER_COEFFICIENT,
+        LOWER_ATMOSPHERE_REFERENCE_THICKNESS_M,
+        UPPER_ATMOSPHERE_REFERENCE_THICKNESS_M,
+        EARTH_ROTATION_RATE_RAD_S,
+        STANDARD_GRAVITY_M_S2,
+        GLOBAL_CIRCULATION_WATER_CYCLE_RELATIVE_IMBALANCE_MAX,
+        GLOBAL_CIRCULATION_TOA_NET_ABS_MAX_W_M2,
+    ] {
+        hasher.update(&value.to_bits().to_le_bytes());
+    }
+    *hasher.finalize().as_bytes()
+}
 /// Candidate number of coarse fixed-background mechanical cycles per FAS update.
 ///
 /// The same-operator iteration-doubling comparison in P4 water-cycle/tropics
@@ -1369,7 +1403,34 @@ const fn global_circulation_dense_profile_inventory(
         // thermocline depth is derived at publication. The static output is
         // surface albedo.
         ClimateModelProfile::C2LayeredV1 => (4, 2, 1, 28, 27, 1),
+        // DiagnosticSeasonalV1 publishes 4 vector fields (12 f32) + 10 scalar
+        // monthly fields (10 f32) = 22 monthly f32 components + static albedo.
+        ClimateModelProfile::DiagnosticSeasonalV1 => (1, 1, 0, 22, 22, 1),
     }
+}
+
+/// Conservative dense-owner byte budget for the source-surface diagnostic solver.
+pub(crate) fn expected_diagnostic_climate_dense_state_bytes(output_cells: u32) -> Option<u64> {
+    let cells = u64::from(output_cells);
+    let months = CLIMATE_MONTH_COUNT as u64;
+    let f32_bytes = std::mem::size_of::<f32>() as u64;
+    let (_, _, _, _, monthly_output_components, static_output_components) =
+        global_circulation_dense_profile_inventory(ClimateModelProfile::DiagnosticSeasonalV1);
+    let output_bytes = cells
+        .checked_mul(monthly_output_components)?
+        .checked_mul(months)?
+        .checked_mul(f32_bytes)?
+        .checked_add(
+            cells
+                .checked_mul(static_output_components)?
+                .checked_mul(f32_bytes)?,
+        )?;
+    // Monthly scratch (temperature, wind, humidity, evaporation, precipitation) across 12 months.
+    let scratch_bytes = cells
+        .checked_mul(16)?
+        .checked_mul(months)?
+        .checked_mul(f32_bytes)?;
+    output_bytes.checked_add(scratch_bytes)
 }
 
 fn global_circulation_derivative_cell_bytes(profile: ClimateModelProfile) -> u64 {
@@ -1518,6 +1579,8 @@ pub(crate) fn expected_global_circulation_dense_state_bytes_at_resolution(
 pub enum ClimateModelProfile {
     C1SingleLayerV1,
     C2LayeredV1,
+    /// Fast seasonal diagnostic climate solved directly on the source Voronoi surface.
+    DiagnosticSeasonalV1,
 }
 
 /// Stable semantic roles; numerical layer indices never escape the solver.
@@ -1651,9 +1714,13 @@ impl ClimateLayerLayout {
             LazyLock::new(|| ClimateLayerLayout::for_profile(ClimateModelProfile::C1SingleLayerV1));
         static C2: LazyLock<ClimateLayerLayout> =
             LazyLock::new(|| ClimateLayerLayout::for_profile(ClimateModelProfile::C2LayeredV1));
+        static DIAGNOSTIC: LazyLock<ClimateLayerLayout> = LazyLock::new(|| {
+            ClimateLayerLayout::for_profile(ClimateModelProfile::DiagnosticSeasonalV1)
+        });
         match profile {
             ClimateModelProfile::C1SingleLayerV1 => &C1,
             ClimateModelProfile::C2LayeredV1 => &C2,
+            ClimateModelProfile::DiagnosticSeasonalV1 => &DIAGNOSTIC,
         }
     }
 
@@ -1682,7 +1749,10 @@ impl ClimateLayerLayout {
         static C2_UPPER: OnceLock<f64> = OnceLock::new();
         let column = match (self.profile, role) {
             (ClimateModelProfile::C1SingleLayerV1, ClimateLayerRole::LowerAtmosphere) => &C1_LOWER,
-            (ClimateModelProfile::C2LayeredV1, ClimateLayerRole::LowerAtmosphere) => &C2_LOWER,
+            (
+                ClimateModelProfile::C2LayeredV1 | ClimateModelProfile::DiagnosticSeasonalV1,
+                ClimateLayerRole::LowerAtmosphere,
+            ) => &C2_LOWER,
             (ClimateModelProfile::C2LayeredV1, ClimateLayerRole::UpperAtmosphere) => &C2_UPPER,
             _ => return 0.0,
         };
@@ -1775,6 +1845,30 @@ impl ClimateLayerLayout {
                         water_only: true,
                     },
                 ],
+            ),
+            ClimateModelProfile::DiagnosticSeasonalV1 => (
+                vec![
+                    atmosphere(
+                        ClimateLayerRole::LowerAtmosphere,
+                        LOWER_ATMOSPHERE_REFERENCE_THICKNESS_M,
+                    ),
+                    ClimateLayerSpec {
+                        role: ClimateLayerRole::UpperAtmosphere,
+                        dynamically_active: false,
+                        reference_thickness_m: UPPER_ATMOSPHERE_REFERENCE_THICKNESS_M,
+                        density_kg_m3: P4_REFERENCE_AIR_DENSITY_KG_M3,
+                        heat_capacity_j_kg_k: P4_DRY_AIR_SPECIFIC_HEAT_CAPACITY_J_KG_K,
+                    },
+                    ocean(ClimateLayerRole::OceanMixedLayer, 100.0, false),
+                ],
+                vec![ClimateLayerExchangeSpec {
+                    first: ClimateLayerRole::LowerAtmosphere,
+                    second: ClimateLayerRole::OceanMixedLayer,
+                    heat_exchange_time_s: Some(6.0 * 86_400.0),
+                    momentum_exchange_time_s: None,
+                    moisture_exchange_time_s: None,
+                    water_only: true,
+                }],
             ),
         };
         Self {
@@ -1898,6 +1992,8 @@ pub enum ClimateLayerLayoutError {
 pub enum ProductionIntegratorId {
     ImexCrankNicolsonV1,
     SplitExplicitRk3V1,
+    /// Closed-form and steady-state seasonal diagnostic climate solver on the source surface.
+    DiagnosticSeasonalV1,
 }
 
 /// Stable floating-point and reduction protocol used by resumable state.
@@ -1991,7 +2087,11 @@ impl ClimateCapabilitySet {
                             ClimateCapabilityAvailability::Available
                         }
                         ClimateCapabilityId::VerticalStructureV1
-                            if profile == ClimateModelProfile::C2LayeredV1 =>
+                            if matches!(
+                                profile,
+                                ClimateModelProfile::C2LayeredV1
+                                    | ClimateModelProfile::DiagnosticSeasonalV1
+                            ) =>
                         {
                             ClimateCapabilityAvailability::Available
                         }
@@ -2209,8 +2309,16 @@ impl ClimateCheckpoint {
         &self.model_fingerprint
     }
 
+    fn uses_source_surface_grid(&self) -> bool {
+        self.profile == ClimateModelProfile::DiagnosticSeasonalV1
+            && self.integrator == ProductionIntegratorId::DiagnosticSeasonalV1
+            && self.model_fingerprint == diagnostic_seasonal_model_fingerprint()
+    }
+
     fn resolved_work_face_resolution(&self) -> Option<u16> {
-        if self.model_fingerprint
+        if self.profile == ClimateModelProfile::DiagnosticSeasonalV1 {
+            None
+        } else if self.model_fingerprint
             == crate::generators::natural::formation::global_circulation_model_fingerprint(
                 self.profile,
             )
@@ -2307,6 +2415,7 @@ const fn model_profile_tag(profile: ClimateModelProfile) -> u8 {
     match profile {
         ClimateModelProfile::C1SingleLayerV1 => 1,
         ClimateModelProfile::C2LayeredV1 => 2,
+        ClimateModelProfile::DiagnosticSeasonalV1 => 3,
     }
 }
 
@@ -2332,6 +2441,7 @@ const fn integrator_tag(integrator: ProductionIntegratorId) -> u8 {
     match integrator {
         ProductionIntegratorId::ImexCrankNicolsonV1 => 1,
         ProductionIntegratorId::SplitExplicitRk3V1 => 2,
+        ProductionIntegratorId::DiagnosticSeasonalV1 => 3,
     }
 }
 
@@ -3290,6 +3400,59 @@ impl GlobalCirculationFields {
         Ok(fields)
     }
 
+    /// Constructs validated fields for `ClimateModelProfile::DiagnosticSeasonalV1`.
+    ///
+    /// Publishes thermal-wind upper wind and vertical shear while keeping unmodeled
+    /// deep-ocean and thermocline fields absent (`None`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_diagnostic_cancellable(
+        near_surface_wind_m_s: MonthlyVector3Field,
+        upper_wind_m_s: MonthlyVector3Field,
+        vertical_wind_shear_m_s: MonthlyVector3Field,
+        surface_ocean_current_m_s: MonthlyVector3Field,
+        monthly_air_temperature_c: MonthlyScalarField,
+        monthly_sea_surface_temperature_c: MonthlyScalarField,
+        surface_albedo: Vec<f32>,
+        monthly_absorbed_shortwave_w_m2: MonthlyScalarField,
+        monthly_outgoing_longwave_w_m2: MonthlyScalarField,
+        monthly_specific_humidity: MonthlyScalarField,
+        monthly_evaporation_mm_day: MonthlyScalarField,
+        monthly_precipitation_mm_day: MonthlyScalarField,
+        monthly_orographic_precipitation_mm_day: MonthlyScalarField,
+        monthly_lower_atmosphere_height_anomaly_m: MonthlyScalarField,
+        monthly_sea_surface_height_anomaly_m: MonthlyScalarField,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Self, GlobalCirculationValidationError> {
+        let fields = Self {
+            near_surface_wind_m_s,
+            upper_wind_m_s: Some(upper_wind_m_s),
+            vertical_wind_shear_m_s: Some(vertical_wind_shear_m_s),
+            surface_ocean_current_m_s,
+            monthly_air_temperature_c,
+            monthly_sea_surface_temperature_c,
+            surface_albedo,
+            monthly_absorbed_shortwave_w_m2,
+            monthly_outgoing_longwave_w_m2,
+            monthly_thermocline_temperature_c: None,
+            monthly_thermocline_depth_m: None,
+            monthly_specific_humidity,
+            monthly_evaporation_mm_day,
+            monthly_precipitation_mm_day,
+            monthly_orographic_precipitation_mm_day,
+            monthly_lower_atmosphere_height_anomaly_m,
+            monthly_upper_atmosphere_height_anomaly_m: None,
+            monthly_sea_surface_height_anomaly_m,
+            monthly_thermocline_height_anomaly_m: None,
+            monthly_deep_ocean_temperature_c: None,
+        };
+        fields.validate_cancellable(
+            ClimateModelProfile::DiagnosticSeasonalV1,
+            fields.cell_count(),
+            cancelled,
+        )?;
+        Ok(fields)
+    }
+
     fn inferred_profile(&self) -> Result<ClimateModelProfile, GlobalCirculationValidationError> {
         let optional_presence = [
             self.upper_wind_m_s.is_some(),
@@ -3302,6 +3465,8 @@ impl GlobalCirculationFields {
         ];
         if optional_presence.iter().all(|present| !present) {
             Ok(ClimateModelProfile::C1SingleLayerV1)
+        } else if optional_presence == [true, true, false, false, false, false, false] {
+            Ok(ClimateModelProfile::DiagnosticSeasonalV1)
         } else if optional_presence.iter().all(|present| *present) {
             Ok(ClimateModelProfile::C2LayeredV1)
         } else {
@@ -3450,12 +3615,20 @@ impl GlobalCirculationFields {
             cancellation,
         )?;
 
-        if profile == ClimateModelProfile::C2LayeredV1 {
-            let upper = self.upper_wind_m_s.as_ref().expect("inferred C2");
-            let shear = self.vertical_wind_shear_m_s.as_ref().expect("inferred C2");
+        if matches!(
+            profile,
+            ClimateModelProfile::C2LayeredV1 | ClimateModelProfile::DiagnosticSeasonalV1
+        ) {
+            let upper = self.upper_wind_m_s.as_ref().expect("inferred upper wind");
+            let shear = self
+                .vertical_wind_shear_m_s
+                .as_ref()
+                .expect("inferred vertical shear");
             validate_monthly_vector3("upper_wind_m_s", upper, 200.0, cancellation)?;
             validate_monthly_vector3("vertical_wind_shear_m_s", shear, 300.0, cancellation)?;
             validate_shear_identity(&self.near_surface_wind_m_s, upper, shear, cancellation)?;
+        }
+        if profile == ClimateModelProfile::C2LayeredV1 {
             validate_monthly_scalar(
                 "monthly_thermocline_temperature_c",
                 self.monthly_thermocline_temperature_c
@@ -4275,18 +4448,56 @@ impl GlobalCirculationSnapshot {
                 },
             );
         }
-        let work_face_resolution = self
-            .checkpoint
-            .resolved_work_face_resolution()
-            .filter(|&resolution| {
-                resolution != ATLAS_STANDARD_CLIMATE_FACE_RESOLUTION
-                    || self.surface_ref.geometry_kind() == SurfaceGeometryKind::SphericalPolygonV3
-            })
-            .ok_or(
-                GlobalCirculationValidationError::CheckpointIdentityMismatch {
-                    field: "model_fingerprint",
+        let expected_dense_state_bytes = if profile == ClimateModelProfile::DiagnosticSeasonalV1 {
+            if !self.checkpoint.uses_source_surface_grid()
+                || self.surface_ref.geometry_kind() != SurfaceGeometryKind::SphericalPolygonV3
+            {
+                return Err(
+                    GlobalCirculationValidationError::CheckpointIdentityMismatch {
+                        field: "model_fingerprint",
+                    },
+                );
+            }
+            if *self.checkpoint.grid_fingerprint() != self.surface_ref.fingerprint() {
+                return Err(
+                    GlobalCirculationValidationError::CheckpointIdentityMismatch {
+                        field: "grid_fingerprint",
+                    },
+                );
+            }
+            if self.solve_report.linear_iterations() != 0 {
+                return Err(GlobalCirculationValidationError::SolveWorkMismatch {
+                    field: "linear_iterations",
+                });
+            }
+            expected_diagnostic_climate_dense_state_bytes(self.surface_ref.cell_count()).ok_or(
+                GlobalCirculationValidationError::SolveWorkMismatch {
+                    field: "dense_state_bytes",
                 },
-            )?;
+            )?
+        } else {
+            let work_face_resolution = self
+                .checkpoint
+                .resolved_work_face_resolution()
+                .filter(|&resolution| {
+                    resolution != ATLAS_STANDARD_CLIMATE_FACE_RESOLUTION
+                        || self.surface_ref.geometry_kind()
+                            == SurfaceGeometryKind::SphericalPolygonV3
+                })
+                .ok_or(
+                    GlobalCirculationValidationError::CheckpointIdentityMismatch {
+                        field: "model_fingerprint",
+                    },
+                )?;
+            expected_global_circulation_dense_state_bytes_at_resolution(
+                work_face_resolution,
+                profile,
+                self.surface_ref.cell_count(),
+            )
+            .ok_or(GlobalCirculationValidationError::SolveWorkMismatch {
+                field: "dense_state_bytes",
+            })?
+        };
         let expected_phase_steps = u32::from(self.solve_report.formation_cycles())
             .checked_mul(CLIMATE_MONTH_COUNT as u32)
             .ok_or(GlobalCirculationValidationError::SolveWorkMismatch {
@@ -4323,15 +4534,6 @@ impl GlobalCirculationSnapshot {
                 field: "fast_substeps",
             });
         }
-        let expected_dense_state_bytes =
-            expected_global_circulation_dense_state_bytes_at_resolution(
-                work_face_resolution,
-                profile,
-                self.surface_ref.cell_count(),
-            )
-            .ok_or(GlobalCirculationValidationError::SolveWorkMismatch {
-                field: "dense_state_bytes",
-            })?;
         if self.solve_report.dense_state_bytes() != expected_dense_state_bytes {
             return Err(GlobalCirculationValidationError::SolveWorkMismatch {
                 field: "dense_state_bytes",
@@ -4398,35 +4600,51 @@ impl GlobalCirculationSnapshot {
                 authoritative,
             });
         }
-        let reconstructed_grid = match cancellation {
-            Some(cancelled) => {
-                crate::generators::natural::circulation::CubedSphereGrid::new_cancellable(
-                    self.work_face_resolution(),
-                    surface.radius().get(),
-                    cancelled,
-                )
+        if self.profile() == ClimateModelProfile::DiagnosticSeasonalV1 {
+            if *self.checkpoint.grid_fingerprint() != self.surface_ref.fingerprint() {
+                return Err(
+                    GlobalCirculationValidationError::CheckpointIdentityMismatch {
+                        field: "grid_fingerprint",
+                    },
+                );
             }
-            None => crate::generators::natural::circulation::CubedSphereGrid::new(
-                self.work_face_resolution(),
-                surface.radius().get(),
-            ),
-        }
-        .map_err(|error| {
-            if error == crate::generators::natural::circulation::CubedSphereGridError::Cancelled {
-                GlobalCirculationValidationError::Cancelled
-            } else {
-                GlobalCirculationValidationError::InvalidNested {
-                    role: "checkpoint_grid",
-                    reason: error.to_string(),
-                }
-            }
-        })?;
-        if self.checkpoint.grid_fingerprint() != reconstructed_grid.fingerprint() {
-            return Err(
+        } else {
+            let resolution = self.work_face_resolution().ok_or(
                 GlobalCirculationValidationError::CheckpointIdentityMismatch {
-                    field: "grid_fingerprint",
+                    field: "model_fingerprint",
                 },
-            );
+            )?;
+            let reconstructed_grid = match cancellation {
+                Some(cancelled) => {
+                    crate::generators::natural::circulation::CubedSphereGrid::new_cancellable(
+                        resolution,
+                        surface.radius().get(),
+                        cancelled,
+                    )
+                }
+                None => crate::generators::natural::circulation::CubedSphereGrid::new(
+                    resolution,
+                    surface.radius().get(),
+                ),
+            }
+            .map_err(|error| {
+                if error == crate::generators::natural::circulation::CubedSphereGridError::Cancelled
+                {
+                    GlobalCirculationValidationError::Cancelled
+                } else {
+                    GlobalCirculationValidationError::InvalidNested {
+                        role: "checkpoint_grid",
+                        reason: error.to_string(),
+                    }
+                }
+            })?;
+            if self.checkpoint.grid_fingerprint() != reconstructed_grid.fingerprint() {
+                return Err(
+                    GlobalCirculationValidationError::CheckpointIdentityMismatch {
+                        field: "grid_fingerprint",
+                    },
+                );
+            }
         }
         validate_tangent_field(
             "near_surface_wind_m_s",
@@ -4477,11 +4695,10 @@ impl GlobalCirculationSnapshot {
         &self.checkpoint
     }
 
-    /// Actual work resolution carried by the validated climate model identity.
-    pub(crate) fn work_face_resolution(&self) -> u16 {
-        self.checkpoint
-            .resolved_work_face_resolution()
-            .expect("validated circulation model identity")
+    /// Actual cubed-sphere work resolution carried by a C1/C2 climate identity,
+    /// or `None` when solved directly on the authoritative source surface.
+    pub(crate) fn work_face_resolution(&self) -> Option<u16> {
+        self.checkpoint.resolved_work_face_resolution()
     }
 
     pub const fn solve_report(&self) -> &ClimateSolveReport {

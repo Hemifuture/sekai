@@ -21,13 +21,14 @@ pub use evolved_tectonics::{
 pub(crate) use evolved_tectonics::{
     evaluate_evolved_tectonic_quality_from_validated, validate_evolved_tectonic_quality_report,
 };
-pub use global_circulation::{
-    evaluate_global_circulation_quality, evaluate_global_circulation_quality_cancellable,
-};
 pub(crate) use global_circulation::{
+    evaluate_diagnostic_climate_quality_for_atlas_cancellable,
     evaluate_global_circulation_quality_for_atlas_cancellable,
     evaluate_global_circulation_quality_for_formation_cancellable,
     validate_global_circulation_quality_report,
+};
+pub use global_circulation::{
+    evaluate_global_circulation_quality, evaluate_global_circulation_quality_cancellable,
 };
 pub use primary_relief::{
     evaluate_primary_relief_corpus_quality, evaluate_primary_relief_quality,

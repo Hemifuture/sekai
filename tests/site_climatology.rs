@@ -127,6 +127,9 @@ fn snapshot(
             scalar(count, 0.0),
             scalar(count, 0.0),
         ),
+        ClimateModelProfile::DiagnosticSeasonalV1 => {
+            unreachable!("synthetic cubed-sphere site fixture tests C1 and C2")
+        }
     }
     .unwrap();
     let checkpoint = ClimateCheckpoint::new(

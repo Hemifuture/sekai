@@ -223,6 +223,328 @@ pub(crate) fn evaluate_global_circulation_quality_for_atlas_cancellable(
     )
 }
 
+/// Evaluates applicable conservation and morphological metrics for `DiagnosticSeasonalV1`.
+///
+/// Omits C2-only thermocline, dynamic-ocean-gyre, and cubed-sphere seam metrics
+/// rather than fabricating placeholder values.
+pub(crate) fn evaluate_diagnostic_climate_quality_for_atlas_cancellable(
+    surface: &SphericalSurfaceSnapshot,
+    terrain: (&AtlasCellFields, [u8; 32]),
+    snapshot: &GlobalCirculationSnapshot,
+    cancellation: &BuildCancellation,
+) -> Result<NaturalQualityReport, QualityBuildError> {
+    check_quality_cancelled(Some(cancellation))?;
+    let surface_ref = SurfaceRef::try_for_spherical(surface)
+        .map_err(|error| invalid_input("surface", error.to_string()))?;
+    let terrain = ClimateQualityTerrain::Atlas {
+        fields: terrain.0,
+        surface_ref,
+        fingerprint: terrain.1,
+    };
+    terrain.validate()?;
+    snapshot
+        .validate_against_cancellable(surface, &|| cancellation.is_cancelled())
+        .map_err(|error| {
+            if error == crate::world::natural::GlobalCirculationValidationError::Cancelled {
+                QualityBuildError::Cancelled
+            } else {
+                invalid_input("global_circulation", error.to_string())
+            }
+        })?;
+    if snapshot.surface_ref() != surface_ref {
+        return Err(QualityBuildError::SurfaceMismatch {
+            input: "global_circulation",
+            found: snapshot.surface_ref(),
+            expected: surface_ref,
+        });
+    }
+
+    let fields = snapshot.fields();
+    let lower = fields.near_surface_wind_m_s().values();
+    let shear = fields.vertical_wind_shear_m_s().ok_or_else(|| {
+        invalid_input(
+            "global_circulation",
+            "diagnostic vertical shear is unavailable".to_owned(),
+        )
+    })?;
+    let current = fields.surface_ocean_current_m_s().values();
+    let mixed = fields.monthly_sea_surface_temperature_c().values();
+    let humidity = fields.monthly_specific_humidity().values();
+    let precipitation = fields.monthly_precipitation_mm_day().values();
+    let orographic_precipitation = fields.monthly_orographic_precipitation_mm_day().values();
+
+    let mut low_total = 0_u32;
+    let mut low_easterly = 0_u32;
+    let mut mid_total = 0_u32;
+    let mut mid_westerly = 0_u32;
+    let mut shear_square = 0.0_f64;
+    let mut shear_count = 0_u32;
+    let mut land_leakage = 0.0_f64;
+    let mut warm = Vec::new();
+    let mut humid = Vec::new();
+    let mut seasonal_latitude = Vec::new();
+    let mut seasonal_temperature = Vec::new();
+    let mut seasonal_phase_total = 0_u32;
+    let mut seasonal_phase_correct = 0_u32;
+    let mut seasonal_amplitude_max = 0.0_f64;
+    let mut low_latitude_precipitation = MetricAccumulator::new();
+    let mut high_latitude_precipitation = MetricAccumulator::new();
+    let mut annual_wind = NonZonalWindAccumulator::new();
+    let mut precipitation_seasonal_phase = MetricAccumulator::new();
+
+    for (cell_index, cell) in surface.cells().iter().enumerate() {
+        if cell_index % 256 == 0 {
+            check_quality_cancelled(Some(cancellation))?;
+        }
+        let radial = cell.centroid.components();
+        let latitude = radial[2].asin().to_degrees();
+        let absolute_latitude = latitude.abs();
+        let area_m2 = cell.area.get();
+        let (east, north) = canonical_east_north_basis(cell.centroid);
+        let land = terrain.land_ocean().raw_values()[cell_index] == LandOceanKind::Land.raw();
+        let mut annual = [0.0_f64; 3];
+        for month in &lower[cell_index] {
+            for (component, value) in annual.iter_mut().zip(month) {
+                *component += f64::from(*value) / 12.0;
+            }
+        }
+        annual_wind.push(latitude, area_m2, dot(annual, east), dot(annual, north));
+
+        for month in 0..12 {
+            let zonal = dot(lower[cell_index][month].map(f64::from), east);
+            if (LOW_LATITUDE_WIND_MIN_ABS_DEGREES..=TROPICAL_MAX_ABS_LATITUDE_DEGREES)
+                .contains(&absolute_latitude)
+            {
+                low_total += 1;
+                low_easterly += u32::from(zonal < 0.0);
+            }
+            if (MIDLATITUDE_WIND_MIN_ABS_DEGREES..=HIGH_LATITUDE_MIN_ABS_DEGREES)
+                .contains(&absolute_latitude)
+            {
+                mid_total += 1;
+                mid_westerly += u32::from(zonal > 0.0);
+            }
+            let precipitation_mm_day = f64::from(precipitation[cell_index][month]);
+            if absolute_latitude <= TROPICAL_MAX_ABS_LATITUDE_DEGREES {
+                low_latitude_precipitation.push(precipitation_mm_day, area_m2)?;
+            }
+            if absolute_latitude >= HIGH_LATITUDE_MIN_ABS_DEGREES {
+                high_latitude_precipitation.push(precipitation_mm_day, area_m2)?;
+            }
+            let shear_speed = norm(shear.values()[cell_index][month].map(f64::from));
+            shear_square += shear_speed * shear_speed;
+            shear_count += 1;
+            let current_speed = norm(current[cell_index][month].map(f64::from));
+            if land {
+                land_leakage = land_leakage.max(current_speed);
+            } else {
+                warm.push(f64::from(mixed[cell_index][month]));
+                humid.push(f64::from(humidity[cell_index][month]));
+            }
+        }
+        let seasonal_difference = f64::from(
+            fields.monthly_air_temperature_c().values()[cell_index][6]
+                - fields.monthly_air_temperature_c().values()[cell_index][0],
+        );
+        seasonal_amplitude_max = seasonal_amplitude_max.max(seasonal_difference.abs());
+        seasonal_latitude.push(latitude);
+        seasonal_temperature.push(seasonal_difference);
+        if absolute_latitude >= TEMPERATURE_SEASONAL_PHASE_MIN_ABS_DEGREES {
+            seasonal_phase_total += 1;
+            seasonal_phase_correct += u32::from(latitude * seasonal_difference > 0.0);
+        }
+        if latitude != 0.0 && absolute_latitude <= TROPICAL_MAX_ABS_LATITUDE_DEGREES {
+            record_precipitation_seasonal_phase_signal(
+                &mut precipitation_seasonal_phase,
+                latitude,
+                f64::from(precipitation[cell_index][0]),
+                f64::from(precipitation[cell_index][6]),
+                area_m2,
+            )?;
+        }
+    }
+
+    let orographic =
+        orographic_neighbor_response(surface, terrain, lower, precipitation, Some(cancellation))?;
+    let (orographic_fraction, orographic_samples) = orographic_precipitation_fraction(
+        surface,
+        precipitation,
+        orographic_precipitation,
+        Some(cancellation),
+    )?;
+    let orographic_uplift = orographic_uplift_enrichment(
+        surface,
+        terrain,
+        lower,
+        orographic_precipitation,
+        Some(cancellation),
+    )?;
+    let precipitation_low_to_high = ratio_observation(
+        low_latitude_precipitation.finish()?,
+        high_latitude_precipitation.finish()?,
+    )?;
+    let precipitation_seasonal_phase = precipitation_seasonal_phase.finish()?;
+    let seasonal_resolved = seasonal_amplitude_max >= SEASONAL_FORCING_AMPLITUDE_MIN_C;
+    let seasonal_correlation = if seasonal_resolved {
+        MetricObservation::Available {
+            value: correlation(
+                &seasonal_latitude,
+                &seasonal_temperature,
+                Some(cancellation),
+            )?
+            .abs(),
+            sample_count: u32::try_from(seasonal_latitude.len())
+                .map_err(|_| QualityBuildError::SampleCountOverflow)?,
+        }
+    } else {
+        unavailable_seasonal_observation()
+    };
+    let seasonal_fraction = if seasonal_resolved {
+        MetricObservation::Available {
+            value: fraction(seasonal_phase_correct, seasonal_phase_total),
+            sample_count: seasonal_phase_total,
+        }
+    } else {
+        unavailable_seasonal_observation()
+    };
+    let precipitation_seasonal_phase = if seasonal_resolved {
+        precipitation_seasonal_phase
+    } else {
+        unavailable_seasonal_observation()
+    };
+
+    let budget = snapshot.budget_report();
+    let mut builder = NaturalQualityReportBuilder::new(surface_ref);
+    record_expected_metric(
+        &mut builder,
+        "absorbed-shortwave-global-mean-w-m2",
+        available(budget.absorbed_shortwave_global_mean_w_m2(), 1),
+    )?;
+    record_expected_metric(
+        &mut builder,
+        "evaporation-global-mean-mm-day",
+        available(budget.evaporation_global_mean_mm_day(), 1),
+    )?;
+    record_expected_metric(
+        &mut builder,
+        "evaporation-precipitation-relative-imbalance",
+        available(budget.evaporation_precipitation_relative_imbalance(), 1),
+    )?;
+    record_expected_metric(
+        &mut builder,
+        "low-latitude-easterly-fraction",
+        available(fraction(low_easterly, low_total), low_total),
+    )?;
+    record_expected_metric(
+        &mut builder,
+        "midlatitude-westerly-fraction",
+        available(fraction(mid_westerly, mid_total), mid_total),
+    )?;
+    record_expected_metric(
+        &mut builder,
+        "near-surface-wind-non-zonal-variance-fraction",
+        available(
+            annual_wind.non_zonal_variance_fraction(),
+            u32::try_from(surface.cells().len())
+                .map_err(|_| QualityBuildError::SampleCountOverflow)?,
+        ),
+    )?;
+    record_expected_metric(
+        &mut builder,
+        "ocean-current-land-leakage-max-m-s",
+        available(
+            land_leakage,
+            u32::try_from(surface.cells().len())
+                .map_err(|_| QualityBuildError::SampleCountOverflow)?,
+        ),
+    )?;
+    record_expected_metric(
+        &mut builder,
+        "orographic-precipitation-response",
+        available(orographic_fraction, orographic_samples),
+    )?;
+    record_expected_metric(
+        &mut builder,
+        "orographic-rain-shadow-leeward-drying",
+        available(orographic.leeward_drying, orographic.leeward_samples),
+    )?;
+    record_expected_metric(
+        &mut builder,
+        "orographic-uplift-enrichment-ratio",
+        available(
+            orographic_uplift.enrichment_ratio,
+            orographic_uplift.supported_samples,
+        ),
+    )?;
+    record_expected_metric(
+        &mut builder,
+        "outgoing-longwave-global-mean-w-m2",
+        available(budget.outgoing_longwave_global_mean_w_m2(), 1),
+    )?;
+    record_expected_metric(
+        &mut builder,
+        "planetary-albedo-global-mean",
+        available(budget.planetary_albedo_global_mean(), 1),
+    )?;
+    record_expected_metric(
+        &mut builder,
+        "precipitation-global-mean-mm-day",
+        available(budget.precipitation_global_mean_mm_day(), 1),
+    )?;
+    record_expected_metric(
+        &mut builder,
+        "precipitation-low-to-high-latitude-ratio",
+        precipitation_low_to_high,
+    )?;
+    record_expected_metric(
+        &mut builder,
+        "precipitation-seasonal-hemisphere-phase-fraction",
+        precipitation_seasonal_phase,
+    )?;
+    record_expected_metric(
+        &mut builder,
+        "seasonal-hemisphere-phase-correlation",
+        seasonal_correlation,
+    )?;
+    record_expected_metric(
+        &mut builder,
+        "seasonal-hemisphere-phase-fraction",
+        seasonal_fraction,
+    )?;
+    record_expected_metric(
+        &mut builder,
+        "toa-net-radiation-global-mean-w-m2",
+        available(budget.toa_net_radiation_global_mean_w_m2(), 1),
+    )?;
+    record_expected_metric(
+        &mut builder,
+        "vertical-shear-rms-m-s",
+        available(
+            (shear_square / f64::from(shear_count.max(1))).sqrt(),
+            shear_count,
+        ),
+    )?;
+    record_expected_metric(
+        &mut builder,
+        "warm-ocean-humidity-contrast",
+        available(
+            interquartile_response(&warm, &humid, Some(cancellation))?,
+            u32::try_from(warm.len()).map_err(|_| QualityBuildError::SampleCountOverflow)?,
+        ),
+    )?;
+    record_expected_metric(
+        &mut builder,
+        "warm-ocean-humidity-correlation",
+        available(
+            correlation(&warm, &humid, Some(cancellation))?,
+            u32::try_from(warm.len()).map_err(|_| QualityBuildError::SampleCountOverflow)?,
+        ),
+    )?;
+    Ok(builder
+        .finish()?
+        .bind_subject_fingerprint(*snapshot.checkpoint().fingerprint())?)
+}
+
 fn evaluate_global_circulation_quality_impl(
     surface: &SphericalSurfaceSnapshot,
     terrain: ClimateQualityTerrain<'_>,

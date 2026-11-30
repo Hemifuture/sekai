@@ -88,20 +88,11 @@ fn reported_atlas_coast_crosses_source_edge_continuously() {
     };
     let artifact = AtlasTerrainGenerator::generate(&request, &BuildCancellation::new()).unwrap();
     let snapshot = artifact.snapshot();
-    let reference_bytes = crate::world::natural::expected_global_circulation_dense_state_bytes(
-        request.quality,
-        snapshot.climate().profile(),
-        snapshot.surface().cells().len() as u32,
-    )
-    .unwrap();
-    assert!(
-        snapshot.climate().solve_report().dense_state_bytes() < reference_bytes,
-        "Atlas Standard must publish the reduced work grid for the reported bay"
-    );
     assert_eq!(
-        snapshot.climate().work_face_resolution(),
-        crate::world::natural::atlas_terrain::ATLAS_STANDARD_CLIMATE_FACE_RESOLUTION,
+        snapshot.climate().profile(),
+        crate::world::natural::ClimateModelProfile::DiagnosticSeasonalV1,
     );
+    assert_eq!(snapshot.climate().work_face_resolution(), None);
     let site = |i: usize| snapshot.surface().cells()[i].site;
     let (start, end) = (site(11711), site(11869));
     let normal = unit(cross(start.components(), end.components())).components();

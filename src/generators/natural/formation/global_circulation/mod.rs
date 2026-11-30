@@ -40,7 +40,7 @@ pub use comparison::{
     IntegratorComparisonReport, LayerMassConservationDiagnostic, ProductionCandidateSelection,
     CLOSED_ANNUAL_LAYER_MASS_DRIFT_MAX, SELECTED_PRODUCTION_INTEGRATOR,
 };
-pub(crate) use forcing::ClimateBoundaryFields;
+pub(crate) use forcing::{daily_mean_insolation, ClimateBoundaryFields};
 pub use forcing::{GlobalClimateForcing, GlobalClimateForcingBuilder, GlobalClimateForcingError};
 #[cfg(test)]
 pub(crate) use generation::offline;
@@ -59,6 +59,7 @@ pub use rk3::{
     ClimateIntegratorError, ClimateStepResult, ExplicitRk3Integrator,
 };
 pub use split_explicit::SplitExplicitRk3Integrator;
+pub(crate) use state::LIQUID_MIXED_LAYER_MIN_C;
 pub use state::{LayeredClimateState, LayeredStateError};
 pub use tendency::{
     paired_heat_exchange, paired_momentum_exchange, LayeredClimateTendency, LayeredTendencyBudget,

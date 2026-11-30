@@ -7,6 +7,7 @@ mod climate;
 mod coast;
 #[cfg(test)]
 mod coast_regression;
+mod diagnostic_climate;
 mod geometry;
 mod runoff;
 
@@ -82,6 +83,24 @@ impl AtlasTerrainGenerator {
         let phase = crate::engine::StageTimer::now();
         let (fine, surface) = prepare_source(&request.author, ATLAS_FINE_SCALE, cancellation)?;
         log::debug!("Atlas source/fine ms={}", phase.elapsed().as_millis());
+        let climate_profile =
+            crate::world::natural::atlas_terrain::atlas_climate_model_profile(request.quality);
+        if climate_profile == crate::world::natural::ClimateModelProfile::DiagnosticSeasonalV1 {
+            let phase = crate::engine::StageTimer::now();
+            let geometry =
+                geometry::build_geometry(&fine, &surface, ATLAS_SUPPORT_DEPTH, cancellation)?;
+            log::debug!(
+                "Atlas cell water quadrature ms={}",
+                phase.elapsed().as_millis()
+            );
+            return finish_current(
+                request,
+                (fine, surface, geometry),
+                None,
+                ATLAS_SUPPORT_DEPTH,
+                cancellation,
+            );
+        }
         let build_geometry = || {
             let phase = crate::engine::StageTimer::now();
             let geometry =
@@ -115,7 +134,7 @@ impl AtlasTerrainGenerator {
         finish_current(
             request,
             (fine, surface, geometry),
-            &domain,
+            Some(&domain),
             ATLAS_SUPPORT_DEPTH,
             cancellation,
         )
@@ -129,7 +148,7 @@ fn finish_current(
         Arc<SphericalSurfaceSnapshot>,
         geometry::BuiltGeometry,
     ),
-    domain: &ClimateWorkDomainSnapshot,
+    domain: Option<&ClimateWorkDomainSnapshot>,
     depth: u8,
     cancellation: &BuildCancellation,
 ) -> Result<AtlasTerrainArtifact, AtlasGenerationError> {
@@ -143,12 +162,22 @@ fn finish_current(
         depth,
     );
     log::debug!("Atlas terrain identity ms={}", phase.elapsed().as_millis());
-    let (climate, climate_quality, forcing_fingerprint) = climate::solve(
-        (&fine, &surface, &geometry, terrain_fingerprint),
-        domain,
-        &request.climate,
-        cancellation,
-    )?;
+    let (climate, climate_quality, forcing_fingerprint) = match domain {
+        Some(domain) => climate::solve(
+            (&fine, &surface, &geometry, terrain_fingerprint),
+            domain,
+            &request.climate,
+            cancellation,
+        )?,
+        None => diagnostic_climate::solve(
+            &surface,
+            &geometry,
+            terrain_fingerprint,
+            &request.climate,
+            request.quality,
+            cancellation,
+        )?,
+    };
     let phase = crate::engine::StageTimer::now();
     let (rivers, runoff_budget) = runoff::build_current_runoff(
         fine.coarse_terrain(),
@@ -510,17 +539,30 @@ mod tests {
         let audit_ms = audit_start.elapsed().as_millis();
 
         let snapshot = &artifact.snapshot;
-        // The original Draft/42 regression crossed both published advisory bounds.
-        for name in [
-            "cubed-face-seam-speed-ratio",
-            "seasonal-hemisphere-phase-fraction",
-        ] {
+        let expected_names: &[&str] = if snapshot.climate().profile()
+            == crate::world::natural::ClimateModelProfile::DiagnosticSeasonalV1
+        {
+            &[
+                "seasonal-hemisphere-phase-fraction",
+                "evaporation-precipitation-relative-imbalance",
+                "toa-net-radiation-global-mean-w-m2",
+                "low-latitude-easterly-fraction",
+                "midlatitude-westerly-fraction",
+                "ocean-current-land-leakage-max-m-s",
+            ]
+        } else {
+            &[
+                "cubed-face-seam-speed-ratio",
+                "seasonal-hemisphere-phase-fraction",
+            ]
+        };
+        for &name in expected_names {
             let metric = snapshot
                 .climate_quality()
                 .metrics()
                 .iter()
                 .find(|metric| metric.id().name() == name)
-                .expect("C2 quality metric is registered");
+                .expect("expected climate quality metric is registered");
             assert_eq!(
                 metric.status(),
                 crate::world::natural::QualityMetricStatus::Pass,

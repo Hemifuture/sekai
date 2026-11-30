@@ -1,5 +1,9 @@
 # Atlas 配方与来源兼容
 
+## Atlas 当前态阶段 12 的快速诊断气候（草稿／标准）
+
+草稿与标准档在 Atlas 来源 Voronoi 格网上直接求解 `DiagnosticSeasonalV1`（North 扩散季节能量平衡、Gill/Ekman 诊断风、Holton–Hakim 热成风垂直切变、Smith–Barstad 迎风有限体积水汽输运与背风雨影），高档保留 C2 流体精算。站点导出 V2 标明 `climate_profile: "diagnostic_seasonal_v1"` 与热成风 Eady 近似方法。`ATLAS_CURRENT_VERSION` 升至 12，保存为阶段 11 及更早版本的配方经现有流程提示升级副本。[快速诊断气候规格](superpowers/specs/2026-11-30-atlas-diagnostic-climate-design.md)
+
 ## Atlas 当前态阶段 9 的 Standard 气候早停
 
 Standard 的 Atlas 机械初猜在现有粗网格上按实测条件停止。候选气候经既有水热和质量检查，随后重算径流、河网及潜在植被。ATLAS_CURRENT_VERSION 进入配方的阶段身份，保存为阶段 8 的配方经现有流程提示升级副本。固定上游来源和海岸连通采用模型 5。[停止规则](superpowers/specs/2026-11-19-atlas-standard-coarse-stopping.md)

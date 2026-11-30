@@ -7,13 +7,13 @@ const NATURAL_FIELD_PREFIX: &str = "field.sekai.core.natural.";
 
 pub(crate) const TERRAIN_SOURCE_LABEL: &str = "地形来源";
 pub(crate) const UNPUBLISHED_WORLD_LABEL: &str = "当前尚未发布世界";
-pub(crate) const ATLAS_SOURCE_LABEL: &str = "Civ Atlas 地形 + 当前 C2 气候";
+pub(crate) const ATLAS_SOURCE_LABEL: &str = "Civ Atlas 地形 + Sekai 气候（诊断／C2）";
 pub(crate) const FORMATION_SOURCE_LABEL: &str = "Sekai 形成链（旧配方）";
 pub(crate) const FOUNDATION_SOURCE_LABEL: &str = "Sekai 自然基础（旧配方）";
 pub(crate) const ATLAS_SUMMARY_LABEL: &str = "Civ Atlas 地形 / Sekai 当前气候与水文";
 pub(crate) const ATLAS_AUTHOR_HINT: &str =
     "作者初态参数（修改后需重建）；温度和雨量仅用于私有地形初始化。";
-pub(crate) const ATLAS_QUALITY_LABEL: &str = "C2 气候工作质量";
+pub(crate) const ATLAS_QUALITY_LABEL: &str = "气候工作质量";
 pub(crate) const ATLAS_AUTHOR_DETAILS_LABEL: &str = "地形形状（作者初态）";
 pub(crate) const ATLAS_SOURCE_DETAILS_LABEL: &str = "来源、尺度与已解析范围";
 pub(crate) const ATLAS_MONTHLY_RUNOFF_LABEL: &str = "全球逐月汇流（m³/s）";
@@ -42,7 +42,7 @@ pub(crate) const ATLAS_SCOPE_HINT: &str =
     "地形采用固定规范尺度与地球参考半径；气候质量不改变来源格数。";
 pub(crate) const ATLAS_HYDROLOGY_HINT: &str = "海岸按细地形床面与海洋来源的连通性判定。海峡或分水岭窄于连通支持尺度时仍可能未解析。河流沿来源格按当前降水汇流，线宽为显示样式。湖面取初态，湖蒸发和地下水未解析。站点统计为来源格尺度。";
 pub(crate) const ATLAS_PERFORMANCE_HINT: &str =
-    "海岸连通性与 C2 气候均在生成阶段计算。完成当前视图的地形细节和 GPU 安装后发布地图。";
+    "草稿／标准使用快速诊断气候（来源格直算），高档使用 C2 流体精算；完成海岸连通性与当前视图 GPU 安装后发布地图。";
 pub(crate) const ATLAS_DISPLAY_LOD_HINT: &str =
     "放大时高程与海湖岸线继续细分。风沿用来源格平均风值，植被带沿用来源格的干陆类别。格内阵风和植被变化未解析。";
 
@@ -55,12 +55,21 @@ pub(crate) fn atlas_source_cells(seed: u32, actual: usize, requested: usize) -> 
 pub(crate) fn atlas_source_scales(
     scale: u8,
     source_m: f64,
-    climate: u16,
+    climate: Option<u16>,
     climate_m: f64,
 ) -> String {
     let source_km = source_m / 1_000.0;
-    let climate_km = climate_m / 1_000.0;
-    format!("固定地形 S{scale} · 来源平均格距约 {source_km:.0} km · C2 每面 {climate} × {climate}，平均格距约 {climate_km:.0} km")
+    match climate {
+        Some(face_resolution) => {
+            let climate_km = climate_m / 1_000.0;
+            format!("固定地形 S{scale} · 来源平均格距约 {source_km:.0} km · C2 每面 {face_resolution} × {face_resolution}，平均格距约 {climate_km:.0} km")
+        }
+        None => {
+            format!(
+                "固定地形 S{scale} · 来源平均格距约 {source_km:.0} km · 快速诊断气候（来源格直算）"
+            )
+        }
+    }
 }
 pub(crate) fn atlas_source_water(rivers: usize, lakes: usize, inventory: f64) -> String {
     format!("当前河段 {rivers}；来源湖泊 {lakes}；水库存 {inventory:.6e} m³")
@@ -70,7 +79,7 @@ pub(crate) fn atlas_current_flow_range(min: f64, max: f64) -> String {
 }
 pub(crate) fn atlas_climate_quality_label(
     profile: crate::world::natural::NaturalQualityProfile,
-    face_resolution: u16,
+    face_resolution: Option<u16>,
 ) -> String {
     use crate::world::natural::NaturalQualityProfile;
     let label = match profile {
@@ -78,7 +87,10 @@ pub(crate) fn atlas_climate_quality_label(
         NaturalQualityProfile::Standard => "标准",
         NaturalQualityProfile::High => "高",
     };
-    format!("{label} · C2 面分辨率 {face_resolution}")
+    match face_resolution {
+        Some(resolution) => format!("{label} · C2 面分辨率 {resolution}"),
+        None => format!("{label} · 快速诊断气候"),
+    }
 }
 
 /// Formats a measured climate advisory using the report's registered bounds;

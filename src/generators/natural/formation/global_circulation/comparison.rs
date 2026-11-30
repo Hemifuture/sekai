@@ -933,6 +933,7 @@ pub fn annual_precipitation_total_bias(
         let candidate = match candidate {
             ProductionIntegratorId::ImexCrankNicolsonV1 => report.imex(),
             ProductionIntegratorId::SplitExplicitRk3V1 => report.split_explicit(),
+            ProductionIntegratorId::DiagnosticSeasonalV1 => return None,
         };
         let precipitation = candidate.agreement()?.precipitation()?;
         reference_total += precipitation.reference_area_integrated_rate;

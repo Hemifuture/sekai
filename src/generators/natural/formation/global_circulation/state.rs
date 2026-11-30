@@ -400,7 +400,9 @@ impl LayeredClimateState {
 
     const fn roles_for_profile(profile: ClimateModelProfile) -> &'static [ClimateLayerRole] {
         match profile {
-            ClimateModelProfile::C1SingleLayerV1 => &C1_ACTIVE_ROLES,
+            ClimateModelProfile::C1SingleLayerV1 | ClimateModelProfile::DiagnosticSeasonalV1 => {
+                &C1_ACTIVE_ROLES
+            }
             ClimateModelProfile::C2LayeredV1 => &C2_ACTIVE_ROLES,
         }
     }

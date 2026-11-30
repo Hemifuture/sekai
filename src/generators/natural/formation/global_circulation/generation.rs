@@ -1813,7 +1813,7 @@ fn continuation_needs_moisture_preconditioning(
     maximum_cycles: u16,
 ) -> bool {
     let background_ready = match profile {
-        ClimateModelProfile::C1SingleLayerV1 => {
+        ClimateModelProfile::C1SingleLayerV1 | ClimateModelProfile::DiagnosticSeasonalV1 => {
             state_residual <= GLOBAL_CIRCULATION_WATER_CYCLE_RELATIVE_IMBALANCE_MAX
         }
         ClimateModelProfile::C2LayeredV1 => {
