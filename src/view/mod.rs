@@ -71,4 +71,6 @@ pub use spherical_projection::{
     SphericalProjectionError, SphericalProjectionKind,
 };
 pub use spherical_source::SphericalPresentationSource;
-pub use state::{format_field_value, FieldDisplayState, FormattedFieldValue};
+pub use state::{
+    format_field_value, CompositeOverlayLayer, FieldDisplayState, FormattedFieldValue,
+};

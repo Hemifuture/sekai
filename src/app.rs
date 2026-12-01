@@ -8,6 +8,7 @@ mod atlas_detail;
 mod atlas_display;
 mod authoring;
 mod build_metrics;
+mod composite_overlay;
 mod field_document;
 mod frame_stats;
 mod natural_field_payloads;
@@ -65,8 +66,8 @@ use crate::{
             apply_spherical_canvas_action, derived_pick_rows, interact_spherical_canvas,
             paint_spherical_canvas_legend, paint_spherical_graticule,
             queue_spherical_canvas_callback, show_spherical_controls, show_spherical_derived_pick,
-            show_spherical_inspector, SphericalCanvasAction, SphericalCanvasState,
-            SphericalDerivedPick, SphericalInspectorCache,
+            show_spherical_hover_panel, show_spherical_inspector, SphericalCanvasAction,
+            SphericalCanvasState, SphericalDerivedPick, SphericalInspectorCache,
         },
     },
     view::{DisplayRevisionClock, VectorGlyphLod},
@@ -810,6 +811,7 @@ pub struct TemplateApp {
     amplified_detail: Option<AmplifiedDetailEngine>,
     river_polylines: Option<std::sync::Arc<Vec<crate::view::RiverPolylineSegment>>>,
     river_radius_m: Option<f64>,
+    hillshade_cache: Option<Vec<[f32; 4]>>,
     /// The active mesh's pre-projected map geometry (worker-produced;
     /// recomputed on the UI thread only when the projection changes).
     amplified_map_projected:
@@ -980,6 +982,7 @@ impl Default for TemplateApp {
             amplified_detail: None,
             river_polylines: None,
             river_radius_m: None,
+            hillshade_cache: None,
             formation_geometry: None,
             world_build: None,
             pending_open_build: None,
@@ -1227,6 +1230,8 @@ impl TemplateApp {
             .insert::<crate::gpu::spherical::SphericalFieldRenderer>(renderer);
         self.spherical_canvas_state
             .replace_field_state(published.state().clone());
+        self.hillshade_cache = None;
+        self.spherical_canvas_state.mark_composite_dirty();
         self.spherical_presentation.with_resource(|current| {
             *current = Some(published);
         });
@@ -1585,6 +1590,94 @@ impl TemplateApp {
             presentation.globe(),
             &is_coast_edge,
         );
+    }
+
+    fn sync_composite_overlay_if_needed(&mut self) {
+        if !self.spherical_canvas_state.take_composite_dirty() {
+            return;
+        }
+        let Some(render_state) = self.render_state.clone() else {
+            return;
+        };
+        let mut egui_renderer = render_state.renderer.write();
+        let Some(renderer) = egui_renderer
+            .callback_resources
+            .get_mut::<crate::gpu::spherical::SphericalFieldRenderer>()
+        else {
+            return;
+        };
+        let hillshade_enabled = self.spherical_canvas_state.show_hillshade();
+        let isolines_enabled = self.spherical_canvas_state.show_isolines();
+        let active_layers = self.spherical_canvas_state.composite_layers().to_vec();
+        let opacity = self.spherical_canvas_state.composite_opacity();
+        let selected_month = self.spherical_canvas_state.selected_month();
+        let mut hillshade_cache = self.hillshade_cache.take();
+        self.spherical_presentation.read_resource(|current| {
+            let Some(presentation) = current.as_ref() else {
+                renderer.clear_composite_overlay();
+                renderer.clear_isoline_segments();
+                return;
+            };
+            let surface = presentation.document().surface_for_ui();
+            if hillshade_enabled
+                && hillshade_cache
+                    .as_ref()
+                    .is_none_or(|cached| cached.len() != surface.cells().len())
+            {
+                if let Ok(catalog) = presentation.document().catalog_for_ui() {
+                    if let Some(el) = catalog
+                        .get(&surface_elevation_m_field_id())
+                        .and_then(|e| e.view())
+                        .and_then(|v| v.scalar_values())
+                    {
+                        let wk = catalog
+                            .get(&crate::world::natural::surface_water_kind_field_id())
+                            .and_then(|e| e.view())
+                            .and_then(|v| v.category_values());
+                        let is_ocean: Vec<bool> = (0..surface.cells().len())
+                            .map(|i| {
+                                wk.map_or(el[i] < 0.0, |w| {
+                                    w[i] == crate::world::natural::SurfaceWaterKind::Ocean as u32
+                                })
+                            })
+                            .collect();
+                        hillshade_cache = Some(composite_overlay::compute_hillshade_rgba(
+                            surface, el, &is_ocean,
+                        ));
+                    }
+                }
+            }
+            if let Some(colors) = composite_overlay::build_composite_overlay_rgba(
+                presentation,
+                &active_layers,
+                opacity,
+                hillshade_enabled,
+                selected_month,
+                hillshade_cache.as_deref(),
+            ) {
+                renderer.set_composite_overlay_colors(
+                    &render_state.device,
+                    &render_state.queue,
+                    &colors,
+                );
+            } else {
+                renderer.clear_composite_overlay();
+            }
+            if isolines_enabled {
+                let styles =
+                    composite_overlay::build_isoline_edge_styles(presentation, selected_month);
+                renderer.set_isoline_segments(
+                    &render_state.device,
+                    &render_state.queue,
+                    presentation.map(),
+                    presentation.globe(),
+                    &styles,
+                );
+            } else {
+                renderer.clear_isoline_segments();
+            }
+        });
+        self.hillshade_cache = hillshade_cache;
     }
 
     /// Returns the formation profile surface of the selected tier and radius, from the
@@ -2317,6 +2410,8 @@ impl TemplateApp {
             .insert::<crate::gpu::spherical::SphericalFieldRenderer>(prepared.renderer);
         self.spherical_canvas_state
             .replace_field_state(prepared.published.state().clone());
+        self.hillshade_cache = None;
+        self.spherical_canvas_state.mark_composite_dirty();
         self.site_climatology.synchronize_world(Some(
             *prepared.published.source().build_result_hash().as_bytes(),
         ));
@@ -2587,6 +2682,7 @@ impl TemplateApp {
                             Self::upload_coastline_segments(published, renderer, &render_state);
                         }
                     });
+                    self.spherical_canvas_state.mark_composite_dirty();
                 }
                 self.spherical_runtime_error = None;
             }
@@ -2602,6 +2698,7 @@ impl TemplateApp {
         for action in actions {
             self.apply_spherical_action(action);
         }
+        self.sync_composite_overlay_if_needed();
 
         if let Some(pending) = &self.world_build {
             let elapsed = pending.started_at.elapsed();
@@ -2617,6 +2714,27 @@ impl TemplateApp {
                 });
                 return;
             }
+        }
+
+        if self.spherical_canvas_state.show_hover_panel()
+            && self.spherical_presentation.read_resource(Option::is_some)
+        {
+            egui::SidePanel::right("spherical_hover_panel")
+                .resizable(true)
+                .default_width(276.0)
+                .min_width(225.0)
+                .max_width(400.0)
+                .show(ctx, |ui| {
+                    self.spherical_presentation.read_resource(|current| {
+                        if let Some(presentation) = current.as_ref() {
+                            show_spherical_hover_panel(
+                                ui,
+                                presentation,
+                                &self.spherical_canvas_state,
+                            );
+                        }
+                    });
+                });
         }
 
         egui::CentralPanel::default().show(ctx, |ui| {
@@ -2637,6 +2755,7 @@ impl TemplateApp {
             for action in output.into_actions() {
                 self.apply_spherical_action(action);
             }
+            self.sync_composite_overlay_if_needed();
             self.schedule_amplified_detail(rect);
             let queued = self.spherical_presentation.read_resource(|current| {
                 current.as_ref().is_some_and(|presentation| {

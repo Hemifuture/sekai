@@ -110,15 +110,15 @@ pub struct RiverGlobeSegment {
     pub width_vector: [f64; 3],
 }
 
-/// Linear-space river blue shared by both presenters.
-const RIVER_COLOR: [f32; 4] = [0.05, 0.18, 0.45, 0.9];
+/// Muted linear-space river cerulean shared by both presenters.
+const RIVER_COLOR: [f32; 4] = [0.105, 0.215, 0.340, 0.86];
 /// Minimum full rasterized river width; physical projection dominates once
 /// it spans more than one sample.
 const RIVER_RASTER_FLOOR_PX: f32 = 1.0;
-/// Crisp charcoal-ink coastline drawn over scalar/climate cell fills so
+/// Refined charcoal-slate ink coastline drawn over scalar/climate cell fills so
 /// continents stay visually anchored in both map and globe views.
-const COASTLINE_COLOR: [f32; 4] = [0.025, 0.035, 0.055, 0.88];
-const COASTLINE_WIDTH_PX: f32 = 1.4;
+const COASTLINE_COLOR: [f32; 4] = [0.055, 0.068, 0.088, 0.80];
+const COASTLINE_WIDTH_PX: f32 = 1.3;
 const COASTLINE_KIND: u32 = 2;
 
 fn river_map_instance(segment: &RiverMapSegment, map_origin: [f64; 2]) -> GpuMapOverlayInstance {
@@ -970,6 +970,10 @@ pub struct SphericalFieldRenderer {
     diagnostic_capacity: u64,
     palette_buffer: wgpu::Buffer,
     palette_capacity: u64,
+    composite_buffer: wgpu::Buffer,
+    composite_capacity: u64,
+    composite_cell_count: usize,
+    composite_overlay_active: bool,
     map_uniform_buffer: wgpu::Buffer,
     globe_uniform_buffer: wgpu::Buffer,
     bind_group_layout: wgpu::BindGroupLayout,
@@ -984,6 +988,7 @@ pub struct SphericalFieldRenderer {
     amplified_visible: bool,
     coastlines_visible: bool,
     rivers_visible: bool,
+    isolines_visible: bool,
     /// The map-plane rebase anchor shared by the amplified map mesh and
     /// the map river instances (set with the mesh, reused by rivers).
     amplified_map_origin: [f64; 2],
@@ -1000,10 +1005,16 @@ pub struct SphericalFieldRenderer {
     coastline_map_instance_count: u32,
     coastline_globe_buffer: Option<wgpu::Buffer>,
     coastline_globe_instance_count: u32,
+    isoline_map_buffer: Option<wgpu::Buffer>,
+    isoline_map_instance_count: u32,
+    isoline_globe_buffer: Option<wgpu::Buffer>,
+    isoline_globe_instance_count: u32,
     map_bind_group: wgpu::BindGroup,
     globe_bind_group: wgpu::BindGroup,
     map_pipeline: wgpu::RenderPipeline,
     globe_pipeline: wgpu::RenderPipeline,
+    map_composite_pipeline: wgpu::RenderPipeline,
+    globe_composite_pipeline: wgpu::RenderPipeline,
     map_overlay_pipeline: wgpu::RenderPipeline,
     globe_overlay_pipeline: wgpu::RenderPipeline,
     installed_source: Option<SphericalPresentationSource>,
@@ -1076,6 +1087,12 @@ impl SphericalFieldRenderer {
             MIN_BUFFER_BYTES,
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         );
+        let composite_buffer = create_buffer(
+            device,
+            "Spherical Composite Overlay",
+            MIN_BUFFER_BYTES,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        );
         let map_uniform_buffer = create_buffer(
             device,
             "Spherical Map Uniform",
@@ -1096,6 +1113,7 @@ impl SphericalFieldRenderer {
             &diagnostic_buffer,
             &palette_buffer,
             &map_uniform_buffer,
+            &composite_buffer,
             "Spherical Map Fill Bind Group",
         );
         let globe_bind_group = create_bind_group(
@@ -1105,6 +1123,7 @@ impl SphericalFieldRenderer {
             &diagnostic_buffer,
             &palette_buffer,
             &globe_uniform_buffer,
+            &composite_buffer,
             "Spherical Globe Fill Bind Group",
         );
         let map_pipeline = create_pipeline(
@@ -1112,12 +1131,28 @@ impl SphericalFieldRenderer {
             target_format,
             &bind_group_layout,
             SphericalRenderMode::Map,
+            "vs_map",
         );
         let globe_pipeline = create_pipeline(
             device,
             target_format,
             &bind_group_layout,
             SphericalRenderMode::Globe,
+            "vs_globe",
+        );
+        let map_composite_pipeline = create_pipeline(
+            device,
+            target_format,
+            &bind_group_layout,
+            SphericalRenderMode::Map,
+            "vs_map_composite",
+        );
+        let globe_composite_pipeline = create_pipeline(
+            device,
+            target_format,
+            &bind_group_layout,
+            SphericalRenderMode::Globe,
+            "vs_globe_composite",
         );
         let map_overlay_pipeline = create_overlay_pipeline(
             device,
@@ -1183,6 +1218,10 @@ impl SphericalFieldRenderer {
             diagnostic_capacity: MIN_BUFFER_BYTES,
             palette_buffer,
             palette_capacity: MIN_BUFFER_BYTES,
+            composite_buffer,
+            composite_capacity: MIN_BUFFER_BYTES,
+            composite_cell_count: 0,
+            composite_overlay_active: false,
             map_uniform_buffer,
             globe_uniform_buffer,
             bind_group_layout,
@@ -1190,6 +1229,8 @@ impl SphericalFieldRenderer {
             globe_bind_group,
             map_pipeline,
             globe_pipeline,
+            map_composite_pipeline,
+            globe_composite_pipeline,
             map_overlay_pipeline,
             globe_overlay_pipeline,
             amplified_map_pipeline,
@@ -1203,6 +1244,7 @@ impl SphericalFieldRenderer {
             amplified_visible: false,
             coastlines_visible: true,
             rivers_visible: false,
+            isolines_visible: false,
             amplified_map_origin: [0.0; 2],
             amplified_globe_anchor: [0.0; 3],
             river_map_pipeline,
@@ -1215,6 +1257,10 @@ impl SphericalFieldRenderer {
             coastline_map_instance_count: 0,
             coastline_globe_buffer: None,
             coastline_globe_instance_count: 0,
+            isoline_map_buffer: None,
+            isoline_map_instance_count: 0,
+            isoline_globe_buffer: None,
+            isoline_globe_instance_count: 0,
             installed_source: None,
             installed_revisions: None,
             installed_packet_key: None,
@@ -1534,6 +1580,7 @@ impl SphericalFieldRenderer {
                     diagnostics,
                     palette,
                     &self.map_uniform_buffer,
+                    &self.composite_buffer,
                     "Spherical Map Fill Bind Group",
                 ),
                 create_bind_group(
@@ -1543,6 +1590,7 @@ impl SphericalFieldRenderer {
                     diagnostics,
                     palette,
                     &self.globe_uniform_buffer,
+                    &self.composite_buffer,
                     "Spherical Globe Fill Bind Group",
                 ),
             )
@@ -1881,6 +1929,131 @@ impl SphericalFieldRenderer {
         self.coastline_globe_instance_count = 0;
     }
 
+    /// Uploads pre-composited linear RGBA per-cell colors (hillshade and/or
+    /// stacked semi-transparent layers) drawn with alpha blending over the base fill.
+    pub fn set_composite_overlay_colors(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        colors: &[[f32; 4]],
+    ) {
+        if colors.is_empty() {
+            self.clear_composite_overlay();
+            return;
+        }
+        let bytes: &[u8] = bytemuck::cast_slice(colors);
+        let required = (bytes.len() as u64).max(MIN_BUFFER_BYTES);
+        if required > self.composite_capacity {
+            let new_capacity = required.next_power_of_two();
+            self.composite_buffer = create_buffer(
+                device,
+                "Spherical Composite Overlay",
+                new_capacity,
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            );
+            self.composite_capacity = new_capacity;
+            self.map_bind_group = create_bind_group(
+                device,
+                &self.bind_group_layout,
+                &self.fill_buffer,
+                &self.diagnostic_buffer,
+                &self.palette_buffer,
+                &self.map_uniform_buffer,
+                &self.composite_buffer,
+                "Spherical Map Fill Bind Group",
+            );
+            self.globe_bind_group = create_bind_group(
+                device,
+                &self.bind_group_layout,
+                &self.fill_buffer,
+                &self.diagnostic_buffer,
+                &self.palette_buffer,
+                &self.globe_uniform_buffer,
+                &self.composite_buffer,
+                "Spherical Globe Fill Bind Group",
+            );
+        }
+        queue.write_buffer(&self.composite_buffer, 0, bytes);
+        self.composite_cell_count = colors.len();
+        self.composite_overlay_active = true;
+    }
+
+    /// Disables the translucent multi-layer / hillshade composite pass.
+    pub fn clear_composite_overlay(&mut self) {
+        self.composite_overlay_active = false;
+    }
+
+    /// Installs (or replaces) cartographic isoline segments (e.g. 0 °C frost line
+    /// and elevation contours) drawn over cell fills on both map and globe views.
+    pub fn set_isoline_segments(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        map: &PreparedProjectedMap,
+        globe: &PreparedGlobeMesh,
+        edge_styles: &[Option<([f32; 4], f32)>],
+    ) {
+        let map_instances: Vec<GpuMapOverlayInstance> = map
+            .edge_segments()
+            .iter()
+            .filter_map(|segment| {
+                let (color, width) = edge_styles
+                    .get(segment.edge().raw() as usize)
+                    .copied()
+                    .flatten()?;
+                Some(GpuMapOverlayInstance {
+                    start: [segment.start().x() as f32, segment.start().y() as f32],
+                    end: [segment.end().x() as f32, segment.end().y() as f32],
+                    color,
+                    width,
+                    kind: COASTLINE_KIND,
+                    width_vector: [0.0; 2],
+                })
+            })
+            .collect();
+        let globe_instances: Vec<GpuGlobeOverlayInstance> = globe
+            .edge_segments()
+            .iter()
+            .filter_map(|segment| {
+                let (color, width) = edge_styles
+                    .get(segment.edge().raw() as usize)
+                    .copied()
+                    .flatten()?;
+                Some(GpuGlobeOverlayInstance {
+                    start: segment.start(),
+                    width,
+                    end_or_direction: segment.end(),
+                    length: 0.0,
+                    color,
+                    kind: COASTLINE_KIND,
+                    width_vector: [0.0; 3],
+                })
+            })
+            .collect();
+        (self.isoline_map_buffer, self.isoline_map_instance_count) = upload_instance_buffer(
+            device,
+            queue,
+            "Spherical Isoline Map Instances",
+            bytemuck::cast_slice(&map_instances),
+            map_instances.len(),
+        );
+        (self.isoline_globe_buffer, self.isoline_globe_instance_count) = upload_instance_buffer(
+            device,
+            queue,
+            "Spherical Isoline Globe Instances",
+            bytemuck::cast_slice(&globe_instances),
+            globe_instances.len(),
+        );
+    }
+
+    /// Drops the display isoline segments.
+    pub fn clear_isoline_segments(&mut self) {
+        self.isoline_map_buffer = None;
+        self.isoline_map_instance_count = 0;
+        self.isoline_globe_buffer = None;
+        self.isoline_globe_instance_count = 0;
+    }
+
     /// Drops both amplified meshes (worlds without an amplified product).
     pub fn clear_amplified_meshes(&mut self) {
         self.amplified_map_vertex_buffer = None;
@@ -1899,9 +2072,15 @@ impl SphericalFieldRenderer {
         (self.amplified_map_origin, self.amplified_globe_anchor)
     }
 
-    pub(super) fn set_auxiliary_visibility(&mut self, coastlines: bool, rivers: bool) {
+    pub(super) fn set_auxiliary_visibility(
+        &mut self,
+        coastlines: bool,
+        rivers: bool,
+        isolines: bool,
+    ) {
         self.coastlines_visible = coastlines;
         self.rivers_visible = rivers;
+        self.isolines_visible = isolines;
     }
 
     pub(super) fn prepare_frame(
@@ -1959,8 +2138,27 @@ impl SphericalFieldRenderer {
                     );
                     pass.draw_indexed(0..self.map_index_count, 0, 0..1);
                 }
+                if self.composite_overlay_active && self.composite_cell_count > 0 {
+                    pass.set_pipeline(&self.map_composite_pipeline);
+                    pass.set_bind_group(0, &self.map_bind_group, &[]);
+                    pass.set_vertex_buffer(0, self.map_vertex_buffer.slice(..));
+                    pass.set_index_buffer(
+                        self.map_index_buffer.slice(..),
+                        wgpu::IndexFormat::Uint32,
+                    );
+                    pass.draw_indexed(0..self.map_index_count, 0, 0..1);
+                }
                 if let (true, Some(instances)) = (
-                    !self.amplified_visible
+                    self.isolines_visible && self.isoline_map_instance_count > 0,
+                    &self.isoline_map_buffer,
+                ) {
+                    pass.set_pipeline(&self.map_overlay_pipeline);
+                    pass.set_bind_group(0, &self.map_bind_group, &[]);
+                    pass.set_vertex_buffer(0, instances.slice(..));
+                    pass.draw(0..6, 0..self.isoline_map_instance_count);
+                }
+                if let (true, Some(instances)) = (
+                    (!self.amplified_visible || self.composite_overlay_active)
                         && self.coastlines_visible
                         && self.coastline_map_instance_count > 0,
                     &self.coastline_map_buffer,
@@ -2013,8 +2211,27 @@ impl SphericalFieldRenderer {
                     );
                     pass.draw_indexed(0..self.globe_index_count, 0, 0..1);
                 }
+                if self.composite_overlay_active && self.composite_cell_count > 0 {
+                    pass.set_pipeline(&self.globe_composite_pipeline);
+                    pass.set_bind_group(0, &self.globe_bind_group, &[]);
+                    pass.set_vertex_buffer(0, self.globe_vertex_buffer.slice(..));
+                    pass.set_index_buffer(
+                        self.globe_index_buffer.slice(..),
+                        wgpu::IndexFormat::Uint32,
+                    );
+                    pass.draw_indexed(0..self.globe_index_count, 0, 0..1);
+                }
                 if let (true, Some(instances)) = (
-                    !self.amplified_visible
+                    self.isolines_visible && self.isoline_globe_instance_count > 0,
+                    &self.isoline_globe_buffer,
+                ) {
+                    pass.set_pipeline(&self.globe_overlay_pipeline);
+                    pass.set_bind_group(0, &self.globe_bind_group, &[]);
+                    pass.set_vertex_buffer(0, instances.slice(..));
+                    pass.draw(0..6, 0..self.isoline_globe_instance_count);
+                }
+                if let (true, Some(instances)) = (
+                    (!self.amplified_visible || self.composite_overlay_active)
                         && self.coastlines_visible
                         && self.coastline_globe_instance_count > 0,
                     &self.coastline_globe_buffer,
@@ -2545,6 +2762,7 @@ fn create_bind_group_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
                 },
                 count: None,
             },
+            storage_layout_entry(4),
         ],
     })
 }
@@ -2695,6 +2913,7 @@ fn create_amplified_pipeline(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_bind_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
@@ -2702,6 +2921,7 @@ fn create_bind_group(
     diagnostics: &wgpu::Buffer,
     palette: &wgpu::Buffer,
     uniform: &wgpu::Buffer,
+    composite: &wgpu::Buffer,
     label: &'static str,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -2724,6 +2944,10 @@ fn create_bind_group(
                 binding: 3,
                 resource: uniform.as_entire_binding(),
             },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: composite.as_entire_binding(),
+            },
         ],
     })
 }
@@ -2733,6 +2957,7 @@ fn create_pipeline(
     target_format: wgpu::TextureFormat,
     bind_group_layout: &wgpu::BindGroupLayout,
     mode: SphericalRenderMode,
+    entry_point: &'static str,
 ) -> wgpu::RenderPipeline {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("Spherical Field Shader"),
@@ -2749,17 +2974,15 @@ fn create_pipeline(
         wgpu::vertex_attr_array![0 => Float32x2, 1 => Uint32];
     const GLOBE_ATTRIBUTES: [wgpu::VertexAttribute; 2] =
         wgpu::vertex_attr_array![0 => Float32x3, 1 => Uint32];
-    let (label, entry_point, array_stride, attributes, cull_mode) = match mode {
+    let (label, array_stride, attributes, cull_mode) = match mode {
         SphericalRenderMode::Map => (
             "Spherical Map Fill Pipeline",
-            "vs_map",
             std::mem::size_of::<GpuMapVertex>() as u64,
             &MAP_ATTRIBUTES[..],
             None,
         ),
         SphericalRenderMode::Globe => (
             "Spherical Globe Fill Pipeline",
-            "vs_globe",
             std::mem::size_of::<GpuGlobeVertex>() as u64,
             &GLOBE_ATTRIBUTES[..],
             Some(wgpu::Face::Back),

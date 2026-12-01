@@ -422,20 +422,23 @@ pub enum DisplayPrepareError {
     },
 }
 
+// Refined low-saturation cartographic palettes (linear light; derived from
+// muted mineral/editorial atlas pigments inspired by Imhof relief schools and
+// Crameri perceptual ramps so stacked translucent overlays stay harmonious).
 const SEQUENTIAL: [LinearRgba; 5] = [
-    LinearRgba::new(0.025, 0.045, 0.070, 1.0),
-    LinearRgba::new(0.055, 0.155, 0.205, 1.0),
-    LinearRgba::new(0.180, 0.350, 0.285, 1.0),
-    LinearRgba::new(0.520, 0.555, 0.300, 1.0),
-    LinearRgba::new(0.900, 0.790, 0.515, 1.0),
+    LinearRgba::new(0.048, 0.068, 0.095, 1.0),
+    LinearRgba::new(0.112, 0.195, 0.224, 1.0),
+    LinearRgba::new(0.246, 0.342, 0.296, 1.0),
+    LinearRgba::new(0.491, 0.485, 0.342, 1.0),
+    LinearRgba::new(0.745, 0.701, 0.578, 1.0),
 ];
 
 const DIVERGING: [LinearRgba; 5] = [
-    LinearRgba::new(0.055, 0.120, 0.260, 1.0),
-    LinearRgba::new(0.210, 0.390, 0.500, 1.0),
-    LinearRgba::new(0.720, 0.680, 0.560, 1.0),
-    LinearRgba::new(0.570, 0.260, 0.190, 1.0),
-    LinearRgba::new(0.260, 0.055, 0.045, 1.0),
+    LinearRgba::new(0.068, 0.117, 0.216, 1.0),
+    LinearRgba::new(0.209, 0.323, 0.423, 1.0),
+    LinearRgba::new(0.672, 0.658, 0.617, 1.0),
+    LinearRgba::new(0.552, 0.305, 0.238, 1.0),
+    LinearRgba::new(0.270, 0.093, 0.080, 1.0),
 ];
 
 /// Fixed lower bound (°C) of the cartographic temperature display ramp.
@@ -472,15 +475,15 @@ pub const ALBEDO_DISPLAY_MAX: f32 = 0.65;
 
 const TEMPERATURE_ENTRIES: usize = 71;
 const TEMPERATURE_STOPS: [(f32, LinearRgba); 9] = [
-    (-30.0, LinearRgba::new(0.026, 0.011, 0.141, 1.0)),
-    (-18.0, LinearRgba::new(0.019, 0.089, 0.451, 1.0)),
-    (-8.0, LinearRgba::new(0.039, 0.301, 0.708, 1.0)),
-    (0.0, LinearRgba::new(0.231, 0.761, 0.913, 1.0)),
-    (8.0, LinearRgba::new(0.175, 0.658, 0.227, 1.0)),
-    (16.0, LinearRgba::new(0.768, 0.716, 0.089, 1.0)),
-    (24.0, LinearRgba::new(0.913, 0.310, 0.031, 1.0)),
-    (32.0, LinearRgba::new(0.694, 0.039, 0.022, 1.0)),
-    (40.0, LinearRgba::new(0.195, 0.004, 0.013, 1.0)),
+    (-30.0, LinearRgba::new(0.058, 0.076, 0.181, 1.0)),
+    (-18.0, LinearRgba::new(0.089, 0.162, 0.314, 1.0)),
+    (-8.0, LinearRgba::new(0.175, 0.305, 0.445, 1.0)),
+    (0.0, LinearRgba::new(0.392, 0.565, 0.617, 1.0)),
+    (8.0, LinearRgba::new(0.491, 0.565, 0.392, 1.0)),
+    (16.0, LinearRgba::new(0.658, 0.591, 0.342, 1.0)),
+    (24.0, LinearRgba::new(0.672, 0.381, 0.216, 1.0)),
+    (32.0, LinearRgba::new(0.503, 0.188, 0.133, 1.0)),
+    (40.0, LinearRgba::new(0.254, 0.076, 0.068, 1.0)),
 ];
 const TEMPERATURE: [LinearRgba; TEMPERATURE_ENTRIES] = build_piecewise_ramp(
     TEMPERATURE_DISPLAY_MIN_C,
@@ -490,31 +493,31 @@ const TEMPERATURE: [LinearRgba; TEMPERATURE_ENTRIES] = build_piecewise_ramp(
 
 const PRECIPITATION_ENTRIES: usize = 71;
 const PRECIPITATION_STOPS: [(f32, LinearRgba); 8] = [
-    (0.0, LinearRgba::new(0.871, 0.738, 0.480, 1.0)),
-    (100.0, LinearRgba::new(0.738, 0.527, 0.195, 1.0)),
-    (250.0, LinearRgba::new(0.539, 0.571, 0.162, 1.0)),
-    (500.0, LinearRgba::new(0.216, 0.521, 0.141, 1.0)),
-    (1_000.0, LinearRgba::new(0.033, 0.366, 0.159, 1.0)),
-    (1_600.0, LinearRgba::new(0.012, 0.254, 0.332, 1.0)),
-    (2_400.0, LinearRgba::new(0.011, 0.095, 0.462, 1.0)),
-    (3_500.0, LinearRgba::new(0.011, 0.015, 0.195, 1.0)),
+    (0.0, LinearRgba::new(0.701, 0.617, 0.468, 1.0)),
+    (100.0, LinearRgba::new(0.591, 0.491, 0.314, 1.0)),
+    (250.0, LinearRgba::new(0.445, 0.456, 0.279, 1.0)),
+    (500.0, LinearRgba::new(0.279, 0.413, 0.279, 1.0)),
+    (1_000.0, LinearRgba::new(0.162, 0.332, 0.279, 1.0)),
+    (1_600.0, LinearRgba::new(0.107, 0.254, 0.314, 1.0)),
+    (2_400.0, LinearRgba::new(0.076, 0.156, 0.270, 1.0)),
+    (3_500.0, LinearRgba::new(0.048, 0.080, 0.168, 1.0)),
 ];
 const PRECIPITATION: [LinearRgba; PRECIPITATION_ENTRIES] =
     build_piecewise_ramp(0.0, PRECIPITATION_DISPLAY_MAX_MM_YR, &PRECIPITATION_STOPS);
 
 const ANOMALY: [LinearRgba; 5] = [
-    LinearRgba::new(0.005, 0.027, 0.195, 1.0),
-    LinearRgba::new(0.028, 0.216, 0.672, 1.0),
-    LinearRgba::new(0.791, 0.839, 0.888, 1.0),
-    LinearRgba::new(0.888, 0.235, 0.039, 1.0),
-    LinearRgba::new(0.376, 0.008, 0.014, 1.0),
+    LinearRgba::new(0.054, 0.112, 0.238, 1.0),
+    LinearRgba::new(0.175, 0.296, 0.445, 1.0),
+    LinearRgba::new(0.672, 0.672, 0.644, 1.0),
+    LinearRgba::new(0.604, 0.296, 0.209, 1.0),
+    LinearRgba::new(0.287, 0.084, 0.068, 1.0),
 ];
 
 const VECTOR_FLOW: [LinearRgba; 4] = [
-    LinearRgba::new(0.209, 0.807, 0.956, 1.0),
-    LinearRgba::new(0.807, 0.973, 1.000, 1.0),
-    LinearRgba::new(1.000, 0.638, 0.107, 1.0),
-    LinearRgba::new(1.000, 0.074, 0.047, 1.0),
+    LinearRgba::new(0.435, 0.604, 0.658, 1.0),
+    LinearRgba::new(0.761, 0.761, 0.715, 1.0),
+    LinearRgba::new(0.745, 0.527, 0.279, 1.0),
+    LinearRgba::new(0.644, 0.262, 0.202, 1.0),
 ];
 
 const fn build_piecewise_ramp<const N: usize>(
@@ -557,52 +560,54 @@ const fn build_piecewise_ramp<const N: usize>(
     table
 }
 
-// Peel, Finlayson & McMahon (2007, HESS 11, Fig. 1) Köppen–Geiger colors in linear light.
-// Index 0 is muted ocean slate-blue; indices 1..=14 correspond to Af..EF.
+// Peel, Finlayson & McMahon (2007, HESS 11, Fig. 1) Köppen–Geiger hue groups
+// tuned to muted low-saturation cartographic mineral pigments in linear light.
+// Index 0 is muted ocean slate; indices 1..=14 correspond to Af..EF.
 const KOPPEN: [LinearRgba; 15] = [
-    LinearRgba::new(0.014, 0.042, 0.095, 1.0), // 0: Ocean
-    LinearRgba::new(0.010, 0.055, 0.720, 1.0), // 1: Af Tropical Rainforest
-    LinearRgba::new(0.008, 0.190, 0.850, 1.0), // 2: Am Tropical Monsoon
-    LinearRgba::new(0.062, 0.402, 0.947, 1.0), // 3: Aw Tropical Savanna
-    LinearRgba::new(0.810, 0.026, 0.018, 1.0), // 4: BWh Hot Desert
-    LinearRgba::new(0.900, 0.315, 0.315, 1.0), // 5: BWk Cold Desert
-    LinearRgba::new(0.913, 0.376, 0.010, 1.0), // 6: BS Steppe / Semi-arid
-    LinearRgba::new(0.820, 0.800, 0.025, 1.0), // 7: Cs Mediterranean
-    LinearRgba::new(0.125, 0.715, 0.130, 1.0), // 8: Cw Subtropical Monsoon
-    LinearRgba::new(0.305, 0.645, 0.065, 1.0), // 9: Cf Temperate Humid / Oceanic
-    LinearRgba::new(0.578, 0.032, 0.578, 1.0), // 10: Ds Dry-summer Continental
-    LinearRgba::new(0.188, 0.262, 0.791, 1.0), // 11: Dw Continental Monsoon
-    LinearRgba::new(0.008, 0.350, 0.455, 1.0), // 12: Df Subarctic / Continental Humid
-    LinearRgba::new(0.390, 0.435, 0.390, 1.0), // 13: ET Polar Tundra
-    LinearRgba::new(0.716, 0.810, 0.895, 1.0), // 14: EF Polar Ice Cap
+    LinearRgba::new(0.058, 0.093, 0.138, 1.0), // 0: Ocean
+    LinearRgba::new(0.065, 0.150, 0.332, 1.0), // 1: Af Tropical Rainforest
+    LinearRgba::new(0.117, 0.238, 0.423, 1.0), // 2: Am Tropical Monsoon
+    LinearRgba::new(0.246, 0.392, 0.565, 1.0), // 3: Aw Tropical Savanna
+    LinearRgba::new(0.552, 0.209, 0.162, 1.0), // 4: BWh Hot Desert
+    LinearRgba::new(0.644, 0.381, 0.332, 1.0), // 5: BWk Cold Desert
+    LinearRgba::new(0.617, 0.392, 0.181, 1.0), // 6: BS Steppe / Semi-arid
+    LinearRgba::new(0.565, 0.527, 0.209, 1.0), // 7: Cs Mediterranean
+    LinearRgba::new(0.279, 0.479, 0.279, 1.0), // 8: Cw Subtropical Monsoon
+    LinearRgba::new(0.323, 0.445, 0.209, 1.0), // 9: Cf Temperate Humid / Oceanic
+    LinearRgba::new(0.342, 0.195, 0.332, 1.0), // 10: Ds Dry-summer Continental
+    LinearRgba::new(0.231, 0.270, 0.479, 1.0), // 11: Dw Continental Monsoon
+    LinearRgba::new(0.122, 0.270, 0.314, 1.0), // 12: Df Subarctic / Continental Humid
+    LinearRgba::new(0.381, 0.413, 0.371, 1.0), // 13: ET Polar Tundra
+    LinearRgba::new(0.672, 0.730, 0.776, 1.0), // 14: EF Polar Ice Cap
 ];
 
-// plotbiomes Ricklefs_colors.rda converted from sRGB to linear light.
+// Whittaker–Ricklefs biome hue classes desaturated into soft botanical atlas
+// pigments in linear light (preserving all 9 polygon identities).
 const BIOME: [LinearRgba; 9] = [
-    LinearRgba::new(0.5332764, 0.7529422, 0.7230551, 1.0),
-    LinearRgba::new(0.3762621, 0.5711248, 0.2788943, 1.0),
-    LinearRgba::new(0.9734453, 0.6653873, 0.1946178, 1.0),
-    LinearRgba::new(0.6375969, 0.1559265, 0.0497066, 1.0),
-    LinearRgba::new(0.3094689, 0.4677838, 0.1412633, 1.0),
-    LinearRgba::new(0.1778884, 0.3967552, 0.1119324, 1.0),
-    LinearRgba::new(0.0307134, 0.1946178, 0.0159963, 1.0),
-    LinearRgba::new(0.3515326, 0.3094689, 0.0000000, 1.0),
-    LinearRgba::new(0.7156935, 0.496933, 0.0802198, 1.0),
+    LinearRgba::new(0.491, 0.578, 0.552, 1.0),
+    LinearRgba::new(0.296, 0.392, 0.254, 1.0),
+    LinearRgba::new(0.672, 0.527, 0.296, 1.0),
+    LinearRgba::new(0.479, 0.270, 0.181, 1.0),
+    LinearRgba::new(0.305, 0.392, 0.202, 1.0),
+    LinearRgba::new(0.202, 0.323, 0.195, 1.0),
+    LinearRgba::new(0.112, 0.231, 0.133, 1.0),
+    LinearRgba::new(0.371, 0.342, 0.168, 1.0),
+    LinearRgba::new(0.503, 0.392, 0.202, 1.0),
 ];
 
 const CATEGORICAL: [LinearRgba; 12] = [
-    LinearRgba::new(0.670, 0.190, 0.150, 1.0),
-    LinearRgba::new(0.110, 0.390, 0.540, 1.0),
-    LinearRgba::new(0.300, 0.500, 0.190, 1.0),
-    LinearRgba::new(0.610, 0.410, 0.100, 1.0),
-    LinearRgba::new(0.380, 0.210, 0.520, 1.0),
-    LinearRgba::new(0.100, 0.500, 0.440, 1.0),
-    LinearRgba::new(0.710, 0.310, 0.080, 1.0),
-    LinearRgba::new(0.500, 0.145, 0.330, 1.0),
-    LinearRgba::new(0.245, 0.315, 0.620, 1.0),
-    LinearRgba::new(0.455, 0.440, 0.120, 1.0),
-    LinearRgba::new(0.120, 0.330, 0.255, 1.0),
-    LinearRgba::new(0.540, 0.255, 0.095, 1.0),
+    LinearRgba::new(0.527, 0.246, 0.216, 1.0),
+    LinearRgba::new(0.181, 0.356, 0.468, 1.0),
+    LinearRgba::new(0.314, 0.445, 0.262, 1.0),
+    LinearRgba::new(0.552, 0.423, 0.216, 1.0),
+    LinearRgba::new(0.371, 0.262, 0.456, 1.0),
+    LinearRgba::new(0.181, 0.435, 0.402, 1.0),
+    LinearRgba::new(0.591, 0.342, 0.195, 1.0),
+    LinearRgba::new(0.456, 0.224, 0.332, 1.0),
+    LinearRgba::new(0.270, 0.332, 0.527, 1.0),
+    LinearRgba::new(0.445, 0.435, 0.231, 1.0),
+    LinearRgba::new(0.202, 0.332, 0.287, 1.0),
+    LinearRgba::new(0.468, 0.296, 0.195, 1.0),
 ];
 
 /// The fixed hypsometric display half-range around sea level in metres.
@@ -626,24 +631,24 @@ const HYPSOMETRIC_ENTRIES: usize = 121;
 /// atlas banding (finer near sea level on both sides, where most of the
 /// world lives; coarser toward the extremes).
 const HYPSOMETRIC_CLASSES: [(f32, LinearRgba); 18] = [
-    (-6_000.0, LinearRgba::new(0.008, 0.020, 0.065, 1.0)),
-    (-4_000.0, LinearRgba::new(0.015, 0.045, 0.120, 1.0)),
-    (-3_000.0, LinearRgba::new(0.030, 0.090, 0.200, 1.0)),
-    (-2_000.0, LinearRgba::new(0.055, 0.140, 0.280, 1.0)),
-    (-1_000.0, LinearRgba::new(0.085, 0.195, 0.350, 1.0)),
-    (-500.0, LinearRgba::new(0.120, 0.260, 0.420, 1.0)),
-    (-200.0, LinearRgba::new(0.170, 0.330, 0.490, 1.0)),
-    (-100.0, LinearRgba::new(0.230, 0.410, 0.550, 1.0)),
-    (0.0, LinearRgba::new(0.155, 0.310, 0.135, 1.0)),
-    (100.0, LinearRgba::new(0.220, 0.340, 0.140, 1.0)),
-    (200.0, LinearRgba::new(0.290, 0.365, 0.145, 1.0)),
-    (500.0, LinearRgba::new(0.375, 0.390, 0.155, 1.0)),
-    (1_000.0, LinearRgba::new(0.430, 0.400, 0.170, 1.0)),
-    (1_500.0, LinearRgba::new(0.465, 0.370, 0.165, 1.0)),
-    (2_000.0, LinearRgba::new(0.470, 0.330, 0.160, 1.0)),
-    (3_000.0, LinearRgba::new(0.380, 0.240, 0.140, 1.0)),
-    (4_000.0, LinearRgba::new(0.420, 0.360, 0.320, 1.0)),
-    (5_000.0, LinearRgba::new(0.880, 0.870, 0.850, 1.0)),
+    (-6_000.0, LinearRgba::new(0.023, 0.048, 0.084, 1.0)),
+    (-4_000.0, LinearRgba::new(0.040, 0.080, 0.133, 1.0)),
+    (-3_000.0, LinearRgba::new(0.061, 0.119, 0.188, 1.0)),
+    (-2_000.0, LinearRgba::new(0.089, 0.168, 0.254, 1.0)),
+    (-1_000.0, LinearRgba::new(0.127, 0.231, 0.328, 1.0)),
+    (-500.0, LinearRgba::new(0.181, 0.301, 0.402, 1.0)),
+    (-200.0, LinearRgba::new(0.254, 0.386, 0.479, 1.0)),
+    (-100.0, LinearRgba::new(0.342, 0.479, 0.552, 1.0)),
+    (0.0, LinearRgba::new(0.246, 0.323, 0.202, 1.0)),
+    (100.0, LinearRgba::new(0.323, 0.386, 0.238, 1.0)),
+    (200.0, LinearRgba::new(0.423, 0.456, 0.279, 1.0)),
+    (500.0, LinearRgba::new(0.533, 0.503, 0.314, 1.0)),
+    (1_000.0, LinearRgba::new(0.565, 0.451, 0.283, 1.0)),
+    (1_500.0, LinearRgba::new(0.503, 0.356, 0.238, 1.0)),
+    (2_000.0, LinearRgba::new(0.423, 0.270, 0.195, 1.0)),
+    (3_000.0, LinearRgba::new(0.342, 0.231, 0.195, 1.0)),
+    (4_000.0, LinearRgba::new(0.445, 0.392, 0.361, 1.0)),
+    (5_000.0, LinearRgba::new(0.745, 0.730, 0.694, 1.0)),
 ];
 
 /// The class table expanded onto the uniform lattice `sample_palette`
@@ -676,13 +681,13 @@ const fn build_stepped_hypsometric() -> [LinearRgba; HYPSOMETRIC_ENTRIES] {
 /// Fixed semantic pair for land/ocean category fields: index 0 is ocean water,
 /// index 1 is land, matching the stable land/ocean category encoding.
 const LAND_OCEAN: [LinearRgba; 2] = [
-    LinearRgba::new(0.055, 0.150, 0.290, 1.0),
-    LinearRgba::new(0.320, 0.360, 0.180, 1.0),
+    LinearRgba::new(0.093, 0.168, 0.246, 1.0),
+    LinearRgba::new(0.392, 0.423, 0.270, 1.0),
 ];
 
 /// Published lakes are drawn lighter than the ocean so inland water reads as
 /// its own hydrology class, the usual atlas distinction between lakes and sea.
-const LAKE_WATER_COLOR: LinearRgba = LinearRgba::new(0.120, 0.300, 0.430, 1.0);
+const LAKE_WATER_COLOR: LinearRgba = LinearRgba::new(0.162, 0.292, 0.392, 1.0);
 
 /// Linear-light color for an informational diagnostic.
 pub const DIAGNOSTIC_INFO_COLOR: LinearRgba = LinearRgba::new(0.130, 0.430, 0.720, 1.0);

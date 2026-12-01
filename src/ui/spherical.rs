@@ -8,9 +8,9 @@ use thiserror::Error;
 use crate::app::{PublishedSphericalPresentation, SphericalPresentationError};
 use crate::gpu::spherical::{SphericalFieldRenderer, SphericalPaintCallback, SphericalRenderMode};
 use crate::view::{
-    classify_spherical_channel, format_field_value, DiagnosticScope, DisplayRangeMode, FieldValue,
-    GlobeCamera, MapCamera, OwnedViewDiagnostic, PaletteId, PreparedFieldLayers,
-    SelectedSurfaceEntity, SphericalFieldChannel, SphericalFieldDisplayState,
+    classify_spherical_channel, format_field_value, CompositeOverlayLayer, DiagnosticScope,
+    DisplayRangeMode, FieldValue, GlobeCamera, MapCamera, OwnedViewDiagnostic, PaletteId,
+    PreparedFieldLayers, SelectedSurfaceEntity, SphericalFieldChannel, SphericalFieldDisplayState,
     SphericalPresentationViewState, SphericalProjection, SphericalProjectionError,
     SphericalProjectionKind, SphericalViewMode, VectorAnimationUniform, VectorGlyphLod,
     ViewDiagnosticSeverity,
@@ -71,6 +71,22 @@ pub enum SphericalCanvasAction {
     SetCoastlinesVisible(bool),
     /// Shows or hides river polylines across terrain and climate views.
     SetRiversVisible(bool),
+    /// Shows or hides Imhof cartographic hillshade relief over the map.
+    SetHillshadeVisible(bool),
+    /// Shows or hides cartographic isolines (0 °C frost isotherm and elevation contours).
+    SetIsolinesVisible(bool),
+    /// Shows or hides the dedicated right-hand hover inspection panel.
+    SetHoverPanelVisible(bool),
+    /// Toggles one semi-transparent data layer in the multi-select overlay stack.
+    ToggleCompositeLayer(CompositeOverlayLayer),
+    /// Removes all active semi-transparent layers from the overlay stack.
+    ClearCompositeLayers,
+    /// Sets the shared opacity (`0.15..=0.85`) of stacked semi-transparent overlays.
+    SetCompositeOpacity(f32),
+    /// Selects `None` (annual) or `Some(0..12)` (January..December) for seasonal layers.
+    SetSelectedMonth(Option<usize>),
+    /// Starts or pauses automatic 1–12 month seasonal playback.
+    SetMonthPlaying(bool),
     /// Selects one authoritative surface entity.
     SelectEntity(Option<SelectedSurfaceEntity>),
     /// Records the picked direction behind the selection, so the inspector
@@ -176,6 +192,18 @@ pub struct SphericalCanvasState {
     show_graticule: bool,
     show_coastlines: bool,
     show_rivers: bool,
+    show_hillshade: bool,
+    show_isolines: bool,
+    show_hover_panel: bool,
+    composite_layers: Vec<CompositeOverlayLayer>,
+    composite_opacity: f32,
+    selected_month: Option<usize>,
+    month_playing: bool,
+    month_accum_seconds: f32,
+    hovered_cell: Option<CellId>,
+    hovered_direction: Option<UnitVector3>,
+    last_probed_cell: Option<(CellId, UnitVector3)>,
+    composite_dirty: bool,
 }
 
 impl Default for SphericalCanvasState {
@@ -192,6 +220,18 @@ impl Default for SphericalCanvasState {
             show_graticule: true,
             show_coastlines: true,
             show_rivers: true,
+            show_hillshade: true,
+            show_isolines: true,
+            show_hover_panel: true,
+            composite_layers: Vec::new(),
+            composite_opacity: 0.48,
+            selected_month: None,
+            month_playing: false,
+            month_accum_seconds: 0.0,
+            hovered_cell: None,
+            hovered_direction: None,
+            last_probed_cell: None,
+            composite_dirty: true,
         }
     }
 }
@@ -315,6 +355,65 @@ impl SphericalCanvasState {
                 self.show_rivers = visible;
                 Ok(SphericalCanvasInvalidation::ACTIVE_PRESENTER_UNIFORM)
             }
+            SphericalCanvasAction::SetHillshadeVisible(visible) => {
+                if self.show_hillshade != visible {
+                    self.show_hillshade = visible;
+                    self.composite_dirty = true;
+                }
+                Ok(SphericalCanvasInvalidation::NONE)
+            }
+            SphericalCanvasAction::SetIsolinesVisible(visible) => {
+                if self.show_isolines != visible {
+                    self.show_isolines = visible;
+                    self.composite_dirty = true;
+                }
+                Ok(SphericalCanvasInvalidation::ACTIVE_PRESENTER_UNIFORM)
+            }
+            SphericalCanvasAction::SetHoverPanelVisible(visible) => {
+                self.show_hover_panel = visible;
+                Ok(SphericalCanvasInvalidation::NONE)
+            }
+            SphericalCanvasAction::ToggleCompositeLayer(layer) => {
+                if let Some(pos) = self.composite_layers.iter().position(|&l| l == layer) {
+                    self.composite_layers.remove(pos);
+                } else {
+                    self.composite_layers.push(layer);
+                }
+                self.composite_dirty = true;
+                Ok(SphericalCanvasInvalidation::NONE)
+            }
+            SphericalCanvasAction::ClearCompositeLayers => {
+                if !self.composite_layers.is_empty() {
+                    self.composite_layers.clear();
+                    self.composite_dirty = true;
+                }
+                Ok(SphericalCanvasInvalidation::NONE)
+            }
+            SphericalCanvasAction::SetCompositeOpacity(opacity) => {
+                let clamped = opacity.clamp(0.15, 0.85);
+                if (self.composite_opacity - clamped).abs() > 1e-4 {
+                    self.composite_opacity = clamped;
+                    self.composite_dirty = true;
+                }
+                Ok(SphericalCanvasInvalidation::NONE)
+            }
+            SphericalCanvasAction::SetSelectedMonth(month) => {
+                let normalized = month.map(|m| m % crate::world::natural::CLIMATE_MONTH_COUNT);
+                if self.selected_month != normalized {
+                    self.selected_month = normalized;
+                    self.composite_dirty = true;
+                }
+                Ok(SphericalCanvasInvalidation::NONE)
+            }
+            SphericalCanvasAction::SetMonthPlaying(playing) => {
+                self.month_playing = playing;
+                if playing && self.selected_month.is_none() {
+                    self.selected_month = Some(0);
+                    self.composite_dirty = true;
+                }
+                self.month_accum_seconds = 0.0;
+                Ok(SphericalCanvasInvalidation::NONE)
+            }
             SphericalCanvasAction::SelectEntity(entity) => {
                 let previous = self.field_state.selected_entity();
                 if previous == entity {
@@ -431,6 +530,60 @@ impl SphericalCanvasState {
     /// Returns the fixed-size display-only vector animation state.
     pub const fn vector_animation(&self) -> VectorAnimationUniform {
         self.vector_animation
+    }
+
+    /// Returns whether Imhof cartographic hillshade relief is enabled.
+    pub const fn show_hillshade(&self) -> bool {
+        self.show_hillshade
+    }
+
+    /// Returns whether cartographic isolines (0 °C frost line and contours) are enabled.
+    pub const fn show_isolines(&self) -> bool {
+        self.show_isolines
+    }
+
+    /// Returns whether the dedicated right-side hover panel is visible.
+    pub const fn show_hover_panel(&self) -> bool {
+        self.show_hover_panel
+    }
+
+    /// Returns the active ordered stack of semi-transparent composite layers.
+    pub fn composite_layers(&self) -> &[CompositeOverlayLayer] {
+        &self.composite_layers
+    }
+
+    /// Returns the shared opacity of stacked semi-transparent layers.
+    pub const fn composite_opacity(&self) -> f32 {
+        self.composite_opacity
+    }
+
+    /// Returns the selected seasonal month (`None` = annual, `Some(0..12)` = Jan..Dec).
+    pub const fn selected_month(&self) -> Option<usize> {
+        self.selected_month
+    }
+
+    /// Returns whether the composite/isoline GPU buffers need re-upload, and clears the flag.
+    pub fn take_composite_dirty(&mut self) -> bool {
+        std::mem::replace(&mut self.composite_dirty, false)
+    }
+
+    /// Marks the composite/isoline GPU buffers for refresh (e.g. after world replacement).
+    pub fn mark_composite_dirty(&mut self) {
+        self.composite_dirty = true;
+        self.hovered_cell = None;
+        self.hovered_direction = None;
+        self.last_probed_cell = None;
+    }
+
+    /// Returns `(cell, direction, is_live_hover)` for the hover inspector panel.
+    pub const fn probed_cell(&self) -> Option<(CellId, UnitVector3, bool)> {
+        if let (Some(cell), Some(dir)) = (self.hovered_cell, self.hovered_direction) {
+            Some((cell, dir, true))
+        } else if let Some((cell, dir)) = self.last_probed_cell {
+            Some((cell, dir, false))
+        } else {
+            None
+        }
     }
 
     /// Converts one active-view screen click into an authoritative cell or incident edge.
@@ -686,6 +839,18 @@ impl SphericalCanvasStateWire {
             show_graticule: true,
             show_coastlines: true,
             show_rivers: true,
+            show_hillshade: true,
+            show_isolines: true,
+            show_hover_panel: true,
+            composite_layers: Vec::new(),
+            composite_opacity: 0.48,
+            selected_month: None,
+            month_playing: false,
+            month_accum_seconds: 0.0,
+            hovered_cell: None,
+            hovered_direction: None,
+            last_probed_cell: None,
+            composite_dirty: true,
         })
     }
 }
@@ -972,6 +1137,18 @@ impl SphericalCanvasPreferencesWire {
             show_graticule: true,
             show_coastlines: true,
             show_rivers: true,
+            show_hillshade: true,
+            show_isolines: true,
+            show_hover_panel: true,
+            composite_layers: Vec::new(),
+            composite_opacity: 0.48,
+            selected_month: None,
+            month_playing: false,
+            month_accum_seconds: 0.0,
+            hovered_cell: None,
+            hovered_direction: None,
+            last_probed_cell: None,
+            composite_dirty: true,
         })
     }
 }
@@ -1246,10 +1423,34 @@ pub fn interact_spherical_canvas(
         show_quick_overlay_bar(ui, presentation, state, &mut actions);
     });
     show_quick_submode_bar(ui, presentation, state, &mut actions);
+    show_composite_and_season_bar(ui, presentation, state, &mut actions);
     let desired_size = ui.available_size();
     let (rect, response) = ui.allocate_exact_size(desired_size, egui::Sense::click_and_drag());
     let canvas_size = [f64::from(rect.width()), f64::from(rect.height())];
     let pixels_per_point = f64::from(ui.ctx().pixels_per_point());
+
+    // Live mouse-hover cell probe for the dedicated right-hand inspection panel.
+    let prev_hovered = state.hovered_cell;
+    state.hovered_cell = None;
+    state.hovered_direction = None;
+    if response.hovered() {
+        if let Some(position) = response.hover_pos() {
+            let local = [
+                f64::from(position.x - rect.min.x),
+                f64::from(position.y - rect.min.y),
+            ];
+            if let Some(direction) = state.screen_direction(local, canvas_size) {
+                if let Some(cell) = presentation.locator().locate_cell(direction) {
+                    state.hovered_cell = Some(cell);
+                    state.hovered_direction = Some(direction);
+                    state.last_probed_cell = Some((cell, direction));
+                }
+            }
+        }
+    }
+    if state.hovered_cell != prev_hovered {
+        ui.ctx().request_repaint();
+    }
 
     if response.clicked_by(egui::PointerButton::Primary) {
         if let Some(position) = response.interact_pointer_pos() {
@@ -1319,6 +1520,19 @@ pub fn interact_spherical_canvas(
         ui.ctx().request_repaint();
     }
 
+    if state.month_playing {
+        let delta = ui.input(|input| input.stable_dt).clamp(0.0, 0.2);
+        state.month_accum_seconds += delta;
+        const SECONDS_PER_MONTH: f32 = 0.45;
+        if state.month_accum_seconds >= SECONDS_PER_MONTH {
+            state.month_accum_seconds -= SECONDS_PER_MONTH;
+            let next = (state.selected_month.unwrap_or(0) + 1)
+                % crate::world::natural::CLIMATE_MONTH_COUNT;
+            actions.push(SphericalCanvasAction::SetSelectedMonth(Some(next)));
+        }
+        ui.ctx().request_repaint();
+    }
+
     SphericalCanvasOutput { response, actions }
 }
 
@@ -1353,7 +1567,8 @@ pub fn queue_spherical_canvas_callback(
     .with_vector_animation(state.vector_animation())
     .with_layer_visibility(state.field_state().layer_visibility())
     .with_coastlines_visible(state.show_coastlines)
-    .with_rivers_visible(state.show_rivers);
+    .with_rivers_visible(state.show_rivers)
+    .with_isolines_visible(state.show_isolines);
     ui.painter()
         .add(eframe::egui_wgpu::Callback::new_paint_callback(
             rect, callback,
@@ -1463,6 +1678,18 @@ fn show_quick_overlay_bar(
     }
 
     ui.separator();
+    let mut hillshade = state.show_hillshade;
+    if ui.checkbox(&mut hillshade, "山体阴影").changed() {
+        actions.push(SphericalCanvasAction::SetHillshadeVisible(hillshade));
+    }
+    let mut isolines = state.show_isolines;
+    if ui
+        .checkbox(&mut isolines, "等值线")
+        .on_hover_text("0 °C 冰冻等温线 + 1500m / 3000m 高原等高线")
+        .changed()
+    {
+        actions.push(SphericalCanvasAction::SetIsolinesVisible(isolines));
+    }
     let mut coast = state.show_coastlines;
     if ui.checkbox(&mut coast, "海岸线").changed() {
         actions.push(SphericalCanvasAction::SetCoastlinesVisible(coast));
@@ -1474,6 +1701,10 @@ fn show_quick_overlay_bar(
     let mut grat = state.show_graticule;
     if ui.checkbox(&mut grat, "经纬网").changed() {
         actions.push(SphericalCanvasAction::SetGraticuleVisible(grat));
+    }
+    let mut hover_panel = state.show_hover_panel;
+    if ui.checkbox(&mut hover_panel, "悬停面板").changed() {
+        actions.push(SphericalCanvasAction::SetHoverPanelVisible(hover_panel));
     }
 }
 
@@ -1752,6 +1983,202 @@ fn show_quick_submode_bar(
     });
 }
 
+fn show_composite_and_season_bar(
+    ui: &mut egui::Ui,
+    presentation: &PublishedSphericalPresentation,
+    state: &SphericalCanvasState,
+    actions: &mut Vec<SphericalCanvasAction>,
+) {
+    use crate::world::natural::*;
+    let has_climate = presentation.document().climate_snapshot().is_some();
+    let Ok(catalog) = presentation.document().catalog_for_ui() else {
+        return;
+    };
+    let has = |id: &FieldId| catalog.get(id).and_then(|e| e.view()).is_some();
+
+    // Row: Multi-select semi-transparent overlay stack + opacity slider + vector selector.
+    ui.horizontal_wrapped(|ui| {
+        ui.weak("半透明叠加（多选）:");
+        for layer in CompositeOverlayLayer::ALL {
+            let available = match layer {
+                CompositeOverlayLayer::SnowIce => has_climate,
+                CompositeOverlayLayer::Koppen => has(&circulation_koppen_climate_field_id()),
+                CompositeOverlayLayer::Biome => has(&potential_biome_field_id()),
+                CompositeOverlayLayer::Temperature => {
+                    has(&circulation_mean_air_temperature_c_field_id())
+                }
+                CompositeOverlayLayer::Precipitation => {
+                    has(&circulation_annual_precipitation_mm_field_id())
+                }
+                CompositeOverlayLayer::Aridity => has(&circulation_aridity_index_field_id()),
+                CompositeOverlayLayer::RelativeHumidity => {
+                    has(&circulation_mean_relative_humidity_pct_field_id())
+                }
+                CompositeOverlayLayer::WaterBalance => {
+                    has(&circulation_water_balance_mm_field_id())
+                }
+                CompositeOverlayLayer::Runoff => has(&circulation_budyko_runoff_mm_field_id()),
+                CompositeOverlayLayer::OrographicRain => {
+                    has(&circulation_annual_orographic_precipitation_mm_field_id())
+                }
+                CompositeOverlayLayer::MonsoonReversal => {
+                    has(&circulation_monsoon_reversal_m_s_field_id())
+                }
+                CompositeOverlayLayer::PressureHeight => {
+                    has_climate || has(&circulation_july_pressure_height_m_field_id())
+                }
+                CompositeOverlayLayer::StormTrack => {
+                    has(&circulation_eady_storm_activity_per_day_field_id())
+                }
+                CompositeOverlayLayer::SstAnomaly => {
+                    has(&circulation_sst_zonal_anomaly_c_field_id())
+                }
+                CompositeOverlayLayer::SshAnomaly => {
+                    has(&circulation_sea_surface_height_anomaly_m_field_id())
+                }
+                CompositeOverlayLayer::TerrainSlope => has(&surface_terrain_slope_deg_field_id()),
+            };
+            if !available {
+                continue;
+            }
+            let active = state.composite_layers.contains(&layer);
+            let mut label = layer.short_label().to_owned();
+            if let Some(order) = state.composite_layers.iter().position(|&l| l == layer) {
+                label = format!("{}·{}", order + 1, label);
+            }
+            let tip = if layer.is_land_only() {
+                "仅叠加在陆地（保留海洋底图）；可与其它层多选重叠"
+            } else if layer.is_ocean_only() {
+                "仅叠加在海洋（保留大陆底图）；可与其它层多选重叠"
+            } else if layer.is_monthly_dynamic() {
+                "可多选重叠，且随下方 1–12 月季节滑块联动变化"
+            } else {
+                "点击开关此半透明叠加层，支持多选同时重叠"
+            };
+            if ui
+                .selectable_label(active, label)
+                .on_hover_text(tip)
+                .clicked()
+            {
+                actions.push(SphericalCanvasAction::ToggleCompositeLayer(layer));
+            }
+        }
+        if !state.composite_layers.is_empty() {
+            ui.separator();
+            let mut pct = (state.composite_opacity * 100.0).round() as i32;
+            if ui
+                .add(
+                    egui::Slider::new(&mut pct, 15..=85)
+                        .suffix("%")
+                        .text("不透明度"),
+                )
+                .changed()
+            {
+                actions.push(SphericalCanvasAction::SetCompositeOpacity(
+                    pct as f32 / 100.0,
+                ));
+            }
+            if ui.small_button("清空叠加").clicked() {
+                actions.push(SphericalCanvasAction::ClearCompositeLayers);
+            }
+        }
+    });
+
+    // Row: 1–12 month seasonal slider & playback + vector quick toggles.
+    if has_climate {
+        ui.horizontal_wrapped(|ui| {
+            ui.weak("季节:");
+            if ui
+                .selectable_label(state.selected_month.is_none(), "全年")
+                .clicked()
+            {
+                actions.push(SphericalCanvasAction::SetMonthPlaying(false));
+                actions.push(SphericalCanvasAction::SetSelectedMonth(None));
+            }
+            let mut month_1based = state.selected_month.map_or(7, |m| m + 1);
+            if ui.small_button("上月").clicked() {
+                let prev = (state.selected_month.unwrap_or(0) + CLIMATE_MONTH_COUNT - 1)
+                    % CLIMATE_MONTH_COUNT;
+                actions.push(SphericalCanvasAction::SetSelectedMonth(Some(prev)));
+            }
+            let slider_resp = ui.add(
+                egui::Slider::new(&mut month_1based, 1..=CLIMATE_MONTH_COUNT)
+                    .suffix("月")
+                    .show_value(state.selected_month.is_some()),
+            );
+            if slider_resp.changed() {
+                actions.push(SphericalCanvasAction::SetSelectedMonth(Some(
+                    month_1based - 1,
+                )));
+            }
+            if ui.small_button("下月").clicked() {
+                let next = state
+                    .selected_month
+                    .map_or(0, |m| (m + 1) % CLIMATE_MONTH_COUNT);
+                actions.push(SphericalCanvasAction::SetSelectedMonth(Some(next)));
+            }
+            let play_label = if state.month_playing {
+                "暂停季节"
+            } else {
+                "播放 1–12 月"
+            };
+            if ui
+                .selectable_label(state.month_playing, play_label)
+                .on_hover_text("自动循环播放 1–12 月：气温、降水、冰雪、海温与 0 °C 冰冻线实时演变")
+                .clicked()
+            {
+                actions.push(SphericalCanvasAction::SetMonthPlaying(!state.month_playing));
+            }
+
+            ui.separator();
+            ui.weak("矢量流场:");
+            let cur_overlay = state.field_state().overlay_field();
+            let overlay_vis = state.field_state().overlay_visible();
+            let wind_ann = circulation_prevailing_wind_m_s_field_id();
+            let wind_jan = circulation_january_wind_m_s_field_id();
+            let wind_jul = circulation_july_wind_m_s_field_id();
+            let wind_upper = circulation_upper_wind_m_s_field_id();
+            let curr_ann = circulation_surface_ocean_current_m_s_field_id();
+            let curr_jan = circulation_january_ocean_current_m_s_field_id();
+            let curr_jul = circulation_july_ocean_current_m_s_field_id();
+            let is_winter = state.selected_month.is_some_and(|m| !(3..9).contains(&m));
+            let active_wind = if state.selected_month.is_none() {
+                &wind_ann
+            } else if is_winter {
+                &wind_jan
+            } else {
+                &wind_jul
+            };
+            let active_curr = if state.selected_month.is_none() {
+                &curr_ann
+            } else if is_winter {
+                &curr_jan
+            } else {
+                &curr_jul
+            };
+            let none_on = cur_overlay.is_none() || !overlay_vis;
+            if ui.selectable_label(none_on, "无").clicked() && !none_on {
+                actions.push(SphericalCanvasAction::SelectOverlay(None));
+            }
+            for (field, label) in [
+                (active_wind, "表层风"),
+                (&wind_upper, "高空急流"),
+                (active_curr, "表层洋流"),
+            ] {
+                let selected = cur_overlay == Some(field) && overlay_vis;
+                if has(field) && ui.selectable_label(selected, label).clicked() {
+                    if selected {
+                        actions.push(SphericalCanvasAction::SelectOverlay(None));
+                    } else {
+                        actions.push(SphericalCanvasAction::SelectOverlay(Some(field.clone())));
+                        actions.push(SphericalCanvasAction::SetOverlayVisible(true));
+                    }
+                }
+            }
+        });
+    }
+}
+
 /// Paints a subtle geographic graticule (30° grid, equator, tropics ±23.5°,
 /// and polar circles ±66.5°) over both 2D map projections and the 3D globe.
 pub fn paint_spherical_graticule(ui: &egui::Ui, state: &SphericalCanvasState, rect: egui::Rect) {
@@ -1763,20 +2190,20 @@ pub fn paint_spherical_graticule(ui: &egui::Ui, state: &SphericalCanvasState, re
     let to_pos = |p: [f64; 2]| rect.min + egui::vec2(p[0] as f32, p[1] as f32);
 
     let grid_stroke = egui::Stroke::new(
-        0.8_f32,
-        egui::Color32::from_rgba_unmultiplied(235, 245, 255, 55),
+        0.75_f32,
+        egui::Color32::from_rgba_unmultiplied(220, 224, 226, 48),
     );
     let eq_stroke = egui::Stroke::new(
-        1.2_f32,
-        egui::Color32::from_rgba_unmultiplied(255, 244, 195, 130),
+        1.1_f32,
+        egui::Color32::from_rgba_unmultiplied(228, 218, 190, 112),
     );
     let tropic_stroke = egui::Stroke::new(
-        0.9_f32,
-        egui::Color32::from_rgba_unmultiplied(255, 218, 135, 90),
+        0.85_f32,
+        egui::Color32::from_rgba_unmultiplied(216, 198, 162, 82),
     );
     let polar_stroke = egui::Stroke::new(
-        0.9_f32,
-        egui::Color32::from_rgba_unmultiplied(165, 224, 255, 95),
+        0.85_f32,
+        egui::Color32::from_rgba_unmultiplied(186, 208, 220, 88),
     );
 
     let map_transform = match state.view_mode() {
@@ -1958,11 +2385,39 @@ pub fn paint_spherical_canvas_legend(
 
     let pad = 10.0_f32;
     let margin = 12.0_f32;
-    let overlay_extra_h = if overlay_info.is_some() {
+    let composite_summary = (!state.composite_layers.is_empty()).then(|| {
+        let names: Vec<_> = state
+            .composite_layers
+            .iter()
+            .map(|l| l.short_label())
+            .collect();
+        let season = state
+            .selected_month
+            .map_or_else(|| "全年".to_owned(), |m| format!("{}月", m + 1));
+        format!(
+            "叠加（{}｜{}%）：{}",
+            season,
+            (state.composite_opacity * 100.0).round() as i32,
+            names.join(" + ")
+        )
+    });
+    let isoline_note = state
+        .show_isolines
+        .then_some("等值线：淡蓝 0 °C 冰冻线 · 褐细线 1500/3000 m");
+    let extra_notes_h = (if composite_summary.is_some() {
+        16.0_f32
+    } else {
+        0.0
+    }) + (if isoline_note.is_some() {
+        15.0_f32
+    } else {
+        0.0
+    });
+    let overlay_extra_h = (if overlay_info.is_some() {
         38.0_f32
     } else {
         0.0
-    };
+    }) + extra_notes_h;
 
     match fill.kind() {
         crate::view::PreparedFieldKind::Scalar => {
@@ -2067,6 +2522,26 @@ pub fn paint_spherical_canvas_legend(
                     muted,
                     to_color32,
                 );
+                y += 38.0;
+            }
+            if let Some(summary) = &composite_summary {
+                painter.text(
+                    egui::pos2(box_rect.min.x + pad, y),
+                    egui::Align2::LEFT_TOP,
+                    summary,
+                    font_tick.clone(),
+                    ink,
+                );
+                y += 16.0;
+            }
+            if let Some(note) = isoline_note {
+                painter.text(
+                    egui::pos2(box_rect.min.x + pad, y),
+                    egui::Align2::LEFT_TOP,
+                    note,
+                    font_tick.clone(),
+                    muted,
+                );
             }
         }
         crate::view::PreparedFieldKind::Category => {
@@ -2122,10 +2597,11 @@ pub fn paint_spherical_canvas_legend(
                     muted,
                 );
             }
+            let mut extra_y = y + rows as f32 * row_h + 4.0;
             if let Some((ov_label, (ov_min, ov_max), ov_palette)) = overlay_info {
                 paint_vector_legend_row(
                     &painter,
-                    egui::pos2(box_rect.min.x + pad, y + rows as f32 * row_h + 4.0),
+                    egui::pos2(box_rect.min.x + pad, extra_y),
                     box_w - 2.0 * pad,
                     &ov_label,
                     ov_min,
@@ -2136,8 +2612,612 @@ pub fn paint_spherical_canvas_legend(
                     muted,
                     to_color32,
                 );
+                extra_y += 38.0;
+            }
+            if let Some(summary) = &composite_summary {
+                painter.text(
+                    egui::pos2(box_rect.min.x + pad, extra_y),
+                    egui::Align2::LEFT_TOP,
+                    summary,
+                    font_tick.clone(),
+                    ink,
+                );
+                extra_y += 16.0;
+            }
+            if let Some(note) = isoline_note {
+                painter.text(
+                    egui::pos2(box_rect.min.x + pad, extra_y),
+                    egui::Align2::LEFT_TOP,
+                    note,
+                    font_tick.clone(),
+                    muted,
+                );
             }
         }
+    }
+}
+
+/// Renders the dedicated right-hand hover inspection area showing real-time
+/// multi-layer physical values for the cell currently under the mouse cursor.
+pub fn show_spherical_hover_panel(
+    ui: &mut egui::Ui,
+    presentation: &PublishedSphericalPresentation,
+    state: &SphericalCanvasState,
+) {
+    use crate::world::natural::*;
+
+    ui.horizontal(|ui| {
+        ui.strong("区域图层实时检视");
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let badge = match state.probed_cell() {
+                Some((_, _, true)) => ("实时悬停", egui::Color32::from_rgb(154, 188, 162)),
+                Some((_, _, false)) => ("上次位置", egui::Color32::from_rgb(168, 178, 186)),
+                None => ("等待指向", egui::Color32::from_rgb(142, 150, 158)),
+            };
+            ui.colored_label(badge.1, badge.0);
+        });
+    });
+    let season_label = state
+        .selected_month
+        .map_or_else(|| "全年均值".to_owned(), |m| format!("第 {} 月", m + 1));
+    ui.weak(format!(
+        "时间基准：{season_label} · 移动鼠标扫过地图即可查看"
+    ));
+    ui.separator();
+
+    let Some((cell, dir, _live)) = state.probed_cell() else {
+        ui.weak("将鼠标悬停到地图或球体上的任意区域，此处将实时显示该位置的地形、气候、水文、风场与洋流各层读数。");
+        return;
+    };
+    let Ok(catalog) = presentation.document().catalog_for_ui() else {
+        return;
+    };
+    let idx = cell.raw() as usize;
+    let climate = presentation.document().climate_snapshot();
+    let month = state.selected_month.map(|m| m.min(CLIMATE_MONTH_COUNT - 1));
+
+    let [dx, dy, dz] = dir.components();
+    let lat_deg = dz.clamp(-1.0, 1.0).asin().to_degrees();
+    let lon_deg = dy.atan2(dx).to_degrees();
+    let lat_str = if lat_deg >= 0.0 {
+        format!("{:.2}°N", lat_deg)
+    } else {
+        format!("{:.2}°S", -lat_deg)
+    };
+    let lon_str = if lon_deg >= 0.0 {
+        format!("{:.2}°E", lon_deg)
+    } else {
+        format!("{:.2}°W", -lon_deg)
+    };
+
+    let scalar_at = |id: &FieldId| -> Option<f32> {
+        catalog
+            .get(id)
+            .and_then(|e| e.view())
+            .and_then(|v| v.scalar_values())
+            .and_then(|s| s.get(idx).copied())
+    };
+    let category_label_at = |id: &FieldId| -> Option<(u32, String)> {
+        let entry = catalog.get(id)?;
+        let raw = entry.view()?.category_values()?.get(idx).copied()?;
+        let key = entry.schema().category_labels.get(&raw)?;
+        Some((raw, localized_field_key(key).into_owned()))
+    };
+    let vector_at = |id: &FieldId| -> Option<[f32; 2]> {
+        catalog
+            .get(id)
+            .and_then(|e| e.view())
+            .and_then(|v| v.vector_values())
+            .and_then(|s| s.get(idx).copied())
+    };
+
+    let water_raw = catalog
+        .get(&surface_water_kind_field_id())
+        .and_then(|e| e.view())
+        .and_then(|v| v.category_values())
+        .and_then(|s| s.get(idx).copied());
+    let is_ocean = water_raw == Some(SurfaceWaterKind::Ocean as u32);
+    let surface_label = match water_raw {
+        Some(v) if v == SurfaceWaterKind::Ocean as u32 => "海洋",
+        Some(v) if v == SurfaceWaterKind::Lake as u32 => "内陆湖泊",
+        Some(_) => "陆地",
+        None => "—",
+    };
+
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            // 1. Location & Terrain
+            ui.group(|ui| {
+                ui.strong("位置与地形");
+                egui::Grid::new("hover_geo_grid")
+                    .num_columns(2)
+                    .spacing([12.0, 3.0])
+                    .show(ui, |ui| {
+                        ui.weak("地理坐标");
+                        ui.monospace(format!("{lat_str}  {lon_str}"));
+                        ui.end_row();
+                        ui.weak("地表类型");
+                        ui.label(format!("{surface_label}  (#{} 格元)", cell.raw()));
+                        ui.end_row();
+                        if let Some(elev) = scalar_at(&surface_elevation_m_field_id()) {
+                            ui.weak(if is_ocean {
+                                "海底水深"
+                            } else {
+                                "海拔高程"
+                            });
+                            ui.monospace(format!("{elev:+.0} m"));
+                            ui.end_row();
+                        }
+                        if let Some(slope) = scalar_at(&surface_terrain_slope_deg_field_id()) {
+                            if !is_ocean {
+                                ui.weak("地形坡度");
+                                ui.monospace(format!("{slope:.2}°"));
+                                ui.end_row();
+                            }
+                        }
+                    });
+            });
+
+            // 2. Highlighted Active Translucent Overlay Stack
+            if !state.composite_layers.is_empty() {
+                ui.add_space(4.0);
+                ui.group(|ui| {
+                    ui.strong(format!(
+                        "已开启半透明叠加（{} 层）",
+                        state.composite_layers.len()
+                    ));
+                    egui::Grid::new("hover_active_stack_grid")
+                        .num_columns(2)
+                        .spacing([10.0, 3.0])
+                        .show(ui, |ui| {
+                            for &layer in &state.composite_layers {
+                                ui.label(layer.short_label());
+                                let value = format_composite_layer_probe(
+                                    layer, idx, is_ocean, month, &catalog, climate,
+                                );
+                                ui.monospace(value);
+                                ui.end_row();
+                            }
+                        });
+                });
+            }
+
+            // 3. Climate & Biome Classification
+            let koppen = category_label_at(&circulation_koppen_climate_field_id());
+            let biome = category_label_at(&potential_biome_field_id());
+            if koppen.is_some() || biome.is_some() {
+                ui.add_space(4.0);
+                ui.group(|ui| {
+                    ui.strong("气候与生态分区");
+                    if let Some((raw, name)) = koppen {
+                        ui.horizontal(|ui| {
+                            let pal = crate::view::built_in_palette(PaletteId::Koppen);
+                            super::field::color_swatch(ui, crate::view::category_color(raw, pal));
+                            ui.weak("柯本:");
+                            ui.label(name);
+                        });
+                    }
+                    if let Some((raw, name)) = biome {
+                        if !is_ocean {
+                            ui.horizontal(|ui| {
+                                let pal = crate::view::built_in_palette(PaletteId::Biome);
+                                super::field::color_swatch(
+                                    ui,
+                                    crate::view::category_color(raw, pal),
+                                );
+                                ui.weak("植被:");
+                                ui.label(name);
+                            });
+                        }
+                    }
+                });
+            }
+
+            // 4. Temperature & Radiation
+            let t_ann = scalar_at(&circulation_mean_air_temperature_c_field_id());
+            let t_jan = scalar_at(&circulation_january_air_temperature_c_field_id());
+            let t_jul = scalar_at(&circulation_july_air_temperature_c_field_id());
+            let t_amp = scalar_at(&circulation_temperature_seasonality_c_field_id());
+            let t_month = month.and_then(|m| {
+                climate
+                    .and_then(|c| c.fields().monthly_air_temperature_c().values().get(idx))
+                    .map(|row| row[m])
+            });
+            if t_ann.is_some() || t_month.is_some() {
+                ui.add_space(4.0);
+                ui.group(|ui| {
+                    ui.strong("气温与辐射");
+                    egui::Grid::new("hover_temp_grid")
+                        .num_columns(2)
+                        .spacing([12.0, 3.0])
+                        .show(ui, |ui| {
+                            if let (Some(m), Some(tm)) = (month, t_month) {
+                                ui.weak(format!("{}月气温", m + 1));
+                                ui.monospace(format!("{tm:+.1} °C"));
+                                ui.end_row();
+                            }
+                            if let Some(t) = t_ann {
+                                ui.weak("年均气温");
+                                ui.monospace(format!("{t:+.1} °C"));
+                                ui.end_row();
+                            }
+                            if let (Some(tj), Some(tl)) = (t_jan, t_jul) {
+                                ui.weak("1月 / 7月");
+                                ui.monospace(format!("{tj:+.1} / {tl:+.1} °C"));
+                                ui.end_row();
+                            }
+                            if let Some(amp) = t_amp {
+                                ui.weak("气温年较差");
+                                ui.monospace(format!("{amp:.1} °C"));
+                                ui.end_row();
+                            }
+                            if let Some(alb) = scalar_at(&circulation_surface_albedo_field_id()) {
+                                ui.weak("地表反照率");
+                                ui.monospace(format!("{:.0}%", alb * 100.0));
+                                ui.end_row();
+                            }
+                            if let (Some(asr), Some(olr)) = (
+                                scalar_at(&circulation_mean_absorbed_shortwave_w_m2_field_id()),
+                                scalar_at(&circulation_mean_outgoing_longwave_w_m2_field_id()),
+                            ) {
+                                ui.weak("短波/长波");
+                                ui.monospace(format!("{asr:.0} / {olr:.0} W/m²"));
+                                ui.end_row();
+                            }
+                        });
+                });
+            }
+
+            // 5. Precipitation & Hydrology
+            let p_ann = scalar_at(&circulation_annual_precipitation_mm_field_id());
+            if p_ann.is_some() {
+                ui.add_space(4.0);
+                ui.group(|ui| {
+                    ui.strong("降水与水文");
+                    egui::Grid::new("hover_hydro_grid")
+                        .num_columns(2)
+                        .spacing([12.0, 3.0])
+                        .show(ui, |ui| {
+                            if let Some(m) = month {
+                                if let Some(pm) = climate
+                                    .and_then(|c| {
+                                        c.fields().monthly_precipitation_mm_day().values().get(idx)
+                                    })
+                                    .map(|row| row[m] * 365.0)
+                                {
+                                    ui.weak(format!("{}月降水率", m + 1));
+                                    ui.monospace(format!("{pm:.0} mm/年"));
+                                    ui.end_row();
+                                }
+                            }
+                            if let Some(p) = p_ann {
+                                ui.weak("年总降水");
+                                ui.monospace(format!("{p:.0} mm/年"));
+                                ui.end_row();
+                            }
+                            if let Some(oro) = scalar_at(
+                                &circulation_annual_orographic_precipitation_mm_field_id(),
+                            ) {
+                                if !is_ocean {
+                                    ui.weak("地形雨贡献");
+                                    ui.monospace(format!("{oro:.0} mm/年"));
+                                    ui.end_row();
+                                }
+                            }
+                            if let Some(rh) =
+                                scalar_at(&circulation_mean_relative_humidity_pct_field_id())
+                            {
+                                ui.weak("相对湿度");
+                                ui.monospace(format!("{rh:.0}%"));
+                                ui.end_row();
+                            }
+                            if let Some(wb) = scalar_at(&circulation_water_balance_mm_field_id()) {
+                                ui.weak("水分平衡 P−E");
+                                ui.monospace(format!("{wb:+.0} mm/年"));
+                                ui.end_row();
+                            }
+                            if !is_ocean {
+                                if let Some(ar) = scalar_at(&circulation_aridity_index_field_id()) {
+                                    ui.weak("干燥度 P/PET");
+                                    ui.monospace(format!("{ar:.2}"));
+                                    ui.end_row();
+                                }
+                                if let Some(ro) =
+                                    scalar_at(&circulation_budyko_runoff_mm_field_id())
+                                {
+                                    ui.weak("Budyko 径流");
+                                    ui.monospace(format!("{ro:.0} mm/年"));
+                                    ui.end_row();
+                                }
+                            }
+                        });
+                });
+            }
+
+            // 6. Atmosphere & Winds
+            let wind = vector_at(&circulation_prevailing_wind_m_s_field_id());
+            if wind.is_some() {
+                ui.add_space(4.0);
+                ui.group(|ui| {
+                    ui.strong("气压与风场");
+                    egui::Grid::new("hover_wind_grid")
+                        .num_columns(2)
+                        .spacing([12.0, 3.0])
+                        .show(ui, |ui| {
+                            if let Some(w) = wind {
+                                ui.weak("年均表层风");
+                                ui.monospace(format_vector_compass(w, "m/s"));
+                                ui.end_row();
+                            }
+                            if let Some(m) = month {
+                                if let Some(wm3) = climate
+                                    .and_then(|c| {
+                                        c.fields().near_surface_wind_m_s().values().get(idx)
+                                    })
+                                    .map(|row| row[m])
+                                {
+                                    let centroid = presentation.document().surface_for_ui().cells()
+                                        [idx]
+                                        .centroid;
+                                    let (east, north) =
+                                        crate::world::spatial::canonical_east_north_basis(centroid);
+                                    let wm = [
+                                        (f64::from(wm3[0]) * east[0]
+                                            + f64::from(wm3[1]) * east[1]
+                                            + f64::from(wm3[2]) * east[2])
+                                            as f32,
+                                        (f64::from(wm3[0]) * north[0]
+                                            + f64::from(wm3[1]) * north[1]
+                                            + f64::from(wm3[2]) * north[2])
+                                            as f32,
+                                    ];
+                                    ui.weak(format!("{}月表层风", m + 1));
+                                    ui.monospace(format_vector_compass(wm, "m/s"));
+                                    ui.end_row();
+                                }
+                            }
+                            if let Some(u) = vector_at(&circulation_upper_wind_m_s_field_id()) {
+                                ui.weak("高空急流");
+                                ui.monospace(format_vector_compass(u, "m/s"));
+                                ui.end_row();
+                            }
+                            if let Some(mon) =
+                                scalar_at(&circulation_monsoon_reversal_m_s_field_id())
+                            {
+                                ui.weak("季风反转度");
+                                ui.monospace(format!("{mon:.1} m/s"));
+                                ui.end_row();
+                            }
+                            if let Some(eady) =
+                                scalar_at(&circulation_eady_storm_activity_per_day_field_id())
+                            {
+                                ui.weak("风暴轴 Eady");
+                                ui.monospace(format!("{eady:.2} /天"));
+                                ui.end_row();
+                            }
+                            if let Some(h) = month
+                                .and_then(|m| {
+                                    climate
+                                        .and_then(|c| {
+                                            c.fields()
+                                                .monthly_lower_atmosphere_height_anomaly_m()
+                                                .values()
+                                                .get(idx)
+                                        })
+                                        .map(|row| row[m])
+                                })
+                                .or_else(|| {
+                                    scalar_at(&circulation_july_pressure_height_m_field_id())
+                                })
+                            {
+                                ui.weak("位势气压异常");
+                                ui.monospace(format!("{h:+.1} m"));
+                                ui.end_row();
+                            }
+                        });
+                });
+            }
+
+            // 7. Ocean Currents & Sea State (shown for ocean cells)
+            if is_ocean {
+                ui.add_space(4.0);
+                ui.group(|ui| {
+                    ui.strong("海洋与洋流");
+                    egui::Grid::new("hover_ocean_grid")
+                        .num_columns(2)
+                        .spacing([12.0, 3.0])
+                        .show(ui, |ui| {
+                            if let Some(curr) =
+                                vector_at(&circulation_surface_ocean_current_m_s_field_id())
+                            {
+                                ui.weak("表层洋流");
+                                ui.monospace(format_vector_compass(curr, "m/s"));
+                                ui.end_row();
+                            }
+                            if let Some(sst_a) =
+                                scalar_at(&circulation_sst_zonal_anomaly_c_field_id())
+                            {
+                                let tag = if sst_a >= 1.0 {
+                                    "（暖流）"
+                                } else if sst_a <= -1.0 {
+                                    "（寒流）"
+                                } else {
+                                    ""
+                                };
+                                ui.weak("海温纬向异常");
+                                ui.monospace(format!("{sst_a:+.1} °C{tag}"));
+                                ui.end_row();
+                            }
+                            if let Some(ssh) =
+                                scalar_at(&circulation_sea_surface_height_anomaly_m_field_id())
+                            {
+                                ui.weak("海面高度 SSH");
+                                ui.monospace(format!("{ssh:+.2} m"));
+                                ui.end_row();
+                            }
+                        });
+                });
+            }
+        });
+}
+
+fn format_vector_compass(vec: [f32; 2], unit: &str) -> String {
+    let speed = vec[0].hypot(vec[1]);
+    if !speed.is_finite() || speed < 1e-3 {
+        return format!("0.0 {unit}（静）");
+    }
+    // Bearing of flow direction (east = +x, north = +y): 0° = N, 90° = E.
+    let deg = (vec[0].atan2(vec[1]).to_degrees() + 360.0) % 360.0;
+    const DIRS: [&str; 8] = [
+        "向北(N)",
+        "向东北(NE)",
+        "向东(E)",
+        "向东南(SE)",
+        "向南(S)",
+        "向西南(SW)",
+        "向西(W)",
+        "向西北(NW)",
+    ];
+    let sector = ((deg + 22.5) / 45.0).floor() as usize % 8;
+    format!("{speed:.1} {unit} {}", DIRS[sector])
+}
+
+fn format_composite_layer_probe(
+    layer: CompositeOverlayLayer,
+    idx: usize,
+    is_ocean: bool,
+    month: Option<usize>,
+    catalog: &crate::view::FieldCatalog<'_>,
+    climate: Option<&crate::world::natural::GlobalCirculationSnapshot>,
+) -> String {
+    use crate::world::natural::*;
+    if layer.is_land_only() && is_ocean {
+        return "（海洋已透明）".to_owned();
+    }
+    if layer.is_ocean_only() && !is_ocean {
+        return "（陆地已透明）".to_owned();
+    }
+    let scalar = |id| {
+        catalog
+            .get(&id)
+            .and_then(|e| e.view())
+            .and_then(|v| v.scalar_values())
+            .and_then(|s| s.get(idx).copied())
+    };
+    match layer {
+        CompositeOverlayLayer::Temperature => month
+            .and_then(|m| {
+                climate
+                    .and_then(|c| c.fields().monthly_air_temperature_c().values().get(idx))
+                    .map(|row| row[m])
+            })
+            .or_else(|| scalar(circulation_mean_air_temperature_c_field_id()))
+            .map_or_else(|| "—".to_owned(), |v| format!("{v:+.1} °C")),
+        CompositeOverlayLayer::Precipitation => month
+            .and_then(|m| {
+                climate
+                    .and_then(|c| c.fields().monthly_precipitation_mm_day().values().get(idx))
+                    .map(|row| row[m] * 365.0)
+            })
+            .or_else(|| scalar(circulation_annual_precipitation_mm_field_id()))
+            .map_or_else(|| "—".to_owned(), |v| format!("{v:.0} mm/年")),
+        CompositeOverlayLayer::Koppen => catalog
+            .get(&circulation_koppen_climate_field_id())
+            .and_then(|e| {
+                let raw = e.view()?.category_values()?.get(idx).copied()?;
+                let key = e.schema().category_labels.get(&raw)?;
+                Some(localized_field_key(key).into_owned())
+            })
+            .unwrap_or_else(|| "—".to_owned()),
+        CompositeOverlayLayer::Biome => catalog
+            .get(&potential_biome_field_id())
+            .and_then(|e| {
+                let raw = e.view()?.category_values()?.get(idx).copied()?;
+                let key = e.schema().category_labels.get(&raw)?;
+                Some(localized_field_key(key).into_owned())
+            })
+            .unwrap_or_else(|| "—".to_owned()),
+        CompositeOverlayLayer::SnowIce => {
+            if let Some(clim) = climate {
+                if is_ocean {
+                    let sst = if let Some(m) = month {
+                        clim.fields().monthly_sea_surface_temperature_c().values()[idx][m]
+                    } else {
+                        clim.fields().monthly_sea_surface_temperature_c().values()[idx]
+                            .iter()
+                            .copied()
+                            .sum::<f32>()
+                            / CLIMATE_MONTH_COUNT as f32
+                    };
+                    if sst <= -1.8 {
+                        format!("海冰 ({sst:+.1} °C)")
+                    } else {
+                        format!("无海冰 ({sst:+.1} °C)")
+                    }
+                } else {
+                    let t = if let Some(m) = month {
+                        clim.fields().monthly_air_temperature_c().values()[idx][m]
+                    } else {
+                        clim.fields().monthly_air_temperature_c().values()[idx]
+                            .iter()
+                            .copied()
+                            .sum::<f32>()
+                            / CLIMATE_MONTH_COUNT as f32
+                    };
+                    if t <= 0.0 {
+                        format!("积雪/冻结 ({t:+.1} °C)")
+                    } else {
+                        format!("无雪 ({t:+.1} °C)")
+                    }
+                }
+            } else {
+                "—".to_owned()
+            }
+        }
+        CompositeOverlayLayer::Aridity => scalar(circulation_aridity_index_field_id())
+            .map_or_else(|| "—".to_owned(), |v| format!("{v:.2}")),
+        CompositeOverlayLayer::RelativeHumidity => {
+            scalar(circulation_mean_relative_humidity_pct_field_id())
+                .map_or_else(|| "—".to_owned(), |v| format!("{v:.0}%"))
+        }
+        CompositeOverlayLayer::WaterBalance => scalar(circulation_water_balance_mm_field_id())
+            .map_or_else(|| "—".to_owned(), |v| format!("{v:+.0} mm/年")),
+        CompositeOverlayLayer::Runoff => scalar(circulation_budyko_runoff_mm_field_id())
+            .map_or_else(|| "—".to_owned(), |v| format!("{v:.0} mm/年")),
+        CompositeOverlayLayer::OrographicRain => {
+            scalar(circulation_annual_orographic_precipitation_mm_field_id())
+                .map_or_else(|| "—".to_owned(), |v| format!("{v:.0} mm/年"))
+        }
+        CompositeOverlayLayer::MonsoonReversal => {
+            scalar(circulation_monsoon_reversal_m_s_field_id())
+                .map_or_else(|| "—".to_owned(), |v| format!("{v:.1} m/s"))
+        }
+        CompositeOverlayLayer::PressureHeight => month
+            .and_then(|m| {
+                climate
+                    .and_then(|c| {
+                        c.fields()
+                            .monthly_lower_atmosphere_height_anomaly_m()
+                            .values()
+                            .get(idx)
+                    })
+                    .map(|row| row[m])
+            })
+            .or_else(|| scalar(circulation_july_pressure_height_m_field_id()))
+            .map_or_else(|| "—".to_owned(), |v| format!("{v:+.1} m")),
+        CompositeOverlayLayer::StormTrack => {
+            scalar(circulation_eady_storm_activity_per_day_field_id())
+                .map_or_else(|| "—".to_owned(), |v| format!("{v:.2} /天"))
+        }
+        CompositeOverlayLayer::SstAnomaly => scalar(circulation_sst_zonal_anomaly_c_field_id())
+            .map_or_else(|| "—".to_owned(), |v| format!("{v:+.1} °C")),
+        CompositeOverlayLayer::SshAnomaly => {
+            scalar(circulation_sea_surface_height_anomaly_m_field_id())
+                .map_or_else(|| "—".to_owned(), |v| format!("{v:+.2} m"))
+        }
+        CompositeOverlayLayer::TerrainSlope => scalar(surface_terrain_slope_deg_field_id())
+            .map_or_else(|| "—".to_owned(), |v| format!("{v:.2}°")),
     }
 }
 

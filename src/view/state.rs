@@ -213,3 +213,118 @@ fn palette_matches_hint(palette: PaletteId, hint: FieldPaletteHint) -> bool {
             | (PaletteId::Koppen, FieldPaletteHint::Koppen)
     )
 }
+
+/// One selectable semi-transparent overlay layer that can be stacked over any
+/// base map alongside hillshade, isolines, coastlines, rivers, and vectors.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub enum CompositeOverlayLayer {
+    /// Air temperature (°C; follows the active month slider when set).
+    Temperature,
+    /// Precipitation rate (mm/yr; follows the active month slider when set).
+    Precipitation,
+    /// Peel et al. (2007) Köppen–Geiger climate classification (land only).
+    Koppen,
+    /// Whittaker–Ricklefs potential biome (land only).
+    Biome,
+    /// Sea-ice and winter snowpack cover (follows the active month slider).
+    SnowIce,
+    /// UNEP aridity index P/PET (land only).
+    Aridity,
+    /// Near-surface relative humidity (%; follows the active month slider).
+    RelativeHumidity,
+    /// Moisture balance P - E (mm/yr).
+    WaterBalance,
+    /// Budyko–Fu local land runoff (mm/yr, land only).
+    Runoff,
+    /// Annual orographic precipitation (mm/yr, land only).
+    OrographicRain,
+    /// Seasonal monsoon wind reversal magnitude (m/s).
+    MonsoonReversal,
+    /// Lower-atmosphere pressure / geopotential height anomaly (m; follows month).
+    PressureHeight,
+    /// Baroclinic Eady storm-track activity (/day).
+    StormTrack,
+    /// Zonal sea-surface temperature anomaly (warm/cold currents, ocean only, follows month).
+    SstAnomaly,
+    /// Sea-surface height anomaly SSH (m, ocean only).
+    SshAnomaly,
+    /// Cell-to-neighbor terrain slope (°, land only).
+    TerrainSlope,
+}
+
+impl CompositeOverlayLayer {
+    /// Stable UI presentation order for the multi-select translucent overlay bar.
+    pub const ALL: [Self; 16] = [
+        Self::Temperature,
+        Self::Precipitation,
+        Self::Koppen,
+        Self::Biome,
+        Self::SnowIce,
+        Self::Aridity,
+        Self::RelativeHumidity,
+        Self::WaterBalance,
+        Self::Runoff,
+        Self::OrographicRain,
+        Self::MonsoonReversal,
+        Self::PressureHeight,
+        Self::StormTrack,
+        Self::SstAnomaly,
+        Self::SshAnomaly,
+        Self::TerrainSlope,
+    ];
+
+    /// Short Chinese label for toolbar pills and the hover inspector.
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Temperature => "气温",
+            Self::Precipitation => "降水",
+            Self::Koppen => "柯本气候",
+            Self::Biome => "植被带",
+            Self::SnowIce => "冰雪覆盖",
+            Self::Aridity => "干燥度",
+            Self::RelativeHumidity => "湿度",
+            Self::WaterBalance => "水分平衡",
+            Self::Runoff => "陆地产流",
+            Self::OrographicRain => "地形雨",
+            Self::MonsoonReversal => "季风反转",
+            Self::PressureHeight => "气压异常",
+            Self::StormTrack => "风暴轴",
+            Self::SstAnomaly => "海温异常",
+            Self::SshAnomaly => "海面高度",
+            Self::TerrainSlope => "地形坡度",
+        }
+    }
+
+    /// Whether this layer responds dynamically to the 1–12 month seasonal slider.
+    pub const fn is_monthly_dynamic(self) -> bool {
+        matches!(
+            self,
+            Self::Temperature
+                | Self::Precipitation
+                | Self::SnowIce
+                | Self::RelativeHumidity
+                | Self::PressureHeight
+                | Self::SstAnomaly
+        )
+    }
+
+    /// Whether this layer is masked strictly to dry land cells when composited.
+    pub const fn is_land_only(self) -> bool {
+        matches!(
+            self,
+            Self::Koppen
+                | Self::Biome
+                | Self::Aridity
+                | Self::Runoff
+                | Self::OrographicRain
+                | Self::TerrainSlope
+        )
+    }
+
+    /// Whether this layer is masked strictly to ocean cells when composited.
+    pub const fn is_ocean_only(self) -> bool {
+        matches!(self, Self::SstAnomaly | Self::SshAnomaly)
+    }
+}

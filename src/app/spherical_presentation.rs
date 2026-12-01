@@ -111,6 +111,15 @@ impl SphericalWorldFieldDocument {
         }
     }
 
+    /// Borrows the published 12-month circulation snapshot when available.
+    pub fn climate_snapshot(&self) -> Option<&crate::world::natural::GlobalCirculationSnapshot> {
+        match self {
+            Self::CivAtlas(document) => Some(document.snapshot().climate()),
+            Self::Formation(document) => Some(document.formation_climate()),
+            Self::NaturalFoundation(_) => None,
+        }
+    }
+
     /// Borrows the validated field catalog of the active document.
     pub fn catalog(&self) -> Result<crate::view::FieldCatalog<'_>, crate::view::FieldViewError> {
         match self {

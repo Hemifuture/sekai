@@ -60,6 +60,9 @@ var<storage, read> fill_palette: array<vec4<f32>>;
 @group(0) @binding(3)
 var<uniform> frame: SphericalFrameUniform;
 
+@group(0) @binding(4)
+var<storage, read> composite_colors: array<vec4<f32>>;
+
 // The amplified subdivision mesh carries pre-lit sRGB vertex colors; decode
 // exactly the inverse of the CPU encoding so the sRGB target round-trips.
 fn srgb_to_linear(encoded: vec3<f32>) -> vec3<f32> {
@@ -134,6 +137,28 @@ fn vs_globe(
     @location(1) cell: u32,
 ) -> VertexOutput {
     return vertex_output(vec4<f32>(position, 1.0), cell);
+}
+
+@vertex
+fn vs_map_composite(
+    @location(0) position: vec2<f32>,
+    @location(1) cell: u32,
+) -> VertexOutput {
+    var output: VertexOutput;
+    output.position = frame.transform * vec4<f32>(position, 0.0, 1.0);
+    output.color = composite_colors[cell];
+    return output;
+}
+
+@vertex
+fn vs_globe_composite(
+    @location(0) position: vec3<f32>,
+    @location(1) cell: u32,
+) -> VertexOutput {
+    var output: VertexOutput;
+    output.position = frame.transform * vec4<f32>(position, 1.0);
+    output.color = composite_colors[cell];
+    return output;
 }
 
 @fragment
@@ -441,11 +466,11 @@ fn fs_overlay(input: OverlayOutput) -> @location(0) vec4<f32> {
     if input.kind == 0u || input.kind == 2u {
         return input.color;
     }
-    // High-contrast dark ink halo around vector glyph shafts and chevrons so
-    // wind, monsoon, and ocean-current arrows stay legible on both light and dark fills.
+    // Refined charcoal-slate ink halo around vector glyph shafts and chevrons so
+    // muted wind, monsoon, and ocean-current arrows stay legible on any fill.
     let outlined = select(
         input.color,
-        vec4<f32>(0.025, 0.035, 0.055, 0.92),
+        vec4<f32>(0.055, 0.068, 0.088, 0.84),
         abs(input.cross_arrow) > 0.60,
     );
     if input.along_arrow < 0.0 {

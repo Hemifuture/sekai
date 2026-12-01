@@ -20,6 +20,7 @@ pub struct SphericalPaintCallback {
     layer_visibility: SphericalLayerVisibility,
     coastlines_visible: bool,
     rivers_visible: Option<bool>,
+    isolines_visible: bool,
     prepared_generation: AtomicU64,
 }
 
@@ -44,6 +45,7 @@ impl SphericalPaintCallback {
             layer_visibility: SphericalLayerVisibility::default(),
             coastlines_visible: true,
             rivers_visible: None,
+            isolines_visible: false,
             prepared_generation: AtomicU64::new(0),
         }
     }
@@ -69,6 +71,12 @@ impl SphericalPaintCallback {
     /// Overrides river polyline visibility across both terrain and climate views.
     pub fn with_rivers_visible(mut self, visible: bool) -> Self {
         self.rivers_visible = Some(visible);
+        self
+    }
+
+    /// Toggles cartographic isolines (0 °C frost isotherm and elevation contours).
+    pub fn with_isolines_visible(mut self, visible: bool) -> Self {
+        self.isolines_visible = visible;
         self
     }
 }
@@ -119,6 +127,7 @@ impl egui_wgpu::CallbackTrait for SphericalPaintCallback {
             self.coastlines_visible,
             self.rivers_visible
                 .unwrap_or(self.layer_visibility.amplified),
+            self.isolines_visible,
         );
         let result = uniform.and_then(|uniform| renderer.prepare_frame(queue, self.mode, &uniform));
         match result {
