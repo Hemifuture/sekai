@@ -4,11 +4,11 @@
 //! source of truth; no ad-hoc RGB literals belong in call sites.
 
 use egui::{
-    vec2, Color32, CornerRadius, FontId, Frame, Margin, Response, RichText, Sense, Shadow, Stroke,
-    Style, Theme, ThemePreference, Ui, Visuals,
+    epaint::PathShape, pos2, vec2, Color32, CornerRadius, FontId, Frame, Margin, Pos2, Rect,
+    Response, RichText, Sense, Shadow, Stroke, Style, Theme, ThemePreference, Ui, Visuals,
 };
 
-use crate::view::{UiThemePalette, UI_THEME_DARK, UI_THEME_LIGHT};
+use crate::view::{UiThemePalette, BRAND_MARK_DARK, UI_THEME_DARK, UI_THEME_LIGHT};
 
 /// Semantic accent category shared by the map ribbon, overlay popover,
 /// left studio sidebar, and right hover inspector.
@@ -301,29 +301,115 @@ pub(crate) fn paint_dot(ui: &mut Ui, color: Color32, radius: f32) {
     ui.painter().circle_filled(rect.center(), radius, color);
 }
 
-/// Paints a compact colorful geometric globe brand emblem in the header.
+/// Paints the dark rounded-proportion Sköpunarverk app icon in the header.
+///
+/// Geometry mirrors `Voxim/Docs/Brand/Rounded-Proportions/skopunarverk-appicon-small-dark.svg`
+/// (the small-size <= 32 px variant with `scale(0.72)` inside the `rx = 14.4 / 64` dark plate)
+/// so the header emblem matches the favicon and desktop window icon across all DPI scales.
 pub(crate) fn paint_brand_mark(ui: &mut Ui) {
-    let p = palette(ui);
-    let (rect, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+    use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
+
+    const VIEWBOX: f32 = 64.0;
+    const PLATE_RADIUS_RATIO: f32 = 14.4 / VIEWBOX;
+    const MARK_SCALE: f32 = 0.72;
+
+    let (rect, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+
     let painter = ui.painter();
+    let unit = rect.width() / VIEWBOX;
+    let mark_unit = unit * MARK_SCALE;
     let center = rect.center();
-    let r = 7.8;
-    painter.circle_filled(center, r, DomainAccent::Hydro.color(p));
-    painter.circle_filled(
-        center + vec2(-2.1, -1.6),
-        3.4,
-        DomainAccent::Terrain.color(p),
+    // Transform a point from the 64x64 small-mark SVG coordinate space into UI space.
+    let pt = |x: f32, y: f32| -> Pos2 {
+        pos2(
+            center.x + (x - 32.0) * mark_unit,
+            center.y + (y - 32.0) * mark_unit,
+        )
+    };
+    let push_arc =
+        |out: &mut Vec<Pos2>, cx: f32, cy: f32, r: f32, a1: f32, a2: f32, steps: usize| {
+            for i in 0..=steps {
+                let t = i as f32 / steps as f32;
+                let a = a1 + (a2 - a1) * t;
+                out.push(pt(cx + r * a.cos(), cy + r * a.sin()));
+            }
+        };
+
+    // Dark rounded plate (#101426, rx = 14.4 / 64).
+    let plate_radius = (rect.width() * PLATE_RADIUS_RATIO)
+        .round()
+        .clamp(1.0, 255.0) as u8;
+    painter.rect_filled(
+        rect,
+        CornerRadius::same(plate_radius),
+        rgb(BRAND_MARK_DARK.plate_bg),
     );
-    painter.circle_filled(center + vec2(2.6, 1.8), 2.8, DomainAccent::Biome.color(p));
-    painter.circle_stroke(center, r, Stroke::new(1.2_f32, rgb(p.card_bg)));
-    painter.circle_stroke(
-        center,
-        r + 0.5,
-        Stroke::new(
-            1.0_f32,
-            DomainAccent::Primary.soft_border(p, ui.visuals().dark_mode),
-        ),
+
+    // 1. Violet rounded quarter-disk (convex).
+    let mut violet = Vec::with_capacity(28);
+    push_arc(&mut violet, 4.0, 34.5, 2.0, FRAC_PI_2, 3.208_161, 4);
+    push_arc(
+        &mut violet,
+        34.0,
+        36.5,
+        32.066_593,
+        -3.075_024_3,
+        -1.637_364_5,
+        14,
     );
+    push_arc(&mut violet, 32.0, 6.5, 2.0, -1.637_364_5, 0.0, 4);
+    push_arc(&mut violet, 32.0, 34.5, 2.0, 0.0, FRAC_PI_2, 4);
+    painter.add(PathShape::convex_polygon(
+        violet,
+        rgb(BRAND_MARK_DARK.violet),
+        Stroke::NONE,
+    ));
+
+    // 2. Cyan rounded circular arc with round endcaps.
+    let cyan = rgb(BRAND_MARK_DARK.cyan);
+    let mut cyan_arc = Vec::with_capacity(17);
+    push_arc(
+        &mut cyan_arc,
+        37.0,
+        36.5,
+        21.668_022,
+        -1.393_104_8,
+        -0.177_691_5,
+        16,
+    );
+    let cyan_stroke = 7.66 * mark_unit;
+    painter.add(PathShape::line(cyan_arc, Stroke::new(cyan_stroke, cyan)));
+    painter.circle_filled(pt(40.83, 15.173_156), cyan_stroke * 0.5, cyan);
+    painter.circle_filled(pt(58.326_844, 32.67), cyan_stroke * 0.5, cyan);
+
+    // 3. Magenta rounded right triangle (convex).
+    let mut magenta = Vec::with_capacity(16);
+    push_arc(
+        &mut magenta,
+        55.737_088,
+        40.54,
+        1.04,
+        -FRAC_PI_2,
+        FRAC_PI_4,
+        4,
+    );
+    push_arc(&mut magenta, 38.04, 58.237_088, 1.04, FRAC_PI_4, PI, 4);
+    push_arc(&mut magenta, 39.0, 41.5, 2.0, PI, 3.0 * FRAC_PI_2, 4);
+    painter.add(PathShape::convex_polygon(
+        magenta,
+        rgb(BRAND_MARK_DARK.magenta),
+        Stroke::NONE,
+    ));
+
+    // 4. Gold rounded square and 5. Gold center dot.
+    let gold = rgb(BRAND_MARK_DARK.gold);
+    let gold_rect = Rect::from_min_max(pt(18.452_215, 39.5), pt(34.0, 55.047_785));
+    let gold_radius = (2.0 * mark_unit).round().clamp(1.0, 255.0) as u8;
+    painter.rect_filled(gold_rect, CornerRadius::same(gold_radius), gold);
+    painter.circle_filled(pt(44.25, 29.25), 5.0 * mark_unit, gold);
 }
 
 /// Renders a rounded semantic status pill with a leading colored dot.

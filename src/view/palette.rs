@@ -198,6 +198,27 @@ pub(crate) const UI_THEME_DARK: UiThemePalette = UiThemePalette {
     legend_zero_tick: [255, 255, 255],
 };
 
+/// Dark-plate brand icon colors from the Sköpunarverk standard brand palette
+/// (`Voxim/Docs/Brand/Final/README.md`, `dark` plate `#101426` with `on-dark`
+/// mark colors).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BrandMarkPalette {
+    pub(crate) plate_bg: [u8; 3],
+    pub(crate) violet: [u8; 3],
+    pub(crate) cyan: [u8; 3],
+    pub(crate) magenta: [u8; 3],
+    pub(crate) gold: [u8; 3],
+}
+
+/// Canonical dark-plate brand palette shared by the in-app header brand mark.
+pub(crate) const BRAND_MARK_DARK: BrandMarkPalette = BrandMarkPalette {
+    plate_bg: [0x10, 0x14, 0x26],
+    violet: [0x8c, 0x7c, 0xff],
+    cyan: [0x61, 0xd9, 0xff],
+    magenta: [0xff, 0x7b, 0xcb],
+    gold: [0xff, 0xcc, 0x7a],
+};
+
 /// A linear-light RGBA color used consistently by CPU and GPU display paths.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq)]
