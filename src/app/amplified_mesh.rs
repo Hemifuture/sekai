@@ -598,35 +598,46 @@ fn classify_cells_striped(
         }
         (batches, leaves, levels)
     };
-    let workers = std::thread::available_parallelism()
-        .map(|cores| cores.get().saturating_sub(1).max(1))
-        .unwrap_or(1)
-        .min(chunk_count)
-        .min(12);
     type ChunkResult = (Vec<DetailBatch>, usize, Vec<u8>);
-    let chunks: Vec<ChunkResult> = if workers <= 1 {
-        (0..chunk_count).map(classify_chunk).collect()
-    } else {
-        let mut striped: Vec<Vec<ChunkResult>> = std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..workers)
-                .map(|worker| {
-                    let classify_chunk = &classify_chunk;
-                    scope.spawn(move || {
-                        (worker..chunk_count)
-                            .step_by(workers)
-                            .map(classify_chunk)
-                            .collect()
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|handle| handle.join().expect("a cell classifier thread panicked"))
-                .collect()
-        });
+    #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+    let chunks: Vec<ChunkResult> = {
+        use rayon::prelude::*;
         (0..chunk_count)
-            .map(|chunk| std::mem::take(&mut striped[chunk % workers][chunk / workers]))
+            .into_par_iter()
+            .map(classify_chunk)
             .collect()
+    };
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "atomics")))]
+    let chunks: Vec<ChunkResult> = {
+        let workers = std::thread::available_parallelism()
+            .map(|cores| cores.get().saturating_sub(1).max(1))
+            .unwrap_or(1)
+            .min(chunk_count)
+            .min(12);
+        if workers <= 1 {
+            (0..chunk_count).map(classify_chunk).collect()
+        } else {
+            let mut striped: Vec<Vec<ChunkResult>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..workers)
+                    .map(|worker| {
+                        let classify_chunk = &classify_chunk;
+                        scope.spawn(move || {
+                            (worker..chunk_count)
+                                .step_by(workers)
+                                .map(classify_chunk)
+                                .collect()
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| handle.join().expect("a cell classifier thread panicked"))
+                    .collect()
+            });
+            (0..chunk_count)
+                .map(|chunk| std::mem::take(&mut striped[chunk % workers][chunk / workers]))
+                .collect()
+        }
     };
     let mut batches = Vec::with_capacity(chunks.iter().map(|(chunk, _, _)| chunk.len()).sum());
     let mut leaves = 0_usize;
@@ -877,40 +888,51 @@ fn build_batches_striped(
     context: &AmplifiedDetailContext,
     batches: &[DetailBatch],
 ) -> Option<Vec<CachedBatch>> {
-    let workers = std::thread::available_parallelism()
-        .map(|cores| cores.get().saturating_sub(1).max(1))
-        .unwrap_or(1)
-        .min(batches.len())
-        .min(12);
-    if workers <= 1 {
+    #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+    {
+        use rayon::prelude::*;
         return batches
-            .iter()
+            .par_iter()
             .map(|batch| build_batch(context, batch))
             .collect();
     }
-    let mut striped: Vec<Vec<Option<CachedBatch>>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..workers)
-            .map(|worker| {
-                scope.spawn(move || {
-                    batches
-                        .iter()
-                        .skip(worker)
-                        .step_by(workers)
-                        .map(|batch| build_batch(context, batch))
-                        .collect()
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "atomics")))]
+    {
+        let workers = std::thread::available_parallelism()
+            .map(|cores| cores.get().saturating_sub(1).max(1))
+            .unwrap_or(1)
+            .min(batches.len())
+            .min(12);
+        if workers <= 1 {
+            return batches
+                .iter()
+                .map(|batch| build_batch(context, batch))
+                .collect();
+        }
+        let mut striped: Vec<Vec<Option<CachedBatch>>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers)
+                .map(|worker| {
+                    scope.spawn(move || {
+                        batches
+                            .iter()
+                            .skip(worker)
+                            .step_by(workers)
+                            .map(|batch| build_batch(context, batch))
+                            .collect()
+                    })
                 })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|handle| handle.join().expect("a batch builder thread panicked"))
-            .collect()
-    });
-    let mut ordered = Vec::with_capacity(batches.len());
-    for index in 0..batches.len() {
-        ordered.push(striped[index % workers][index / workers].take()?);
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("a batch builder thread panicked"))
+                .collect()
+        });
+        let mut ordered = Vec::with_capacity(batches.len());
+        for index in 0..batches.len() {
+            ordered.push(striped[index % workers][index / workers].take()?);
+        }
+        Some(ordered)
     }
-    Some(ordered)
 }
 
 /// Builds one batch: geometry by recursive midpoint subdivision, colors

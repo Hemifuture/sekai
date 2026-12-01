@@ -36,8 +36,13 @@ impl StageTimer {
 
 #[cfg(target_arch = "wasm32")]
 fn browser_milliseconds() -> f64 {
-    web_sys::window()
-        .and_then(|window| window.performance())
+    use wasm_bindgen::{JsCast as _, JsValue};
+
+    // Read `globalThis.performance` so StageTimer works on both the main Window
+    // thread and background DedicatedWorkerGlobalScope Web Workers.
+    js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("performance"))
+        .ok()
+        .and_then(|value| value.dyn_into::<web_sys::Performance>().ok())
         .map_or(0.0, |performance| performance.now())
 }
 

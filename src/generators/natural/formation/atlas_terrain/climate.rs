@@ -16,7 +16,7 @@ use crate::world::natural::{
 };
 use crate::world::spatial::{SphericalSurfaceSnapshot, SurfaceRef};
 use civ_atlas_terrain::FineTerrain;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
 use rayon::prelude::*;
 
 type TerrainClimateInput<'a> = (
@@ -232,9 +232,9 @@ fn ocean_edges(
 ) -> Result<Vec<f32>, AtlasGenerationError> {
     let spacing = fine.canonical_angular_step_radians();
     // Edges have independent scratch. Preserve the canonical order on both targets.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
     let edges = target.edges().par_iter();
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
     let edges = target.edges().iter();
     edges
         .map(|edge| {

@@ -108,6 +108,17 @@ fn main() -> eframe::Result {
     )
 }
 
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+fn init_wasm_rayon_pool() {
+    let cores = web_sys::window()
+        .map(|window| window.navigator().hardware_concurrency() as usize)
+        .unwrap_or(4);
+    // Reserve headroom for the UI/WebGPU main thread and coordinator worker,
+    // and cap worker count to keep WebAssembly shared-memory usage bounded.
+    let num_threads = cores.saturating_sub(2).clamp(2, 8);
+    sekai::start_wasm_rayon_pool(num_threads);
+}
+
 // When compiling to web using trunk:
 #[cfg(target_arch = "wasm32")]
 fn main() {
@@ -115,6 +126,11 @@ fn main() {
 
     // Redirect `log` message to `console.log` and friends:
     eframe::WebLogger::init(log::LevelFilter::Info).ok();
+
+    // Spawn the shared Rayon Web Worker pool before awaiting WebGPU setup so
+    // workers warm up concurrently while the GPU adapter initializes.
+    #[cfg(target_feature = "atomics")]
+    init_wasm_rayon_pool();
 
     let mut web_options = eframe::WebOptions::default();
     // SphericalFieldRenderer binds read-only storage buffers, which WebGL2 lacks.

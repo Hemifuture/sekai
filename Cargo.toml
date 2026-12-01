@@ -51,17 +51,23 @@ noise = "0.9"
 # (small integer keys, no untrusted input); already in the build graph.
 rustc-hash = "2.1"
 serde_json = { version = "1", features = ["float_roundtrip"] }
+rayon = "1.10"
 
 # native:
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 env_logger = "0.11"
-rayon = "1.10"
 
 # web:
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = "0.3"
+wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
-web-sys = { version = "0.3.70", features = ["Location", "Performance", "Window"] }
+web-sys = { version = "0.3.70", features = ["Location", "Navigator", "Performance", "Window"] }
 getrandom = { version = "0.3", features = ["wasm_js"] }
+
+# multithreaded web (`+atomics`, nightly `-Z build-std`):
+[target.'cfg(all(target_arch = "wasm32", target_feature = "atomics"))'.dependencies]
+wasm_thread = "0.3"
 
 [dev-dependencies]
 image = { version = "0.25", default-features = false, features = ["png"] }

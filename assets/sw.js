@@ -1,5 +1,5 @@
 const cachePrefix = 'sekai-pwa-';
-const cacheName = `${cachePrefix}network-first-v3`;
+const cacheName = `${cachePrefix}network-first-v4`;
 const legacyCacheNames = new Set(['egui-template-pwa']);
 const filesToCache = [
   './',
@@ -7,6 +7,22 @@ const filesToCache = [
   './sekai.js',
   './sekai_bg.wasm',
 ];
+
+/* Inject COOP/COEP headers so GitHub Pages unlocks SharedArrayBuffer for Web Workers. */
+function withIsolationHeaders(response) {
+  if (!response || response.status === 0) {
+    return response;
+  }
+  const headers = new Headers(response.headers);
+  headers.set('Cross-Origin-Opener-Policy', 'same-origin');
+  headers.set('Cross-Origin-Embedder-Policy', 'require-corp');
+  headers.set('Cross-Origin-Resource-Policy', 'same-origin');
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: headers,
+  });
+}
 
 /* Seed an offline fallback, then activate this release without waiting for old tabs. */
 self.addEventListener('install', function (e) {
@@ -61,12 +77,12 @@ self.addEventListener('fetch', function (e) {
     fetch(e.request, { cache: 'no-cache' })
       .then(function (response) {
         if (!response || !response.ok) {
-          return response;
+          return withIsolationHeaders(response);
         }
         const current = response.clone();
         return caches.open(cacheName).then(function (cache) {
           return cache.put(e.request, current).then(function () {
-            return response;
+            return withIsolationHeaders(response);
           });
         });
       })
@@ -74,10 +90,10 @@ self.addEventListener('fetch', function (e) {
         return caches.open(cacheName).then(function (cache) {
           return cache.match(e.request).then(function (cached) {
             if (cached) {
-              return cached;
+              return withIsolationHeaders(cached);
             }
             if (e.request.mode === 'navigate') {
-              return cache.match('./index.html');
+              return cache.match('./index.html').then(withIsolationHeaders);
             }
             return undefined;
           });

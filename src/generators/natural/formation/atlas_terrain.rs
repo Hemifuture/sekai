@@ -124,12 +124,12 @@ impl AtlasTerrainGenerator {
             );
             domain
         };
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
         let (geometry, domain) = {
             let (geometry, domain) = rayon::join(build_geometry, build_domain);
             (geometry?, domain?)
         };
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
         let (geometry, domain) = (build_geometry()?, build_domain()?);
         finish_current(
             request,
@@ -381,12 +381,12 @@ fn prepare_source(
     };
     let build_fine =
         || FineTerrain::new(Arc::clone(&terrain), scale, &|| cancellation.is_cancelled());
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
     let (surface, fine) = {
         let (surface, fine) = rayon::join(build_surface, build_fine);
         (surface?, fine?)
     };
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
     let (surface, fine) = (build_surface()?, build_fine()?);
     Ok((Arc::new(fine), Arc::new(surface)))
 }

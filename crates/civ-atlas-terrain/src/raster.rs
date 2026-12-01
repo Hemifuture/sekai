@@ -2,7 +2,7 @@
 // Civ Atlas raster.ts/rasterWindow.ts: spherical coverage, interpolation and blur.
 use std::f64::consts::{PI, TAU};
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
 use rayon::prelude::*;
 
 use crate::{
@@ -334,9 +334,9 @@ impl RasterBase {
             })
             .collect();
         let mut elevation = vec![0_f32; WIDTH * HEIGHT];
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
         let rows = elevation.par_chunks_mut(WIDTH);
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
         let rows = elevation.chunks_mut(WIDTH);
         rows.enumerate().try_for_each(|(y, row)| {
             check_cancel(cancel)?;

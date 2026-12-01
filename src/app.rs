@@ -153,20 +153,90 @@ fn formation_authoring_control_state(
     }
 }
 
+/// Background worker thread abstraction: uses `std::thread` natively and
+/// `wasm_thread` (Web Workers over shared WASM memory) when compiled for
+/// `wasm32` with `+atomics`.
+#[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
+mod bg_thread {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) type WorkerHandle = std::thread::JoinHandle<()>;
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+    pub(super) struct WorkerHandle {
+        // Track exit atomically so the browser main thread never invokes blocking
+        // `JoinHandle::join` (`Atomics.wait` throws on the browser main thread).
+        exited: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        _handle: wasm_thread::JoinHandle<()>,
+    }
+
+    pub(super) fn spawn<F>(job: F) -> WorkerHandle
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            std::thread::spawn(job)
+        }
+        #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+        {
+            let exited = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let worker_exited = std::sync::Arc::clone(&exited);
+            struct ExitFlag(std::sync::Arc<std::sync::atomic::AtomicBool>);
+            impl Drop for ExitFlag {
+                fn drop(&mut self) {
+                    self.0.store(true, std::sync::atomic::Ordering::Release);
+                }
+            }
+            let handle = wasm_thread::spawn(move || {
+                let _guard = ExitFlag(worker_exited);
+                crate::wasm_rayon::ensure_pool();
+                job();
+            });
+            WorkerHandle {
+                exited,
+                _handle: handle,
+            }
+        }
+    }
+
+    pub(super) fn is_finished(handle: &WorkerHandle) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            handle.is_finished()
+        }
+        #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+        {
+            handle.exited.load(std::sync::atomic::Ordering::Acquire)
+        }
+    }
+
+    pub(super) fn finish(handle: WorkerHandle) -> Result<(), ()> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            handle.join().map_err(|_| ())
+        }
+        #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+        {
+            let _ = handle;
+            Ok(())
+        }
+    }
+}
+
 /// How often a world build waiting for a prewarm thread checks its cancellation.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
 const FORMATION_GEOMETRY_WAIT_POLL: std::time::Duration = std::time::Duration::from_millis(10);
 
 /// Seed-independent formation geometry of the selected profile and radius, kept in process
 /// memory only: either built, or still being built by a background prewarm thread.
 enum FormationGeometrySlot {
     Ready(std::sync::Arc<crate::generators::natural::FormationGeometry>),
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
     Warming(FormationGeometryPrewarm),
 }
 
 /// One background geometry build; dropping it cancels the build.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
 struct FormationGeometryPrewarm {
     key: crate::generators::natural::FormationGeometryKey,
     receiver: std::sync::mpsc::Receiver<
@@ -175,7 +245,7 @@ struct FormationGeometryPrewarm {
     cancellation: crate::engine::BuildCancellation,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
 impl Drop for FormationGeometryPrewarm {
     fn drop(&mut self) {
         self.cancellation.cancel();
@@ -184,12 +254,12 @@ impl Drop for FormationGeometryPrewarm {
 
 impl FormationGeometrySlot {
     /// Starts building the geometry for `key` on a background thread.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
     fn prewarm(key: crate::generators::natural::FormationGeometryKey) -> Self {
         let (sender, receiver) = std::sync::mpsc::channel();
         let cancellation = crate::engine::BuildCancellation::for_build();
         let prewarm_cancellation = cancellation.clone();
-        std::thread::spawn(move || {
+        let _ = bg_thread::spawn(move || {
             let geometry =
                 crate::generators::natural::FormationGeometry::build(key, &prewarm_cancellation)
                     .ok()
@@ -204,7 +274,7 @@ impl FormationGeometrySlot {
         })
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
     fn key(&self) -> crate::generators::natural::FormationGeometryKey {
         match self {
             Self::Ready(geometry) => geometry.key(),
@@ -237,7 +307,7 @@ fn take_formation_geometry(
         Some(FormationGeometrySlot::Ready(geometry)) if geometry.key() == key => {
             return ready(geometry)
         }
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
         Some(FormationGeometrySlot::Warming(prewarm)) if prewarm.key == key => loop {
             if cancellation.is_cancelled() {
                 return (None, Some(FormationGeometrySlot::Warming(prewarm)));
@@ -283,16 +353,16 @@ impl WorldBuildPhase {
     }
 }
 
-/// A spherical world build running on a worker thread (or deferred inline on single-threaded web).
+/// A spherical world build running on a worker thread (or deferred inline on non-atomic web).
 struct PendingWorldBuild {
     token: BuildToken,
     phase: Arc<std::sync::Mutex<WorldBuildPhase>>,
-    #[cfg(not(target_arch = "wasm32"))]
-    worker: Option<std::thread::JoinHandle<()>>,
-    /// On `wasm32`, `std::thread::spawn` panics at runtime. Hold the build job
-    /// until at least one egui pass has painted the loading screen, then execute
-    /// it inline so it settles through the same completion pipeline.
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
+    worker: Option<bg_thread::WorkerHandle>,
+    /// On non-atomic `wasm32`, spawning threads is unavailable. Hold the build
+    /// job until at least one egui pass has painted the loading screen, then
+    /// execute it inline so it settles through the same completion pipeline.
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
     deferred_work: Option<(Option<u64>, Box<dyn FnOnce()>)>,
     receiver: std::sync::mpsc::Receiver<WorldBuildCompletion>,
     cancellation: crate::engine::BuildCancellation,
@@ -393,13 +463,13 @@ struct AmplifiedDetailPayload {
 /// inline on single-threaded web), and finished meshes swap in whole.
 struct AmplifiedDetailEngine {
     world_identity: (u64, Option<BuildToken>),
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
     request: std::sync::mpsc::Sender<DetailRebuildRequest>,
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
     context: std::sync::Arc<amplified_mesh::AmplifiedDetailContext>,
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
     cache: amplified_mesh::BatchCache,
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
     result_sender: std::sync::mpsc::Sender<DetailRebuildResult>,
     results: std::sync::mpsc::Receiver<DetailRebuildResult>,
     sent_serial: u64,
@@ -413,11 +483,11 @@ struct AmplifiedDetailEngine {
 impl AmplifiedDetailEngine {
     /// Submits one coalesced camera snapshot to the detail rebuild path.
     fn submit(&mut self, request: DetailRebuildRequest) -> bool {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
         {
             self.request.send(request).is_ok()
         }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
         {
             let result = execute_detail_rebuild(&self.context, &request, &mut self.cache);
             self.result_sender.send(result).is_ok()
@@ -530,10 +600,10 @@ fn spawn_amplified_detail_engine(
     world_identity: (u64, Option<BuildToken>),
 ) -> AmplifiedDetailEngine {
     let (result_sender, results) = std::sync::mpsc::channel();
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
     let request = {
         let (request, request_receiver) = std::sync::mpsc::channel::<DetailRebuildRequest>();
-        std::thread::spawn(move || {
+        let _ = bg_thread::spawn(move || {
             let mut cache = amplified_mesh::BatchCache::default();
             while let Ok(mut request) = request_receiver.recv() {
                 // Latest wins: a burst of camera changes resolves once.
@@ -550,13 +620,13 @@ fn spawn_amplified_detail_engine(
     };
     AmplifiedDetailEngine {
         world_identity,
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
         request,
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
         context,
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
         cache: amplified_mesh::BatchCache::default(),
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
         result_sender,
         results,
         sent_serial: 0,
@@ -786,9 +856,9 @@ fn prepare_pending_world_build(
         PendingWorldBuild {
             token,
             phase: Arc::new(std::sync::Mutex::new(WorldBuildPhase::Surface)),
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
             worker: None,
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
             deferred_work: None,
             receiver,
             cancellation,
@@ -1765,11 +1835,11 @@ impl TemplateApp {
     /// Only geometry that every seed and authored parameter shares is prewarmed, and only in
     /// memory; a stale slot is dropped, which cancels its build.
     fn prewarm_formation_geometry(&mut self) {
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
         {
             return;
         }
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
         {
             let inputs = self.authoring.draft();
             if inputs.world_pipeline != WorldPipeline::Formation
@@ -2072,11 +2142,11 @@ impl TemplateApp {
                 amplified,
             });
         };
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
         {
-            pending_build.worker = Some(std::thread::spawn(build_job));
+            pending_build.worker = Some(bg_thread::spawn(build_job));
         }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
         {
             pending_build.deferred_work = Some((None, Box::new(build_job)));
         }
@@ -2124,8 +2194,9 @@ impl TemplateApp {
                             },
                             pending
                                 .phase
-                                .lock()
-                                .expect("phase lock is never held during work")
+                                .try_lock()
+                                .map(|phase| *phase)
+                                .unwrap_or(WorldBuildPhase::Graph)
                                 .label(),
                             pending.started_at.elapsed().as_secs_f32()
                         ))
@@ -2203,12 +2274,8 @@ impl TemplateApp {
                 }
             }
             // A send only transfers a payload. Retain the single-worker slot until actual exit.
-            #[cfg(not(target_arch = "wasm32"))]
-            if pending
-                .worker
-                .as_ref()
-                .is_some_and(std::thread::JoinHandle::is_finished)
-            {
+            #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
+            if pending.worker.as_ref().is_some_and(bg_thread::is_finished) {
                 let worker = pending
                     .worker
                     .take()
@@ -2216,7 +2283,7 @@ impl TemplateApp {
                 if let Some(observation) = &self.build_observation {
                     observation.worker_exited();
                 }
-                if worker.join().is_err() {
+                if bg_thread::finish(worker).is_err() {
                     if let Some(observation) = &mut self.build_observation {
                         observation.termination = Some(BuildOutcome::Failed);
                     }
@@ -2227,7 +2294,7 @@ impl TemplateApp {
                     }
                 }
             }
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
             if let Some((queued_pass, _)) = pending.deferred_work.as_mut() {
                 let current_pass = ctx.cumulative_pass_nr();
                 match *queued_pass {
@@ -2265,7 +2332,7 @@ impl TemplateApp {
             // drawn since, so publishing here would skip that input.
             return;
         }
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
         if pending.worker.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(150));
             return;
@@ -2289,7 +2356,7 @@ impl TemplateApp {
                 ctx.request_repaint_after(std::time::Duration::from_millis(150));
             }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                #[cfg(not(target_arch = "wasm32"))]
+                #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
                 if self
                     .world_build
                     .as_ref()
@@ -2918,7 +2985,7 @@ impl TemplateApp {
                 }
                 self.sync_composite_overlay_if_needed();
                 self.schedule_amplified_detail(rect);
-                #[cfg(target_arch = "wasm32")]
+                #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
                 if self
                     .amplified_detail
                     .as_ref()
@@ -8499,7 +8566,7 @@ mod phase_a_tests {
             (token, crate::engine::BuildCancellation::new()),
             false,
         );
-        pending.worker = Some(std::thread::spawn(move || {
+        pending.worker = Some(bg_thread::spawn(move || {
             sender
                 .send(WorldBuildCompletion {
                     token,
@@ -8563,7 +8630,7 @@ mod phase_a_tests {
             (old_token, crate::engine::BuildCancellation::for_build()),
             false,
         );
-        pending.worker = Some(std::thread::spawn(move || {
+        pending.worker = Some(bg_thread::spawn(move || {
             sender
                 .send(WorldBuildCompletion {
                     token: old_token,

@@ -16,11 +16,13 @@ jobs:
   build-github-pages:
     runs-on: ubuntu-latest
     env:
-      RUSTFLAGS: --cfg getrandom_backend="wasm_js"
+      CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS: --cfg getrandom_backend="wasm_js" -C target-feature=+atomics,+bulk-memory,+mutable-globals -C link-arg=--shared-memory -C link-arg=--import-memory -C link-arg=--max-memory=2147483648 -C link-arg=--export=__wasm_init_tls -C link-arg=--export=__tls_base -C link-arg=--export=__tls_size -C link-arg=--export=__tls_align -C link-arg=--export=__heap_base -C link-arg=--export=__stack_pointer
+      CARGO_UNSTABLE_BUILD_STD: std,panic_abort
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@nightly
         with:
+          components: rust-src
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       - name: Download and install Trunk binary

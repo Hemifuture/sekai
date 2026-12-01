@@ -1,7 +1,7 @@
 //! Extend verified water-component labels across higher ground using the marker-rooted
 //! minimum spanning forest of Cousty et al. (2009, doi:10.1109/TPAMI.2008.173).
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
 use rayon::prelude::*;
 
 use super::super::{check_cancelled, AtlasGenerationError};
@@ -47,9 +47,9 @@ impl MarkerForest {
                     candidates.push((spill, a.min(b), a.max(b)));
                 }
             }
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
             candidates.par_sort_unstable();
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
             candidates.sort_unstable();
             for (i, (_, a, b)) in candidates.into_iter().enumerate() {
                 if i % POLL_INTERVAL == 0 {

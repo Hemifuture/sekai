@@ -9,7 +9,7 @@ mod support;
 use std::collections::{BTreeMap, VecDeque};
 
 use civ_atlas_terrain::{FineSurfaceSampler, FineTerrain};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
@@ -301,12 +301,12 @@ fn resolve(
             let arc = BedArc::new(vertices.map(|v| support.directions[v]));
             arc.divide_openings(sampler, vertices.map(|v| bed[v]), native_step, cancel)
         };
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
         let wet: Result<Vec<_>, _> = boundary
             .par_iter()
             .map_init(|| fine.surface_sampler(), inspect_divide)
             .collect();
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
         let wet: Result<Vec<_>, _> = {
             let mut sampler = fine.surface_sampler();
             boundary
@@ -441,9 +441,9 @@ impl MarineSurvey<'_> {
             }
         }
         let step = fine.canonical_angular_step_radians();
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
         let entries = cells.into_par_iter();
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
         let entries = cells.into_iter();
         let results: Result<Vec<_>, AtlasGenerationError> = entries
             .map(|(cell, mut points)| {
@@ -496,9 +496,9 @@ fn vertex_beds(
     // A chunk owns a bounded evaluator scratch and never crosses threads.
     const BATCH: usize = 256;
     let mut bed = vec![0.0; directions.len()];
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
     let chunks = bed.par_chunks_mut(BATCH).zip(directions.par_chunks(BATCH));
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
     let mut chunks = bed.chunks_mut(BATCH).zip(directions.chunks(BATCH));
     chunks.try_for_each(|(values, chunk)| {
         let samples = fine.sample_surface_batch(chunk, &|| cancel.is_cancelled())?;
@@ -547,9 +547,9 @@ fn mark_inland_floors(
         }
         Ok::<(), AtlasGenerationError>(())
     };
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
     pending.par_chunks_mut(BATCH).try_for_each(sample_batch)?;
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
     pending.chunks_mut(BATCH).try_for_each(sample_batch)?;
     for (cell, node, wet) in pending {
         floor[cell] = wet;
@@ -660,12 +660,12 @@ impl Inundation {
             let check = |sampler: &mut FineSurfaceSampler<'_>, &(edge, _): &(u32, usize)| {
                 inspect(sampler, edge as usize, &adjacency.passages[edge as usize])
             };
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
             let crossings: Result<Vec<_>, _> = fringe
                 .par_iter()
                 .map_init(|| fine.surface_sampler(), check)
                 .collect();
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
             let crossings: Result<Vec<_>, _> = {
                 let mut sampler = fine.surface_sampler();
                 fringe
@@ -869,9 +869,9 @@ mod tests {
         // whether the old 183 pairs pass.
         for divisor in [1.0, 16.0, 64.0, 256.0] {
             let step = fine.canonical_angular_step_radians() / divisor;
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
             let edges = cuts.par_iter();
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
             let edges = cuts.iter();
             let hits: Vec<_> = edges
                 .filter(|edge| {

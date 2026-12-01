@@ -12,7 +12,7 @@ use crate::world::natural::{
 };
 use crate::world::spatial::{spherical_triangle_area_unit, SphericalSurfaceSnapshot};
 use civ_atlas_terrain::{FineTerrain, Terrain};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
 use rayon::prelude::*;
 use std::collections::VecDeque;
 
@@ -176,9 +176,9 @@ pub(super) fn build_geometry(
     let coast = super::coast::build(fine, &sites, cancellation)?;
     let water = AtlasSiteWater::new(sites, coast);
     // Rayon is native-only; the browser build integrates cells sequentially.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
     let cell_indices = (0..n).into_par_iter();
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
     let cell_indices = 0..n;
     let cells = cell_indices
         .map(|cell| integrate_cell(fine, surface, &water, cell, depth, cancellation))

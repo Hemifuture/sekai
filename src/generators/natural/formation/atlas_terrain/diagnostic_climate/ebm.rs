@@ -5,7 +5,7 @@
 
 use std::f64::consts::TAU;
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
 use rayon::prelude::*;
 
 use super::super::super::global_circulation::{daily_mean_insolation, LIQUID_MIXED_LAYER_MIN_C};
@@ -206,12 +206,12 @@ pub(super) fn solve_periodic_ebm(
         )
     };
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
     let harmonics = (1..=harmonic_count)
         .into_par_iter()
         .map(solve_harmonic)
         .collect::<Result<Vec<_>, _>>()?;
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
     let harmonics = (1..=harmonic_count)
         .map(solve_harmonic)
         .collect::<Result<Vec<_>, _>>()?;

@@ -17,7 +17,7 @@ mod wind;
 
 use std::f64::consts::TAU;
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
 use rayon::prelude::*;
 
 use super::{check_cancelled, geometry::BuiltGeometry, AtlasGenerationError};
@@ -185,12 +185,12 @@ pub(super) fn solve(
         })
     };
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
     let month_outputs = (0..CLIMATE_MONTH_COUNT)
         .into_par_iter()
         .map(solve_month)
         .collect::<Result<Vec<_>, _>>()?;
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
     let month_outputs = (0..CLIMATE_MONTH_COUNT)
         .map(solve_month)
         .collect::<Result<Vec<_>, _>>()?;

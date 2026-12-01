@@ -17,7 +17,5 @@ robust = "1.2.0"
 thiserror = "2.0.17"
 # Root generation recipes persist author controls and fixed evaluator scale.
 serde = { version = "1", features = ["derive"] }
-
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-# Independent raster rows share the application's bounded native worker pool.
+# Independent raster rows share the bounded worker pool (native and atomic wasm32).
 rayon = "1.10"

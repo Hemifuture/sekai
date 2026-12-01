@@ -9,7 +9,7 @@ use crate::{
     valleys::Valleys,
     TerrainError,
 };
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
 use rayon::prelude::*;
 
 #[derive(Debug)]
@@ -294,11 +294,11 @@ pub(crate) fn whole(
         }
         Ok::<_, TerrainError>(())
     };
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
     out.par_chunks_mut(WIDTH)
         .enumerate()
         .try_for_each_init(|| detail.workspace(), shade_row)?;
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
     {
         let mut scratch = detail.workspace();
         out.chunks_mut(WIDTH)

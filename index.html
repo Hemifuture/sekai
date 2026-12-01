@@ -158,13 +158,20 @@
                     '<p class="sub">WebGPU is unavailable in this browser or context. Please use Chrome/Edge 113+ over HTTPS or localhost.</p>' +
                     '</div>';
             }
+        } else if (!window.crossOriginIsolated && 'serviceWorker' in navigator && window.location.hash !== "#dev") {
+            var loading = document.getElementById('loading_text');
+            if (loading) {
+                loading.innerHTML =
+                    '<p style="font-size:15px; margin-bottom:12px;">正在启用多线程运行环境…</p>' +
+                    '<div class="lds-dual-ring"></div>';
+            }
         }
     </script>
 
-    <!--Register Service Worker. this will cache the wasm / js scripts for offline use (for PWA functionality). -->
+    <!--Register Service Worker. Supplies COOP/COEP headers for SharedArrayBuffer Web Workers and caches assets for offline PWA fallback. -->
     <!-- Force refresh (Ctrl + F5) to load the latest files instead of cached files  -->
     <script>
-        // We disable caching during development so that we always view the latest version.
+        // We disable service worker registration during #dev so local servers with native headers bypass caching.
         if ('serviceWorker' in navigator && window.location.hash !== "#dev") {
             let reloadingForNewWorker = false;
             navigator.serviceWorker.addEventListener('controllerchange', function () {
@@ -174,16 +181,14 @@
                 reloadingForNewWorker = true;
                 window.location.reload();
             });
-            window.addEventListener('load', function () {
-                navigator.serviceWorker
-                    .register('sw.js', { updateViaCache: 'none' })
-                    .then(function (registration) {
-                        return registration.update();
-                    })
-                    .catch(function (error) {
-                        console.error('service worker update failed', error);
-                    });
-            });
+            navigator.serviceWorker
+                .register('sw.js', { updateViaCache: 'none' })
+                .then(function (registration) {
+                    return registration.update();
+                })
+                .catch(function (error) {
+                    console.error('service worker update failed', error);
+                });
         }
     </script>
 </body>

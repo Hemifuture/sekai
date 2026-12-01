@@ -3,7 +3,7 @@
 use std::collections::hash_map::Entry;
 
 use civ_atlas_terrain::FineTerrain;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
@@ -361,9 +361,9 @@ pub(super) fn adapt(
             // A group shares one fine-terrain workspace per batch and certificates for
             // adjacent half edges. Its size affects scheduling only.
             const GROUP: usize = 128;
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
             let groups = inspect.par_chunks(GROUP);
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
             let groups = inspect.chunks(GROUP);
             let unresolved = groups
                 .map(|nodes| {
