@@ -124,14 +124,14 @@ pub(crate) fn install_studio_theme(ctx: &egui::Context) {
 
 fn build_style(p: &UiThemePalette, dark_mode: bool) -> Style {
     let mut style = Style::default();
-    style.spacing.item_spacing = vec2(8.0, 7.0);
-    style.spacing.button_padding = vec2(10.0, 5.0);
-    style.spacing.window_margin = Margin::same(14);
-    style.spacing.menu_margin = Margin::same(8);
-    style.spacing.interact_size = vec2(36.0, 26.0);
-    style.spacing.slider_width = 132.0;
-    style.spacing.combo_width = 160.0;
-    style.spacing.scroll.bar_width = 7.0;
+    style.spacing.item_spacing = vec2(5.0, 4.0);
+    style.spacing.button_padding = vec2(7.0, 3.0);
+    style.spacing.window_margin = Margin::same(10);
+    style.spacing.menu_margin = Margin::same(6);
+    style.spacing.interact_size = vec2(32.0, 22.0);
+    style.spacing.slider_width = 112.0;
+    style.spacing.combo_width = 148.0;
+    style.spacing.scroll.bar_width = 6.0;
     style.spacing.scroll.floating = true;
 
     let mut visuals = if dark_mode {
@@ -149,64 +149,64 @@ fn build_style(p: &UiThemePalette, dark_mode: bool) -> Style {
     visuals.error_fg_color = rgb(p.status_error);
     visuals.hyperlink_color = rgb(p.accent_primary);
 
-    visuals.window_corner_radius = CornerRadius::same(12);
+    visuals.window_corner_radius = CornerRadius::same(8);
     visuals.window_stroke = Stroke::new(1.0_f32, rgb(p.border_strong));
     visuals.window_shadow = Shadow {
-        offset: [0, 6],
-        blur: 18,
-        spread: 0,
-        color: if dark_mode {
-            Color32::from_rgba_unmultiplied(0, 6, 14, 110)
-        } else {
-            Color32::from_rgba_unmultiplied(24, 52, 86, 26)
-        },
-    };
-    visuals.menu_corner_radius = CornerRadius::same(10);
-    visuals.popup_shadow = Shadow {
         offset: [0, 4],
         blur: 14,
         spread: 0,
         color: if dark_mode {
             Color32::from_rgba_unmultiplied(0, 6, 14, 100)
         } else {
-            Color32::from_rgba_unmultiplied(24, 52, 86, 24)
+            Color32::from_rgba_unmultiplied(24, 52, 86, 22)
+        },
+    };
+    visuals.menu_corner_radius = CornerRadius::same(7);
+    visuals.popup_shadow = Shadow {
+        offset: [0, 3],
+        blur: 12,
+        spread: 0,
+        color: if dark_mode {
+            Color32::from_rgba_unmultiplied(0, 6, 14, 96)
+        } else {
+            Color32::from_rgba_unmultiplied(24, 52, 86, 20)
         },
     };
 
     visuals.selection.bg_fill = rgb(p.accent_primary_soft);
-    visuals.selection.stroke = Stroke::new(1.2_f32, rgb(p.accent_primary));
+    visuals.selection.stroke = Stroke::new(1.1_f32, rgb(p.accent_primary));
 
     visuals.widgets.noninteractive.bg_fill = rgb(p.panel_bg);
     visuals.widgets.noninteractive.weak_bg_fill = rgb(p.card_tint_bg);
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, rgb(p.border_subtle));
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, rgb(p.ink_secondary));
-    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(8);
+    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(5);
 
     visuals.widgets.inactive.bg_fill = rgb(p.widget_bg);
     visuals.widgets.inactive.weak_bg_fill = rgb(p.widget_bg);
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, rgb(p.border_subtle));
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, rgb(p.ink_primary));
-    visuals.widgets.inactive.corner_radius = CornerRadius::same(8);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(5);
 
     visuals.widgets.hovered.bg_fill = rgb(p.widget_hover_bg);
     visuals.widgets.hovered.weak_bg_fill = rgb(p.widget_hover_bg);
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.2_f32, rgb(p.accent_primary));
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.2_f32, rgb(p.ink_primary));
-    visuals.widgets.hovered.corner_radius = CornerRadius::same(8);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.1_f32, rgb(p.accent_primary));
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.1_f32, rgb(p.ink_primary));
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(5);
     visuals.widgets.hovered.expansion = 0.0;
 
     visuals.widgets.active.bg_fill = rgb(p.widget_active_bg);
     visuals.widgets.active.weak_bg_fill = rgb(p.widget_active_bg);
-    visuals.widgets.active.bg_stroke = Stroke::new(1.4_f32, rgb(p.accent_primary));
-    visuals.widgets.active.fg_stroke = Stroke::new(1.4_f32, rgb(p.ink_primary));
-    visuals.widgets.active.corner_radius = CornerRadius::same(8);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.2_f32, rgb(p.accent_primary));
+    visuals.widgets.active.fg_stroke = Stroke::new(1.2_f32, rgb(p.ink_primary));
+    visuals.widgets.active.corner_radius = CornerRadius::same(5);
     visuals.widgets.active.expansion = 0.0;
 
     visuals.widgets.open.bg_fill = rgb(p.accent_primary_soft);
     visuals.widgets.open.weak_bg_fill = rgb(p.accent_primary_soft);
-    visuals.widgets.open.bg_stroke = Stroke::new(1.2_f32, rgb(p.accent_primary));
-    visuals.widgets.open.fg_stroke = Stroke::new(1.2_f32, rgb(p.ink_primary));
-    visuals.widgets.open.corner_radius = CornerRadius::same(8);
+    visuals.widgets.open.bg_stroke = Stroke::new(1.1_f32, rgb(p.accent_primary));
+    visuals.widgets.open.fg_stroke = Stroke::new(1.1_f32, rgb(p.ink_primary));
+    visuals.widgets.open.corner_radius = CornerRadius::same(5);
 
     visuals.striped = true;
     style.visuals = visuals;
@@ -217,7 +217,7 @@ fn build_style(p: &UiThemePalette, dark_mode: bool) -> Style {
 pub(crate) fn top_bar_frame(p: &UiThemePalette) -> Frame {
     Frame::NONE
         .fill(rgb(p.toolbar_bg))
-        .inner_margin(Margin::symmetric(14, 7))
+        .inner_margin(Margin::symmetric(10, 4))
         .stroke(Stroke::new(1.0_f32, rgb(p.border_subtle)))
 }
 
@@ -225,7 +225,7 @@ pub(crate) fn top_bar_frame(p: &UiThemePalette) -> Frame {
 pub(crate) fn bottom_bar_frame(p: &UiThemePalette) -> Frame {
     Frame::NONE
         .fill(rgb(p.toolbar_bg))
-        .inner_margin(Margin::symmetric(14, 5))
+        .inner_margin(Margin::symmetric(10, 3))
         .stroke(Stroke::new(1.0_f32, rgb(p.border_subtle)))
 }
 
@@ -233,7 +233,7 @@ pub(crate) fn bottom_bar_frame(p: &UiThemePalette) -> Frame {
 pub(crate) fn side_panel_frame(p: &UiThemePalette) -> Frame {
     Frame::NONE
         .fill(rgb(p.panel_bg))
-        .inner_margin(Margin::symmetric(10, 10))
+        .inner_margin(Margin::symmetric(7, 6))
         .stroke(Stroke::new(1.0_f32, rgb(p.border_subtle)))
 }
 
@@ -255,23 +255,24 @@ pub(crate) fn section_card<R>(
     Frame::NONE
         .fill(rgb(p.card_bg))
         .stroke(Stroke::new(1.0_f32, rgb(p.border_subtle)))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::symmetric(11, 9))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(8, 6))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             if let Some(title) = title {
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
                     if let Some(accent) = accent {
-                        paint_dot(ui, accent.color(p), 4.0);
+                        paint_dot(ui, accent.color(p), 3.0);
                     }
                     ui.label(
                         RichText::new(title)
                             .strong()
-                            .size(13.0)
+                            .size(11.5)
                             .color(rgb(p.ink_primary)),
                     );
                 });
-                ui.add_space(4.0);
+                ui.add_space(2.0);
             }
             add_contents(ui)
         })
@@ -284,8 +285,8 @@ pub(crate) fn tinted_card<R>(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui) -> 
     Frame::NONE
         .fill(rgb(p.card_tint_bg))
         .stroke(Stroke::new(1.0_f32, rgb(p.border_subtle)))
-        .corner_radius(CornerRadius::same(9))
-        .inner_margin(Margin::symmetric(10, 8))
+        .corner_radius(CornerRadius::same(5))
+        .inner_margin(Margin::symmetric(7, 5))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             add_contents(ui)
@@ -295,7 +296,7 @@ pub(crate) fn tinted_card<R>(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui) -> 
 
 /// Paints a small crisp geometric indicator dot.
 pub(crate) fn paint_dot(ui: &mut Ui, color: Color32, radius: f32) {
-    let size = vec2(radius * 2.0 + 2.0, radius * 2.0 + 2.0);
+    let size = vec2(radius * 2.0 + 1.0, radius * 2.0 + 1.0);
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     ui.painter().circle_filled(rect.center(), radius, color);
 }
@@ -303,21 +304,21 @@ pub(crate) fn paint_dot(ui: &mut Ui, color: Color32, radius: f32) {
 /// Paints a compact colorful geometric globe brand emblem in the header.
 pub(crate) fn paint_brand_mark(ui: &mut Ui) {
     let p = palette(ui);
-    let (rect, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
     let painter = ui.painter();
     let center = rect.center();
-    let r = 9.5;
+    let r = 7.8;
     painter.circle_filled(center, r, DomainAccent::Hydro.color(p));
     painter.circle_filled(
-        center + vec2(-2.6, -2.0),
-        4.2,
+        center + vec2(-2.1, -1.6),
+        3.4,
         DomainAccent::Terrain.color(p),
     );
-    painter.circle_filled(center + vec2(3.2, 2.2), 3.4, DomainAccent::Biome.color(p));
-    painter.circle_stroke(center, r, Stroke::new(1.4_f32, rgb(p.card_bg)));
+    painter.circle_filled(center + vec2(2.6, 1.8), 2.8, DomainAccent::Biome.color(p));
+    painter.circle_stroke(center, r, Stroke::new(1.2_f32, rgb(p.card_bg)));
     painter.circle_stroke(
         center,
-        r + 0.6,
+        r + 0.5,
         Stroke::new(
             1.0_f32,
             DomainAccent::Primary.soft_border(p, ui.visuals().dark_mode),
@@ -335,13 +336,13 @@ pub(crate) fn status_pill(ui: &mut Ui, text: &str, accent: DomainAccent) {
     Frame::NONE
         .fill(fill)
         .stroke(Stroke::new(1.0_f32, border))
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::symmetric(8, 3))
+        .corner_radius(CornerRadius::same(5))
+        .inner_margin(Margin::symmetric(6, 2))
         .show(ui, |ui| {
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
-                paint_dot(ui, fg, 3.0);
-                ui.label(RichText::new(text).size(11.5).strong().color(fg));
+                ui.spacing_mut().item_spacing.x = 4.0;
+                paint_dot(ui, fg, 2.5);
+                ui.label(RichText::new(text).size(10.5).strong().color(fg));
             });
         });
 }
@@ -359,7 +360,7 @@ pub(crate) fn primary_button(ui: &mut Ui, enabled: bool, label: &str) -> Respons
     } else {
         rgb(p.ink_muted)
     };
-    let button = egui::Button::new(RichText::new(label).strong().color(text_color))
+    let button = egui::Button::new(RichText::new(label).size(12.0).strong().color(text_color))
         .fill(fill)
         .stroke(Stroke::new(
             1.0_f32,
@@ -369,25 +370,25 @@ pub(crate) fn primary_button(ui: &mut Ui, enabled: bool, label: &str) -> Respons
                 rgb(p.border_subtle)
             },
         ))
-        .corner_radius(CornerRadius::same(8));
+        .corner_radius(CornerRadius::same(5));
     ui.add_enabled(enabled, button)
 }
 
 /// Clean bordered secondary action button.
 pub(crate) fn secondary_button(ui: &mut Ui, enabled: bool, label: &str) -> Response {
     let p = palette(ui);
-    let button = egui::Button::new(RichText::new(label).color(if enabled {
+    let button = egui::Button::new(RichText::new(label).size(12.0).color(if enabled {
         rgb(p.ink_primary)
     } else {
         rgb(p.ink_muted)
     }))
     .fill(rgb(p.card_bg))
     .stroke(Stroke::new(1.0_f32, rgb(p.border_strong)))
-    .corner_radius(CornerRadius::same(8));
+    .corner_radius(CornerRadius::same(5));
     ui.add_enabled(enabled, button)
 }
 
-/// Compact pill toggle chip with a painted semantic domain dot.
+/// Compact toggle chip with a painted semantic domain dot.
 pub(crate) fn domain_chip(
     ui: &mut Ui,
     selected: bool,
@@ -397,10 +398,10 @@ pub(crate) fn domain_chip(
     let p = palette(ui);
     let dark = ui.visuals().dark_mode;
     let accent_color = accent.color(p);
-    let pad_x = 7.5;
-    let pad_y = 4.0;
-    let dot_space = 10.5;
-    let font = FontId::proportional(12.0);
+    let pad_x = 5.5;
+    let pad_y = 2.5;
+    let dot_space = 8.5;
+    let font = FontId::proportional(11.5);
     let text_color = if selected {
         if dark {
             rgb(p.ink_primary)
@@ -415,7 +416,7 @@ pub(crate) fn domain_chip(
         .layout_no_wrap(label.to_owned(), font, text_color);
     let desired = vec2(
         galley.size().x + pad_x * 2.0 + dot_space,
-        (galley.size().y + pad_y * 2.0).max(24.0),
+        (galley.size().y + pad_y * 2.0).max(21.0),
     );
     let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
     if ui.is_rect_visible(rect) {
@@ -427,25 +428,25 @@ pub(crate) fn domain_chip(
             rgb(p.card_bg)
         };
         let stroke = if selected {
-            Stroke::new(1.25_f32, accent.soft_border(p, dark))
+            Stroke::new(1.1_f32, accent.soft_border(p, dark))
         } else if response.hovered() {
             Stroke::new(1.0_f32, rgb(p.border_strong))
         } else {
             Stroke::new(1.0_f32, rgb(p.border_subtle))
         };
         let painter = ui.painter();
-        painter.rect_filled(rect, CornerRadius::same(13), fill);
+        painter.rect_filled(rect, CornerRadius::same(5), fill);
         painter.rect_stroke(
             rect,
-            CornerRadius::same(13),
+            CornerRadius::same(5),
             stroke,
             egui::StrokeKind::Inside,
         );
 
-        let dot_center = egui::pos2(rect.min.x + pad_x + 3.5, rect.center().y);
+        let dot_center = egui::pos2(rect.min.x + pad_x + 2.8, rect.center().y);
         painter.circle_filled(
             dot_center,
-            if selected { 3.8 } else { 3.0 },
+            if selected { 3.1 } else { 2.5 },
             if selected {
                 accent_color
             } else {
@@ -461,7 +462,7 @@ pub(crate) fn domain_chip(
     response
 }
 
-/// Compact pill toggle without a leading dot (used for sub-modes and quick switches).
+/// Compact toggle button without a leading dot (used for sub-modes and quick switches).
 pub(crate) fn soft_pill(
     ui: &mut Ui,
     selected: bool,
@@ -476,7 +477,7 @@ pub(crate) fn soft_pill(
         Color32::TRANSPARENT
     };
     let stroke = if selected {
-        Stroke::new(1.1_f32, accent.soft_border(p, dark))
+        Stroke::new(1.0_f32, accent.soft_border(p, dark))
     } else {
         Stroke::new(1.0_f32, Color32::TRANSPARENT)
     };
@@ -490,19 +491,19 @@ pub(crate) fn soft_pill(
         rgb(p.ink_secondary)
     };
     let text = if selected {
-        RichText::new(label).size(12.0).strong().color(text_color)
+        RichText::new(label).size(11.5).strong().color(text_color)
     } else {
-        RichText::new(label).size(12.0).color(text_color)
+        RichText::new(label).size(11.5).color(text_color)
     };
     ui.add(
         egui::Button::new(text)
             .fill(fill)
             .stroke(stroke)
-            .corner_radius(CornerRadius::same(12)),
+            .corner_radius(CornerRadius::same(5)),
     )
 }
 
-/// Segmented pill button used for 2D/3D switcher and left-panel studio tabs.
+/// Segmented tab button used for 2D/3D switcher and left-panel studio tabs.
 pub(crate) fn segmented_tab(
     ui: &mut Ui,
     selected: bool,
@@ -511,7 +512,7 @@ pub(crate) fn segmented_tab(
     indicator: Option<DomainAccent>,
 ) -> Response {
     let p = palette(ui);
-    let font = FontId::proportional(12.5);
+    let font = FontId::proportional(11.5);
     let text_color = if selected {
         rgb(p.ink_on_accent)
     } else {
@@ -522,8 +523,8 @@ pub(crate) fn segmented_tab(
         .layout_no_wrap(label.to_owned(), font, text_color);
     let galley_w = galley.size().x;
     let galley_h = galley.size().y;
-    let dot_extra = if indicator.is_some() { 10.0 } else { 0.0 };
-    let desired = vec2(galley_w + 18.0 + dot_extra, (galley_h + 8.0).max(26.0));
+    let dot_extra = if indicator.is_some() { 8.0 } else { 0.0 };
+    let desired = vec2(galley_w + 12.0 + dot_extra, (galley_h + 6.0).max(21.0));
     let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
     if ui.is_rect_visible(rect) {
         let fill = if selected {
@@ -534,7 +535,7 @@ pub(crate) fn segmented_tab(
             Color32::TRANSPARENT
         };
         let painter = ui.painter();
-        painter.rect_filled(rect, CornerRadius::same(8), fill);
+        painter.rect_filled(rect, CornerRadius::same(5), fill);
         let content_w = galley_w + dot_extra;
         let start_x = rect.center().x - content_w * 0.5;
         painter.galley(
@@ -549,8 +550,8 @@ pub(crate) fn segmented_tab(
                 dot_accent.color(p)
             };
             painter.circle_filled(
-                egui::pos2(start_x + galley_w + 6.0, rect.center().y),
-                3.0,
+                egui::pos2(start_x + galley_w + 5.0, rect.center().y),
+                2.5,
                 dot_color,
             );
         }
@@ -558,17 +559,17 @@ pub(crate) fn segmented_tab(
     response
 }
 
-/// Renders a rounded badge container for a group of segmented tabs.
+/// Renders a rounded container for a group of segmented tabs.
 pub(crate) fn segmented_group<R>(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui) -> R) -> R {
     let p = palette(ui);
     Frame::NONE
         .fill(rgb(p.widget_bg))
         .stroke(Stroke::new(1.0_f32, rgb(p.border_subtle)))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::same(3))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::same(2))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 3.0;
+                ui.spacing_mut().item_spacing.x = 2.0;
                 add_contents(ui)
             })
             .inner

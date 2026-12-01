@@ -1411,19 +1411,19 @@ pub fn interact_spherical_canvas(
     let mut actions = Vec::new();
     let p = theme::palette(ui);
 
-    // Tier 1: Airy primary map ribbon (2D/3D switcher + colorful domain theme pills + popovers).
+    // Tier 1: Compact single-row map toolbar (2D/3D switcher + domain theme chips + popovers).
     egui::Frame::NONE
         .fill(theme::rgb(p.toolbar_bg))
-        .inner_margin(egui::Margin::symmetric(12, 6))
+        .inner_margin(egui::Margin::symmetric(8, 3))
         .stroke(egui::Stroke::new(1.0_f32, theme::rgb(p.border_subtle)))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(6.0, 5.0);
+                ui.spacing_mut().item_spacing = egui::vec2(4.0, 3.0);
                 theme::segmented_group(ui, |ui| {
                     for (mode, label) in [
-                        (SphericalViewMode::Map, "二维地图"),
-                        (SphericalViewMode::Globe, "三维球体"),
+                        (SphericalViewMode::Map, "二维"),
+                        (SphericalViewMode::Globe, "三维"),
                     ] {
                         if theme::segmented_tab(
                             ui,
@@ -1719,7 +1719,7 @@ fn show_quick_overlay_bar(
 
     ui.separator();
     if has(&elev_id)
-        && theme::domain_chip(ui, is_terrain, "高程地形", DomainAccent::Terrain).clicked()
+        && theme::domain_chip(ui, is_terrain, "高程", DomainAccent::Terrain).clicked()
         && !is_terrain
     {
         push_quick_view(actions, elev_id, None);
@@ -1728,7 +1728,7 @@ fn show_quick_overlay_bar(
         && theme::domain_chip(
             ui,
             cur_fill == Some(&koppen_id),
-            "柯本气候",
+            "柯本",
             DomainAccent::Climate,
         )
         .clicked()
@@ -1736,13 +1736,8 @@ fn show_quick_overlay_bar(
         push_quick_view(actions, koppen_id, None);
     }
     if has(&biome_id)
-        && theme::domain_chip(
-            ui,
-            cur_fill == Some(&biome_id),
-            "植被带",
-            DomainAccent::Biome,
-        )
-        .clicked()
+        && theme::domain_chip(ui, cur_fill == Some(&biome_id), "植被", DomainAccent::Biome)
+            .clicked()
     {
         push_quick_view(actions, biome_id, None);
     }
@@ -1753,27 +1748,27 @@ fn show_quick_overlay_bar(
         push_quick_view(actions, temp_mean, None);
     }
     if has(&rain_ann)
-        && theme::domain_chip(ui, is_rain, "降水与水文", DomainAccent::Hydro).clicked()
+        && theme::domain_chip(ui, is_rain, "降水", DomainAccent::Hydro).clicked()
         && !is_rain
     {
         push_quick_view(actions, rain_ann, None);
     }
     if has(&monsoon_id)
         && has(&wind_jul)
-        && theme::domain_chip(ui, is_wind, "气压与风场", DomainAccent::Wind).clicked()
+        && theme::domain_chip(ui, is_wind, "风场", DomainAccent::Wind).clicked()
         && !is_wind
     {
         push_quick_view(actions, monsoon_id, Some(wind_jul));
     }
     if has(&sst_anom)
         && has(&ocean_curr)
-        && theme::domain_chip(ui, is_ocean, "洋流与海温", DomainAccent::Ocean).clicked()
+        && theme::domain_chip(ui, is_ocean, "洋流", DomainAccent::Ocean).clicked()
         && !is_ocean
     {
         push_quick_view(actions, sst_anom, Some(ocean_curr));
     }
     if has(&albedo_id)
-        && theme::domain_chip(ui, is_rad, "冰雪与辐射", DomainAccent::Ice).clicked()
+        && theme::domain_chip(ui, is_rad, "辐射", DomainAccent::Ice).clicked()
         && !is_rad
     {
         push_quick_view(actions, albedo_id, None);
@@ -1784,14 +1779,14 @@ fn show_quick_overlay_bar(
     // Popover 1: Multi-select translucent overlay stack.
     let active_stack_count = state.composite_layers.len();
     let stack_label = if active_stack_count == 0 {
-        "半透明叠加".to_owned()
+        "叠加".to_owned()
     } else {
-        format!("半透明叠加 ({active_stack_count})")
+        format!("叠加 ({active_stack_count})")
     };
     let p = theme::palette(ui);
     let dark = ui.visuals().dark_mode;
     let stack_button =
-        egui::Button::new(egui::RichText::new(stack_label).size(12.0).strong().color(
+        egui::Button::new(egui::RichText::new(stack_label).size(11.5).strong().color(
             if active_stack_count > 0 {
                 DomainAccent::Climate.color(p)
             } else {
@@ -1804,16 +1799,16 @@ fn show_quick_overlay_bar(
             theme::rgb(p.card_bg)
         })
         .stroke(egui::Stroke::new(
-            1.1_f32,
+            1.0_f32,
             if active_stack_count > 0 {
                 DomainAccent::Climate.soft_border(p, dark)
             } else {
                 theme::rgb(p.border_subtle)
             },
         ))
-        .corner_radius(egui::CornerRadius::same(13));
+        .corner_radius(egui::CornerRadius::same(5));
     egui::menu::menu_custom_button(ui, stack_button, |ui| {
-        ui.set_min_width(360.0);
+        ui.set_min_width(340.0);
         show_composite_overlay_picker(ui, presentation, state, actions);
     });
 
@@ -1824,13 +1819,13 @@ fn show_quick_overlay_bar(
         + usize::from(state.show_rivers)
         + usize::from(state.show_graticule);
     let elem_button = egui::Button::new(
-        egui::RichText::new(format!("地图要素 ({active_elements}/5)"))
-            .size(12.0)
+        egui::RichText::new(format!("要素 ({active_elements}/5)"))
+            .size(11.5)
             .color(theme::rgb(p.ink_secondary)),
     )
     .fill(theme::rgb(p.card_bg))
     .stroke(egui::Stroke::new(1.0_f32, theme::rgb(p.border_subtle)))
-    .corner_radius(egui::CornerRadius::same(13));
+    .corner_radius(egui::CornerRadius::same(5));
     egui::menu::menu_custom_button(ui, elem_button, |ui| {
         ui.set_min_width(210.0);
         ui.label(
@@ -1873,9 +1868,8 @@ fn show_quick_overlay_bar(
     });
 }
 
-/// Renders the grouped multi-select translucent overlay picker (shared by the
-/// map ribbon popover and the sidebar layer panel).
-pub(crate) fn show_composite_overlay_picker(
+/// Renders the grouped multi-select translucent overlay picker inside the ribbon popover.
+fn show_composite_overlay_picker(
     ui: &mut egui::Ui,
     presentation: &PublishedSphericalPresentation,
     state: &SphericalCanvasState,
@@ -2071,12 +2065,12 @@ fn show_contextual_subribbon(
     let p = theme::palette(ui);
     egui::Frame::NONE
         .fill(theme::rgb(p.subtoolbar_bg))
-        .inner_margin(egui::Margin::symmetric(12, 4))
+        .inner_margin(egui::Margin::symmetric(8, 2))
         .stroke(egui::Stroke::new(1.0_f32, theme::rgb(p.border_subtle)))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
+                ui.spacing_mut().item_spacing = egui::vec2(4.0, 2.0);
 
                 // Left section: active theme sub-modes.
                 if is_terrain {
@@ -2301,7 +2295,7 @@ fn show_contextual_subribbon(
                             % CLIMATE_MONTH_COUNT;
                         actions.push(SphericalCanvasAction::SetSelectedMonth(Some(prev)));
                     }
-                    ui.spacing_mut().slider_width = 92.0;
+                    ui.spacing_mut().slider_width = 76.0;
                     let slider_resp = ui.add(
                         egui::Slider::new(&mut month_1based, 1..=CLIMATE_MONTH_COUNT)
                             .suffix("月")
@@ -2843,43 +2837,34 @@ pub fn show_spherical_hover_panel(
     let p = theme::palette(ui);
 
     ui.horizontal(|ui| {
-        theme::paint_dot(ui, DomainAccent::Primary.color(p), 4.5);
+        ui.spacing_mut().item_spacing.x = 5.0;
+        theme::paint_dot(ui, DomainAccent::Primary.color(p), 3.2);
         ui.label(
-            egui::RichText::new("区域实时检视")
+            egui::RichText::new("区域检视")
                 .strong()
-                .size(14.5)
+                .size(12.5)
                 .color(theme::rgb(p.ink_primary)),
         );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let (label, accent) = match state.probed_cell() {
-                Some((_, _, true)) => ("实时悬停", DomainAccent::Ok),
-                Some((_, _, false)) => ("上次位置", DomainAccent::Primary),
-                None => ("等待指向", DomainAccent::Ice),
-            };
-            theme::status_pill(ui, label, accent);
-        });
+        let season_label = state
+            .selected_month
+            .map_or_else(|| "全年".to_owned(), |m| format!("{}月", m + 1));
+        theme::status_pill(ui, &season_label, DomainAccent::Climate);
+        let (label, accent) = match state.probed_cell() {
+            Some((_, _, true)) => ("实时", DomainAccent::Ok),
+            Some((_, _, false)) => ("已锁定", DomainAccent::Primary),
+            None => ("待指向", DomainAccent::Ice),
+        };
+        theme::status_pill(ui, label, accent);
     });
     ui.add_space(4.0);
-    let season_label = state
-        .selected_month
-        .map_or_else(|| "全年均值".to_owned(), |m| format!("第 {} 月", m + 1));
-    ui.horizontal(|ui| {
-        theme::status_pill(ui, &format!("时间：{season_label}"), DomainAccent::Climate);
-        ui.label(
-            egui::RichText::new("扫过地图实时更新")
-                .size(11.5)
-                .color(theme::rgb(p.ink_muted)),
-        );
-    });
-    ui.add_space(8.0);
 
     let Some((cell, dir, _live)) = state.probed_cell() else {
         theme::tinted_card(ui, |ui| {
             ui.label(
                 egui::RichText::new(
-                    "将鼠标悬停到地图或三维球体上的任意位置，这里会实时展示该区域的地形、气候、水文、风场与洋流读数。",
+                    "悬停地图或三维球体，此处实时显示地形、气候、水文、风场与洋流读数。",
                 )
-                .size(12.5)
+                .size(11.5)
                 .color(theme::rgb(p.ink_secondary)),
             );
         });
@@ -2943,7 +2928,7 @@ pub fn show_spherical_hover_panel(
     let metric_label = |ui: &mut egui::Ui, label: &str| {
         ui.label(
             egui::RichText::new(label)
-                .size(12.0)
+                .size(11.0)
                 .color(theme::rgb(p.ink_secondary)),
         );
     };
@@ -2951,6 +2936,7 @@ pub fn show_spherical_hover_panel(
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 3.0;
             // 1. Location & Terrain
             theme::section_card(
                 ui,
@@ -2960,16 +2946,16 @@ pub fn show_spherical_hover_panel(
                     ui.horizontal(|ui| {
                         theme::status_pill(ui, surface_label, surface_accent);
                         ui.label(
-                            egui::RichText::new(format!("#{} 格元", cell.raw()))
+                            egui::RichText::new(format!("#{}", cell.raw()))
                                 .monospace()
-                                .size(11.5)
+                                .size(11.0)
                                 .color(theme::rgb(p.ink_muted)),
                         );
                     });
-                    ui.add_space(4.0);
+                    ui.add_space(2.0);
                     egui::Grid::new("hover_geo_grid")
                         .num_columns(2)
-                        .spacing([12.0, 4.0])
+                        .spacing([8.0, 2.0])
                         .show(ui, |ui| {
                             metric_label(ui, "地理坐标");
                             ui.monospace(format!("{lat_str}  {lon_str}"));
@@ -2999,12 +2985,12 @@ pub fn show_spherical_hover_panel(
 
             // 2. Highlighted Active Translucent Overlay Stack
             if !state.composite_layers.is_empty() {
-                ui.add_space(6.0);
-                let title = format!("已开启半透明叠加（{} 层）", state.composite_layers.len());
+                ui.add_space(2.0);
+                let title = format!("已开启叠加（{} 层）", state.composite_layers.len());
                 theme::section_card(ui, Some(DomainAccent::Climate), Some(&title), |ui| {
                     egui::Grid::new("hover_active_stack_grid")
                         .num_columns(2)
-                        .spacing([10.0, 4.0])
+                        .spacing([8.0, 2.0])
                         .show(ui, |ui| {
                             for &layer in &state.composite_layers {
                                 ui.horizontal(|ui| {
@@ -3029,7 +3015,7 @@ pub fn show_spherical_hover_panel(
             let koppen = category_label_at(&circulation_koppen_climate_field_id());
             let biome = category_label_at(&potential_biome_field_id());
             if koppen.is_some() || biome.is_some() {
-                ui.add_space(6.0);
+                ui.add_space(2.0);
                 theme::section_card(
                     ui,
                     Some(DomainAccent::Biome),
@@ -3079,11 +3065,11 @@ pub fn show_spherical_hover_panel(
                     .map(|row| row[m])
             });
             if t_ann.is_some() || t_month.is_some() {
-                ui.add_space(6.0);
+                ui.add_space(2.0);
                 theme::section_card(ui, Some(DomainAccent::Temp), Some("气温与辐射"), |ui| {
                     egui::Grid::new("hover_temp_grid")
                         .num_columns(2)
-                        .spacing([12.0, 4.0])
+                        .spacing([8.0, 2.0])
                         .show(ui, |ui| {
                             if let (Some(m), Some(tm)) = (month, t_month) {
                                 metric_label(ui, &format!("{}月气温", m + 1));
@@ -3130,7 +3116,7 @@ pub fn show_spherical_hover_panel(
             // 5. Precipitation & Hydrology
             let p_ann = scalar_at(&circulation_annual_precipitation_mm_field_id());
             if p_ann.is_some() {
-                ui.add_space(6.0);
+                ui.add_space(2.0);
                 theme::section_card(
                     ui,
                     Some(DomainAccent::Hydro),
@@ -3138,7 +3124,7 @@ pub fn show_spherical_hover_panel(
                     |ui| {
                         egui::Grid::new("hover_hydro_grid")
                             .num_columns(2)
-                            .spacing([12.0, 4.0])
+                            .spacing([8.0, 2.0])
                             .show(ui, |ui| {
                                 if let Some(m) = month {
                                     if let Some(pm) = climate
@@ -3212,11 +3198,11 @@ pub fn show_spherical_hover_panel(
             // 6. Atmosphere & Winds
             let wind = vector_at(&circulation_prevailing_wind_m_s_field_id());
             if wind.is_some() {
-                ui.add_space(6.0);
+                ui.add_space(2.0);
                 theme::section_card(ui, Some(DomainAccent::Wind), Some("气压与风场"), |ui| {
                     egui::Grid::new("hover_wind_grid")
                         .num_columns(2)
-                        .spacing([12.0, 4.0])
+                        .spacing([8.0, 2.0])
                         .show(ui, |ui| {
                             if let Some(w) = wind {
                                 metric_label(ui, "年均表层风");
@@ -3294,7 +3280,7 @@ pub fn show_spherical_hover_panel(
 
             // 7. Ocean Currents & Sea State (shown for ocean cells)
             if is_ocean {
-                ui.add_space(6.0);
+                ui.add_space(2.0);
                 theme::section_card(
                     ui,
                     Some(DomainAccent::Ocean),
@@ -3302,7 +3288,7 @@ pub fn show_spherical_hover_panel(
                     |ui| {
                         egui::Grid::new("hover_ocean_grid")
                             .num_columns(2)
-                            .spacing([12.0, 4.0])
+                            .spacing([8.0, 2.0])
                             .show(ui, |ui| {
                                 if let Some(curr) =
                                     vector_at(&circulation_surface_ocean_current_m_s_field_id())
@@ -3681,21 +3667,12 @@ pub fn show_spherical_controls(
                     }
                 });
 
-            ui.add_space(4.0);
-            theme::tinted_card(ui, |ui| {
-                let p = theme::palette(ui);
-                ui.label(
-                    egui::RichText::new("显示图层")
-                        .size(11.5)
-                        .strong()
-                        .color(theme::rgb(p.ink_secondary)),
-                );
-
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
                 let mut fill_visible = state.field_state().fill_visible();
                 if ui.checkbox(&mut fill_visible, "显示填色").changed() {
                     actions.push(SphericalCanvasAction::SetFillVisible(fill_visible));
                 }
-
                 let mut overlay_visible = state.field_state().overlay_visible();
                 if ui
                     .add_enabled(
@@ -3706,13 +3683,6 @@ pub fn show_spherical_controls(
                 {
                     actions.push(SphericalCanvasAction::SetOverlayVisible(overlay_visible));
                 }
-
-                let mut diagnostics_enabled = state.field_state().diagnostics_enabled();
-                if ui.checkbox(&mut diagnostics_enabled, "显示诊断").changed() {
-                    actions.push(SphericalCanvasAction::SetDiagnosticsEnabled(
-                        diagnostics_enabled,
-                    ));
-                }
             });
         },
     );
@@ -3721,7 +3691,7 @@ pub fn show_spherical_controls(
         control.field() == selected_overlay && control.kind() == SphericalOverlayControlKind::Vector
     });
     if vector_active {
-        ui.add_space(6.0);
+        ui.add_space(4.0);
         theme::section_card(
             ui,
             Some(DomainAccent::Wind),

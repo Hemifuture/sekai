@@ -175,15 +175,58 @@ impl FieldDocument for AtlasFieldDocument {
 pub(super) fn show_summary(ui: &mut egui::Ui, document: &AtlasFieldDocument) {
     let snapshot = document.snapshot();
     let params = snapshot.fine_terrain().coarse_terrain().params();
-    crate::ui::theme::tinted_card(ui, |ui| {
-        ui.strong(text::ATLAS_SUMMARY_LABEL);
-        ui.label(text::atlas_source_cells(
-            params.seed,
-            document.surface().cells().len(),
-            params.cells,
-        ));
-    });
-    ui.add_space(4.0);
+    let p = crate::ui::theme::palette(ui);
+    let label_col = |ui: &mut egui::Ui, s: &str| {
+        ui.label(
+            egui::RichText::new(s)
+                .size(11.0)
+                .color(crate::ui::theme::rgb(p.ink_secondary)),
+        );
+    };
+    egui::Grid::new("atlas_world_summary_grid")
+        .num_columns(2)
+        .spacing([10.0, 2.5])
+        .show(ui, |ui| {
+            label_col(ui, "已发布种子");
+            ui.label(
+                egui::RichText::new(params.seed.to_string())
+                    .monospace()
+                    .size(11.5),
+            );
+            ui.end_row();
+            label_col(ui, "格元数量");
+            ui.label(
+                egui::RichText::new(format!(
+                    "{}（请求 {}）",
+                    document.surface().cells().len(),
+                    params.cells
+                ))
+                .monospace()
+                .size(11.5),
+            );
+            ui.end_row();
+            label_col(ui, "气候求解");
+            ui.label(
+                egui::RichText::new(text::atlas_climate_quality_label(
+                    document.quality_profile(),
+                    document.climate_face_resolution(),
+                ))
+                .size(11.0),
+            );
+            ui.end_row();
+            label_col(ui, "河段 / 湖泊");
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} / {}",
+                    snapshot.rivers().len(),
+                    snapshot.lakes().len()
+                ))
+                .monospace()
+                .size(11.5),
+            );
+            ui.end_row();
+        });
+    ui.add_space(2.0);
     ui.collapsing(text::ATLAS_SOURCE_DETAILS_LABEL, |ui| {
         ui.label(text::atlas_source_version(
             civ_atlas_terrain::UPSTREAM_PACKAGE_VERSION,
@@ -213,7 +256,6 @@ pub(super) fn show_summary(ui: &mut egui::Ui, document: &AtlasFieldDocument) {
             ui.label(text::atlas_current_flow_range(min, max));
         }
         ui.weak(text::ATLAS_HYDROLOGY_HINT);
-        ui.weak(text::ATLAS_PERFORMANCE_HINT);
     });
     ui.collapsing(text::ATLAS_MONTHLY_RUNOFF_LABEL, |ui| {
         let id = ui.make_persistent_id("atlas_budget_month");
@@ -252,7 +294,6 @@ pub(super) fn show_author_controls(
     inputs: &mut super::authoring::AuthorInputs,
 ) -> bool {
     let mut focused = false;
-    ui.weak(text::ATLAS_PERFORMANCE_HINT);
     ui.horizontal(|ui| {
         ui.label(text::ATLAS_INTEGER_LABELS[0]);
         focused |= ui
@@ -280,7 +321,9 @@ pub(super) fn show_author_controls(
                     text::atlas_climate_quality_label(profile, requested_face_resolution(profile)),
                 );
             }
-        });
+        })
+        .response
+        .on_hover_text(text::ATLAS_PERFORMANCE_HINT);
     ui.collapsing(text::ATLAS_AUTHOR_DETAILS_LABEL, |ui| {
         ui.weak(text::ATLAS_AUTHOR_HINT);
         let p = &mut inputs.atlas_shape;

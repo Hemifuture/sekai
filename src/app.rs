@@ -2787,9 +2787,9 @@ impl TemplateApp {
             egui::SidePanel::right("spherical_hover_panel")
                 .frame(crate::ui::theme::side_panel_frame(p))
                 .resizable(true)
-                .default_width(288.0)
-                .min_width(235.0)
-                .max_width(420.0)
+                .default_width(256.0)
+                .min_width(220.0)
+                .max_width(380.0)
                 .show(ctx, |ui| {
                     self.spherical_presentation.read_resource(|current| {
                         if let Some(presentation) = current.as_ref() {
@@ -3019,12 +3019,10 @@ impl eframe::App for TemplateApp {
                 .as_ref()
                 .map(|presentation| presentation.globe().cell_count())
         });
-        let active_pipeline = self.authoring.draft().world_pipeline;
-        let (pipeline_badge, pipeline_accent) = match active_pipeline {
-            WorldPipeline::CivAtlas => ("Civ Atlas", crate::ui::theme::DomainAccent::Terrain),
-            WorldPipeline::Formation => ("P5 形成链", crate::ui::theme::DomainAccent::Climate),
-            WorldPipeline::LegacyFoundation => ("基础链", crate::ui::theme::DomainAccent::Hydro),
-        };
+        let detail_rebuilding = self
+            .amplified_detail
+            .as_ref()
+            .is_some_and(|engine| engine.sent_serial != engine.answered_serial);
 
         let mut spherical_actions = Vec::new();
         let show_world_tab = self.show_left_panel && self.sidebar_tab == StudioSidebarTab::World;
@@ -3033,15 +3031,14 @@ impl eframe::App for TemplateApp {
             .frame(crate::ui::theme::top_bar_frame(p))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
+                    ui.spacing_mut().item_spacing.x = 7.0;
                     crate::ui::theme::paint_brand_mark(ui);
                     ui.label(
                         egui::RichText::new("Sekai")
                             .strong()
-                            .size(16.0)
+                            .size(14.0)
                             .color(crate::ui::theme::rgb(p.ink_primary)),
                     );
-                    crate::ui::theme::status_pill(ui, pipeline_badge, pipeline_accent);
                     ui.separator();
                     #[cfg(not(target_arch = "wasm32"))]
                     {
@@ -3052,14 +3049,38 @@ impl eframe::App for TemplateApp {
                         let _ = self.show_pending_world_build_status(ui);
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        egui::widgets::global_theme_preference_buttons(ui);
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        let is_dark = ctx.style().visuals.dark_mode;
+                        crate::ui::theme::segmented_group(ui, |ui| {
+                            if crate::ui::theme::segmented_tab(
+                                ui,
+                                is_dark,
+                                "深色",
+                                crate::ui::theme::DomainAccent::Primary,
+                                None,
+                            )
+                            .clicked()
+                            {
+                                ctx.set_theme(egui::ThemePreference::Dark);
+                            }
+                            if crate::ui::theme::segmented_tab(
+                                ui,
+                                !is_dark,
+                                "浅色",
+                                crate::ui::theme::DomainAccent::Primary,
+                                None,
+                            )
+                            .clicked()
+                            {
+                                ctx.set_theme(egui::ThemePreference::Light);
+                            }
+                        });
                         ui.separator();
                         if has_published_world
                             && crate::ui::theme::soft_pill(
                                 ui,
                                 self.spherical_canvas_state.show_hover_panel(),
-                                "右侧检视",
+                                "检视栏",
                                 crate::ui::theme::DomainAccent::Ok,
                             )
                             .clicked()
@@ -3071,7 +3092,7 @@ impl eframe::App for TemplateApp {
                         if crate::ui::theme::soft_pill(
                             ui,
                             self.show_left_panel,
-                            "左侧工坊",
+                            "参数栏",
                             crate::ui::theme::DomainAccent::Primary,
                         )
                         .clicked()
@@ -3089,7 +3110,7 @@ impl eframe::App for TemplateApp {
                                         stats.sample_count()
                                     ))
                                     .monospace()
-                                    .size(11.5),
+                                    .size(11.0),
                                 );
                             } else {
                                 ui.label("10s update sampling…");
@@ -3108,7 +3129,7 @@ impl eframe::App for TemplateApp {
                     } else {
                         crate::ui::theme::DomainAccent::Warn
                     };
-                    crate::ui::theme::paint_dot(ui, dot_accent.color(p), 3.5);
+                    crate::ui::theme::paint_dot(ui, dot_accent.color(p), 3.0);
                     ui.label(
                         egui::RichText::new(match self.active_runtime_graph {
                             Some(AppRuntimeGraph::CivAtlas) => {
@@ -3122,9 +3143,17 @@ impl eframe::App for TemplateApp {
                             }
                             None => crate::ui::field::localization::UNPUBLISHED_WORLD_LABEL,
                         })
-                        .size(11.5)
+                        .size(11.0)
                         .color(crate::ui::theme::rgb(p.ink_secondary)),
                     );
+                    if detail_rebuilding {
+                        ui.separator();
+                        ui.label(
+                            egui::RichText::new("细节重建中…")
+                                .size(11.0)
+                                .color(crate::ui::theme::DomainAccent::Primary.color(p)),
+                        );
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         egui::warn_if_debug_build(ui);
                         if let Some(cells) = published_cell_count {
@@ -3135,7 +3164,7 @@ impl eframe::App for TemplateApp {
                             ui.label(
                                 egui::RichText::new(format!("{cells} 单元 · {mode_text}"))
                                     .monospace()
-                                    .size(11.5)
+                                    .size(11.0)
                                     .color(crate::ui::theme::rgb(p.ink_muted)),
                             );
                         }
@@ -3160,9 +3189,9 @@ impl eframe::App for TemplateApp {
             egui::SidePanel::left("control_panel")
                 .frame(crate::ui::theme::side_panel_frame(p))
                 .resizable(true)
-                .default_width(336.0)
-                .min_width(280.0)
-                .max_width(480.0)
+                .default_width(284.0)
+                .min_width(248.0)
+                .max_width(420.0)
                 .show(ctx, |ui| {
                     // Studio sidebar segmented tab switcher.
                     crate::ui::theme::segmented_group(ui, |ui| {
@@ -3200,7 +3229,7 @@ impl eframe::App for TemplateApp {
                             self.sidebar_tab = StudioSidebarTab::Inspect;
                         }
                     });
-                    ui.add_space(8.0);
+                    ui.add_space(5.0);
 
                     egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
@@ -3217,7 +3246,7 @@ impl eframe::App for TemplateApp {
                                     crate::ui::theme::section_card(
                                         ui,
                                         Some(crate::ui::theme::DomainAccent::Primary),
-                                        Some("生成引擎与参数"),
+                                        Some("世界参数"),
                                         |ui| {
                                             egui::ComboBox::from_label(
                                                 crate::ui::field::localization::TERRAIN_SOURCE_LABEL,
@@ -3662,65 +3691,55 @@ impl eframe::App for TemplateApp {
 
                                     // Variable status rows follow the numeric editors so their
                                     // auto IDs and pending text survive status changes.
-                                    ui.add_space(8.0);
-                                    crate::ui::theme::section_card(
-                                        ui,
-                                        Some(crate::ui::theme::DomainAccent::Hydro),
-                                        Some("项目与偏好"),
-                                        |ui| {
-                                            #[cfg(not(target_arch = "wasm32"))]
+                                    #[cfg(not(target_arch = "wasm32"))]
+                                    {
+                                        ui.add_space(5.0);
+                                        crate::ui::theme::tinted_card(ui, |ui| {
                                             self.show_project_status(ui, ctx);
-                                            ui.add_space(4.0);
-                                            ui.checkbox(
-                                                &mut self.reduce_loading_motion,
-                                                "减少加载位移动效",
-                                            );
-                                        },
-                                    );
+                                        });
+                                    }
 
                                     self.spherical_presentation.read_resource(|current| {
                                         let Some(presentation) = current.as_ref() else {
                                             return;
                                         };
-                                        ui.add_space(8.0);
+                                        ui.add_space(5.0);
                                         crate::ui::theme::section_card(
                                             ui,
                                             Some(crate::ui::theme::DomainAccent::Terrain),
-                                            Some("已发布世界概览"),
+                                            Some("已发布世界"),
                                             |ui| {
-                                                ui.label(
-                                                    egui::RichText::new(
-                                                        match presentation
-                                                            .document()
-                                                            .quality_profile()
-                                                        {
-                                                            Some(profile) => format!(
-                                                                "{} 个球面单元｜{}｜单位球呈现",
-                                                                presentation.globe().cell_count(),
-                                                                if let Some(atlas) =
-                                                                    presentation.document().atlas()
-                                                                {
-                                                                    crate::ui::field::localization::atlas_climate_quality_label(
-                                                                        profile,
-                                                                        atlas.climate_face_resolution(),
-                                                                    )
-                                                                } else {
+                                                if presentation.document().atlas().is_none() {
+                                                    ui.label(
+                                                        egui::RichText::new(
+                                                            match presentation
+                                                                .document()
+                                                                .quality_profile()
+                                                            {
+                                                                Some(profile) => format!(
+                                                                    "{} 个球面单元｜{}",
+                                                                    presentation
+                                                                        .globe()
+                                                                        .cell_count(),
                                                                     quality_tier_short_label(
                                                                         profile,
-                                                                    )
-                                                                    .to_owned()
-                                                                },
-                                                            ),
-                                                            None => format!(
-                                                                "{} 个球面单元｜单位球呈现",
-                                                                presentation.globe().cell_count()
-                                                            ),
-                                                        },
-                                                    )
-                                                    .size(12.0)
-                                                    .color(crate::ui::theme::rgb(p.ink_secondary)),
-                                                );
-                                                ui.add_space(4.0);
+                                                                    ),
+                                                                ),
+                                                                None => format!(
+                                                                    "{} 个球面单元",
+                                                                    presentation
+                                                                        .globe()
+                                                                        .cell_count()
+                                                                ),
+                                                            },
+                                                        )
+                                                        .size(11.5)
+                                                        .color(crate::ui::theme::rgb(
+                                                            p.ink_secondary,
+                                                        )),
+                                                    );
+                                                    ui.add_space(2.0);
+                                                }
                                                 show_spherical_area_summary(
                                                     ui,
                                                     presentation.document(),
@@ -3750,20 +3769,6 @@ impl eframe::App for TemplateApp {
                                                 );
                                             }
                                         }
-                                        ui.add_space(8.0);
-                                        crate::ui::theme::section_card(
-                                            ui,
-                                            Some(crate::ui::theme::DomainAccent::Climate),
-                                            Some("多选半透明叠加"),
-                                            |ui| {
-                                                crate::ui::spherical::show_composite_overlay_picker(
-                                                    ui,
-                                                    presentation,
-                                                    &self.spherical_canvas_state,
-                                                    &mut spherical_actions,
-                                                );
-                                            },
-                                        );
                                     });
                                 }
                                 StudioSidebarTab::Inspect => {
@@ -3823,7 +3828,7 @@ impl eframe::App for TemplateApp {
                                                 );
                                             }
                                         }
-                                        ui.add_space(8.0);
+                                        ui.add_space(5.0);
                                         self.site_climatology.show(
                                             ui,
                                             presentation.document(),
@@ -3833,24 +3838,6 @@ impl eframe::App for TemplateApp {
                                         );
                                     });
                                 }
-                            }
-                            // A pending detail rebuild is visible state, not a
-                            // mystery: under heavy load (a world rebuild solving on
-                            // this process's cores, or another program saturating
-                            // the machine) a rebuild can take seconds, and the
-                            // stale mesh on screen looks like giant primitives at
-                            // deep zoom until the swap lands.
-                            if self
-                                .amplified_detail
-                                .as_ref()
-                                .is_some_and(|engine| engine.sent_serial != engine.answered_serial)
-                            {
-                                ui.add_space(6.0);
-                                crate::ui::theme::status_pill(
-                                    ui,
-                                    "细节重建中…",
-                                    crate::ui::theme::DomainAccent::Primary,
-                                );
                             }
                         });
                 });

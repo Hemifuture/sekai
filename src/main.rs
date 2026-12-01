@@ -2,7 +2,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")] // hide console window on Windows in release
 
 #[cfg(not(target_arch = "wasm32"))]
-const DEFAULT_NATIVE_VIEWPORT_INNER_SIZE: [f32; 2] = [1600.0, 900.0];
+const DEFAULT_NATIVE_VIEWPORT_INNER_SIZE: [f32; 2] = [1760.0, 990.0];
+#[cfg(not(target_arch = "wasm32"))]
+const MIN_NATIVE_VIEWPORT_INNER_SIZE: [f32; 2] = [1280.0, 720.0];
 #[cfg(not(target_arch = "wasm32"))]
 const ACCEPTANCE_NATIVE_VIEWPORT_INNER_SIZE: [f32; 2] = [1280.0, 720.0];
 
@@ -61,7 +63,7 @@ fn main() -> eframe::Result {
             frame_stats.as_deref(),
             frame_stats_viewport.as_deref(),
         ))
-        .with_min_inner_size([800.0, 600.0])
+        .with_min_inner_size(MIN_NATIVE_VIEWPORT_INNER_SIZE)
         .with_icon(
             // NOTE: Adding an icon is optional
             eframe::icon_data::from_png_bytes(&include_bytes!("../assets/icon-256.png")[..])
@@ -155,21 +157,24 @@ fn main() {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
-    use super::{native_viewport_app_id, native_viewport_decorated, native_viewport_inner_size};
+    use super::{
+        native_viewport_app_id, native_viewport_decorated, native_viewport_inner_size,
+        ACCEPTANCE_NATIVE_VIEWPORT_INNER_SIZE, DEFAULT_NATIVE_VIEWPORT_INNER_SIZE,
+    };
 
     #[test]
     fn acceptance_viewport_is_only_enabled_with_the_frame_sampler() {
         assert_eq!(
             native_viewport_inner_size(Some("1"), Some("1280x720")),
-            [1280.0, 720.0]
+            ACCEPTANCE_NATIVE_VIEWPORT_INNER_SIZE
         );
         assert_eq!(
             native_viewport_inner_size(None, Some("1280x720")),
-            [1600.0, 900.0]
+            DEFAULT_NATIVE_VIEWPORT_INNER_SIZE
         );
         assert_eq!(
             native_viewport_inner_size(Some("0"), Some("1280x720")),
-            [1600.0, 900.0]
+            DEFAULT_NATIVE_VIEWPORT_INNER_SIZE
         );
         assert!(!native_viewport_decorated(Some("1"), Some("1280x720")));
         assert!(native_viewport_decorated(None, Some("1280x720")));
@@ -182,15 +187,21 @@ mod tests {
 
     #[test]
     fn default_and_malformed_acceptance_viewports_preserve_the_product_default() {
-        assert_eq!(native_viewport_inner_size(None, None), [1600.0, 900.0]);
-        assert_eq!(native_viewport_inner_size(Some("1"), None), [1600.0, 900.0]);
+        assert_eq!(
+            native_viewport_inner_size(None, None),
+            DEFAULT_NATIVE_VIEWPORT_INNER_SIZE
+        );
+        assert_eq!(
+            native_viewport_inner_size(Some("1"), None),
+            DEFAULT_NATIVE_VIEWPORT_INNER_SIZE
+        );
         assert_eq!(
             native_viewport_inner_size(Some("1"), Some("1280X720")),
-            [1600.0, 900.0]
+            DEFAULT_NATIVE_VIEWPORT_INNER_SIZE
         );
         assert_eq!(
             native_viewport_inner_size(Some("1"), Some("1920x1080")),
-            [1600.0, 900.0]
+            DEFAULT_NATIVE_VIEWPORT_INNER_SIZE
         );
     }
 }

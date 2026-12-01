@@ -49,9 +49,6 @@ pub(crate) const ATLAS_DISPLAY_LOD_HINT: &str =
 pub(crate) fn atlas_source_version(package: &str, revision: &str) -> String {
     format!("上游 {package} · {revision}")
 }
-pub(crate) fn atlas_source_cells(seed: u32, actual: usize, requested: usize) -> String {
-    format!("已发布种子 {seed}；来源格数 {actual}（请求 {requested}）")
-}
 pub(crate) fn atlas_source_scales(
     scale: u8,
     source_m: f64,

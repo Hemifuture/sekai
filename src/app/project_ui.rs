@@ -711,6 +711,8 @@ impl TemplateApp {
                 actions.push(ProjectAction::Redo);
                 ui.close_menu();
             }
+            ui.separator();
+            ui.checkbox(&mut self.reduce_loading_motion, "减少加载位移动效");
         });
     }
 
@@ -894,6 +896,7 @@ impl TemplateApp {
     /// Displays recipe save identity and the published map source independently.
     pub(super) fn show_project_status(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let p = crate::ui::theme::palette(ui);
+        ui.spacing_mut().item_spacing.y = 2.0;
         ui.label(
             egui::RichText::new(
                 self.project_ui
@@ -903,7 +906,7 @@ impl TemplateApp {
                     .unwrap_or_else(|| "未命名项目".into()),
             )
             .strong()
-            .size(12.5)
+            .size(11.5)
             .color(crate::ui::theme::rgb(p.ink_primary)),
         );
         let (save_text, save_accent) = if self.input_edit.is_some() {
@@ -920,10 +923,10 @@ impl TemplateApp {
             )
         };
         ui.horizontal(|ui| {
-            crate::ui::theme::paint_dot(ui, save_accent.color(p), 3.2);
+            crate::ui::theme::paint_dot(ui, save_accent.color(p), 2.5);
             ui.label(
                 egui::RichText::new(save_text)
-                    .size(12.0)
+                    .size(11.0)
                     .color(crate::ui::theme::rgb(p.ink_secondary)),
             );
         });
@@ -941,10 +944,10 @@ impl TemplateApp {
                 ("地图对应当前已提交配方", crate::ui::theme::DomainAccent::Ok)
             };
             ui.horizontal(|ui| {
-                crate::ui::theme::paint_dot(ui, map_accent.color(p), 3.2);
+                crate::ui::theme::paint_dot(ui, map_accent.color(p), 2.5);
                 ui.label(
                     egui::RichText::new(map_text)
-                        .size(12.0)
+                        .size(11.0)
                         .color(crate::ui::theme::rgb(p.ink_secondary)),
                 );
             });
