@@ -1894,7 +1894,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             vector.overlay_palette().unwrap(),
-            built_in_palette(PaletteId::Sequential)
+            built_in_palette(PaletteId::VectorFlow)
         );
     }
 

@@ -28,6 +28,9 @@ pub fn compatible_palettes(hint: FieldPaletteHint) -> &'static [PaletteId] {
     match hint {
         FieldPaletteHint::Sequential => &[PaletteId::Sequential],
         FieldPaletteHint::Diverging => &[PaletteId::Diverging],
+        FieldPaletteHint::Temperature => &[PaletteId::Temperature, PaletteId::Diverging],
+        FieldPaletteHint::Precipitation => &[PaletteId::Precipitation, PaletteId::Sequential],
+        FieldPaletteHint::Anomaly => &[PaletteId::Anomaly, PaletteId::Diverging],
         FieldPaletteHint::Hypsometric => &[PaletteId::Hypsometric],
         FieldPaletteHint::Categorical => &[PaletteId::Categorical],
         FieldPaletteHint::LandOcean => &[PaletteId::LandOcean],

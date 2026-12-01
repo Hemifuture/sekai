@@ -44,6 +44,8 @@ struct OverlayOutput {
     // Projected shaft length in pixels, so dashes keep a fixed pixel
     // period whatever the zoom.
     @location(4) @interpolate(flat) shaft_pixels: f32,
+    // Signed cross-stroke coordinate in [-1, 1] for crisp vector halo outlines.
+    @location(5) cross_arrow: f32,
 }
 
 @group(0) @binding(0)
@@ -183,6 +185,7 @@ fn clipped_overlay(color: vec4<f32>, kind: u32) -> OverlayOutput {
     output.kind = kind;
     output.local_ndc = vec2<f32>(0.0);
     output.shaft_pixels = 0.0;
+    output.cross_arrow = 0.0;
     return output;
 }
 
@@ -220,7 +223,7 @@ fn expanded_overlay_vertex(
     kind: u32,
     vertex: u32,
 ) -> OverlayOutput {
-    if vertex >= 6u && kind == 0u {
+    if vertex >= 6u && kind != 1u {
         return clipped_overlay(color, kind);
     }
     let start_ndc = start.xy / start.w;
@@ -238,13 +241,15 @@ fn expanded_overlay_vertex(
     output.kind = kind;
     if vertex < 6u {
         let along = quad_along(vertex);
+        let side = quad_side(vertex);
         let center = mix(start_ndc, end_ndc, along);
-        let ndc = center + perpendicular_ndc * quad_side(vertex);
+        let ndc = center + perpendicular_ndc * side;
         let clip = mix(start, end, along);
         output.position = vec4<f32>(ndc * clip.w, clip.z, clip.w);
         output.along_arrow = along;
         output.local_ndc = ndc;
         output.shaft_pixels = pixel_length;
+        output.cross_arrow = side;
         return output;
     }
     let head_pixels = clamp(
@@ -257,15 +262,17 @@ fn expanded_overlay_vertex(
         arm_sign = 1.0;
     }
     let local = (vertex - 6u) % 6u;
+    let side = quad_side(local);
     let arm_pixels = normalize(-direction_pixels + perpendicular_pixels * (arm_sign * VECTOR_HEAD_HALF_ANGLE_TAN));
     let arm_perpendicular_pixels = vec2<f32>(-arm_pixels.y, arm_pixels.x);
     let arm_end_ndc = end_ndc + arm_pixels * head_pixels * 2.0 / frame.viewport_pixels;
     let arm_perpendicular_ndc = arm_perpendicular_pixels * width / frame.viewport_pixels;
-    let ndc = mix(end_ndc, arm_end_ndc, quad_along(local)) + arm_perpendicular_ndc * quad_side(local);
+    let ndc = mix(end_ndc, arm_end_ndc, quad_along(local)) + arm_perpendicular_ndc * side;
     output.position = vec4<f32>(ndc * end.w, end.z, end.w);
     output.along_arrow = -1.0;
     output.local_ndc = ndc;
     output.shaft_pixels = pixel_length;
+    output.cross_arrow = side;
     return output;
 }
 
@@ -418,7 +425,7 @@ fn fs_river(input: OverlayOutput) -> @location(0) vec4<f32> {
 
 @fragment
 fn fs_overlay(input: OverlayOutput) -> @location(0) vec4<f32> {
-    if frame.overlay_visible == 0u {
+    if input.kind != 2u && frame.overlay_visible == 0u {
         discard;
     }
     if frame.globe_silhouette_clip != 0u {
@@ -431,8 +438,18 @@ fn fs_overlay(input: OverlayOutput) -> @location(0) vec4<f32> {
             discard;
         }
     }
-    if input.kind == 0u || input.along_arrow < 0.0 {
+    if input.kind == 0u || input.kind == 2u {
         return input.color;
+    }
+    // High-contrast dark ink halo around vector glyph shafts and chevrons so
+    // wind, monsoon, and ocean-current arrows stay legible on both light and dark fills.
+    let outlined = select(
+        input.color,
+        vec4<f32>(0.025, 0.035, 0.055, 0.92),
+        abs(input.cross_arrow) > 0.60,
+    );
+    if input.along_arrow < 0.0 {
+        return outlined;
     }
     // Dashes drift along the shaft with the animation phase so the flow
     // direction reads without any brightness pulse.
@@ -441,5 +458,5 @@ fn fs_overlay(input: OverlayOutput) -> @location(0) vec4<f32> {
     if cycle > VECTOR_DASH_FILL {
         discard;
     }
-    return input.color;
+    return outlined;
 }

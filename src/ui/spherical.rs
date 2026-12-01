@@ -1201,7 +1201,7 @@ pub fn interact_spherical_canvas(
     state: &mut SphericalCanvasState,
 ) -> SphericalCanvasOutput {
     let mut actions = Vec::new();
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         for (mode, label) in [
             (SphericalViewMode::Map, "二维地图"),
             (SphericalViewMode::Globe, "三维球体"),
@@ -1213,7 +1213,9 @@ pub fn interact_spherical_canvas(
                 actions.push(SphericalCanvasAction::SetViewMode(mode));
             }
         }
+        show_quick_overlay_bar(ui, presentation, state, &mut actions);
     });
+    show_quick_submode_bar(ui, presentation, state, &mut actions);
     let desired_size = ui.available_size();
     let (rect, response) = ui.allocate_exact_size(desired_size, egui::Sense::click_and_drag());
     let canvas_size = [f64::from(rect.width()), f64::from(rect.height())];
@@ -1324,6 +1326,563 @@ pub fn queue_spherical_canvas_callback(
         .add(eframe::egui_wgpu::Callback::new_paint_callback(
             rect, callback,
         ));
+}
+
+fn push_quick_view(
+    actions: &mut Vec<SphericalCanvasAction>,
+    fill: FieldId,
+    overlay: Option<FieldId>,
+) {
+    actions.push(SphericalCanvasAction::SelectFill(fill));
+    actions.push(SphericalCanvasAction::SetFillVisible(true));
+    actions.push(SphericalCanvasAction::SelectOverlay(overlay.clone()));
+    actions.push(SphericalCanvasAction::SetOverlayVisible(overlay.is_some()));
+}
+
+fn show_quick_overlay_bar(
+    ui: &mut egui::Ui,
+    presentation: &PublishedSphericalPresentation,
+    state: &SphericalCanvasState,
+    actions: &mut Vec<SphericalCanvasAction>,
+) {
+    use crate::world::natural::*;
+    let Ok(catalog) = presentation.document().catalog_for_ui() else {
+        return;
+    };
+    let has = |id: &FieldId| catalog.get(id).and_then(|e| e.view()).is_some();
+    let elev_id = surface_elevation_m_field_id();
+    let biome_id = potential_biome_field_id();
+    let temp_mean = circulation_mean_air_temperature_c_field_id();
+    let temp_jan = circulation_january_air_temperature_c_field_id();
+    let temp_jul = circulation_july_air_temperature_c_field_id();
+    let temp_amp = circulation_temperature_seasonality_c_field_id();
+    let rain_ann = circulation_annual_precipitation_mm_field_id();
+    let rain_jan = circulation_january_precipitation_mm_field_id();
+    let rain_jul = circulation_july_precipitation_mm_field_id();
+    let rain_oro = circulation_annual_orographic_precipitation_mm_field_id();
+    let monsoon_id = circulation_monsoon_reversal_m_s_field_id();
+    let wind_jul = circulation_july_wind_m_s_field_id();
+    let sst_anom = circulation_sst_zonal_anomaly_c_field_id();
+    let ssh_anom = circulation_sea_surface_height_anomaly_m_field_id();
+    let ocean_curr = circulation_surface_ocean_current_m_s_field_id();
+
+    let cur_fill = state.field_state().fill_field();
+    let is_temp = matches!(cur_fill, Some(f) if *f == temp_mean || *f == temp_jan || *f == temp_jul || *f == temp_amp);
+    let is_rain = matches!(cur_fill, Some(f) if *f == rain_ann || *f == rain_jan || *f == rain_jul || *f == rain_oro);
+    let is_monsoon = cur_fill == Some(&monsoon_id);
+    let is_ocean = matches!(cur_fill, Some(f) if *f == sst_anom || *f == ssh_anom);
+
+    ui.separator();
+    if has(&elev_id)
+        && ui
+            .selectable_label(cur_fill == Some(&elev_id), "高程地形")
+            .clicked()
+    {
+        push_quick_view(actions, elev_id, None);
+    }
+    if has(&biome_id)
+        && ui
+            .selectable_label(cur_fill == Some(&biome_id), "植被带")
+            .clicked()
+    {
+        push_quick_view(actions, biome_id, None);
+    }
+    if has(&temp_mean) && ui.selectable_label(is_temp, "气温").clicked() && !is_temp {
+        push_quick_view(actions, temp_mean, None);
+    }
+    if has(&rain_ann) && ui.selectable_label(is_rain, "降水").clicked() && !is_rain {
+        push_quick_view(actions, rain_ann, None);
+    }
+    if has(&monsoon_id)
+        && has(&wind_jul)
+        && ui.selectable_label(is_monsoon, "季风与风场").clicked()
+        && !is_monsoon
+    {
+        push_quick_view(actions, monsoon_id, Some(wind_jul));
+    }
+    if has(&sst_anom)
+        && has(&ocean_curr)
+        && ui.selectable_label(is_ocean, "洋流与海温").clicked()
+        && !is_ocean
+    {
+        push_quick_view(actions, sst_anom, Some(ocean_curr));
+    }
+}
+
+fn show_quick_submode_bar(
+    ui: &mut egui::Ui,
+    presentation: &PublishedSphericalPresentation,
+    state: &SphericalCanvasState,
+    actions: &mut Vec<SphericalCanvasAction>,
+) {
+    use crate::world::natural::*;
+    let Ok(catalog) = presentation.document().catalog_for_ui() else {
+        return;
+    };
+    let has = |id: &FieldId| catalog.get(id).and_then(|e| e.view()).is_some();
+    let cur_fill = state.field_state().fill_field();
+    let cur_overlay = state.field_state().overlay_field();
+
+    let temp_mean = circulation_mean_air_temperature_c_field_id();
+    let temp_jan = circulation_january_air_temperature_c_field_id();
+    let temp_jul = circulation_july_air_temperature_c_field_id();
+    let temp_amp = circulation_temperature_seasonality_c_field_id();
+    let rain_ann = circulation_annual_precipitation_mm_field_id();
+    let rain_jan = circulation_january_precipitation_mm_field_id();
+    let rain_jul = circulation_july_precipitation_mm_field_id();
+    let rain_oro = circulation_annual_orographic_precipitation_mm_field_id();
+    let monsoon_id = circulation_monsoon_reversal_m_s_field_id();
+    let wind_ann = circulation_prevailing_wind_m_s_field_id();
+    let wind_jan = circulation_january_wind_m_s_field_id();
+    let wind_jul = circulation_july_wind_m_s_field_id();
+    let sst_anom = circulation_sst_zonal_anomaly_c_field_id();
+    let ssh_anom = circulation_sea_surface_height_anomaly_m_field_id();
+    let ocean_curr = circulation_surface_ocean_current_m_s_field_id();
+
+    let is_temp = matches!(cur_fill, Some(f) if *f == temp_mean || *f == temp_jan || *f == temp_jul || *f == temp_amp);
+    let is_rain = matches!(cur_fill, Some(f) if *f == rain_ann || *f == rain_jan || *f == rain_jul || *f == rain_oro);
+    let is_monsoon = cur_fill == Some(&monsoon_id);
+    let is_ocean = matches!(cur_fill, Some(f) if *f == sst_anom || *f == ssh_anom);
+
+    if !(is_temp || is_rain || is_monsoon || is_ocean) {
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        if is_temp {
+            ui.weak("气温视图:");
+            for (field, label) in [
+                (&temp_mean, "年均"),
+                (&temp_jan, "1月（北冬）"),
+                (&temp_jul, "7月（北夏）"),
+                (&temp_amp, "年较差（大陆性）"),
+            ] {
+                if has(field)
+                    && ui
+                        .selectable_label(cur_fill == Some(field), label)
+                        .clicked()
+                {
+                    actions.push(SphericalCanvasAction::SelectFill(field.clone()));
+                    if cur_overlay.is_some() {
+                        let matching_wind = if *field == temp_jan {
+                            &wind_jan
+                        } else if *field == temp_jul {
+                            &wind_jul
+                        } else {
+                            &wind_ann
+                        };
+                        if has(matching_wind) {
+                            actions.push(SphericalCanvasAction::SelectOverlay(Some(
+                                matching_wind.clone(),
+                            )));
+                        }
+                    }
+                }
+            }
+            ui.separator();
+            let matching_wind = if cur_fill == Some(&temp_jan) {
+                &wind_jan
+            } else if cur_fill == Some(&temp_jul) {
+                &wind_jul
+            } else {
+                &wind_ann
+            };
+            let wind_on = cur_overlay.is_some() && state.field_state().overlay_visible();
+            if has(matching_wind) && ui.selectable_label(wind_on, "叠加风场").clicked() {
+                if wind_on {
+                    actions.push(SphericalCanvasAction::SelectOverlay(None));
+                } else {
+                    actions.push(SphericalCanvasAction::SelectOverlay(Some(
+                        matching_wind.clone(),
+                    )));
+                    actions.push(SphericalCanvasAction::SetOverlayVisible(true));
+                }
+            }
+        } else if is_rain {
+            ui.weak("降水视图:");
+            for (field, label) in [
+                (&rain_ann, "年总"),
+                (&rain_jan, "1月（北冬）"),
+                (&rain_jul, "7月（北夏）"),
+                (&rain_oro, "年地形雨"),
+            ] {
+                if has(field)
+                    && ui
+                        .selectable_label(cur_fill == Some(field), label)
+                        .clicked()
+                {
+                    actions.push(SphericalCanvasAction::SelectFill(field.clone()));
+                    if cur_overlay.is_some() {
+                        let matching_wind = if *field == rain_jan {
+                            &wind_jan
+                        } else if *field == rain_jul {
+                            &wind_jul
+                        } else {
+                            &wind_ann
+                        };
+                        if has(matching_wind) {
+                            actions.push(SphericalCanvasAction::SelectOverlay(Some(
+                                matching_wind.clone(),
+                            )));
+                        }
+                    }
+                }
+            }
+            ui.separator();
+            let matching_wind = if cur_fill == Some(&rain_jan) {
+                &wind_jan
+            } else if cur_fill == Some(&rain_jul) {
+                &wind_jul
+            } else {
+                &wind_ann
+            };
+            let wind_on = cur_overlay.is_some() && state.field_state().overlay_visible();
+            if has(matching_wind) && ui.selectable_label(wind_on, "叠加风场").clicked() {
+                if wind_on {
+                    actions.push(SphericalCanvasAction::SelectOverlay(None));
+                } else {
+                    actions.push(SphericalCanvasAction::SelectOverlay(Some(
+                        matching_wind.clone(),
+                    )));
+                    actions.push(SphericalCanvasAction::SetOverlayVisible(true));
+                }
+            }
+        } else if is_monsoon {
+            ui.weak("风矢季节:");
+            for (field, label) in [
+                (&wind_ann, "年均盛行风"),
+                (&wind_jan, "1月（北冬）"),
+                (&wind_jul, "7月（北夏）"),
+            ] {
+                if has(field)
+                    && ui
+                        .selectable_label(cur_overlay == Some(field), label)
+                        .clicked()
+                {
+                    actions.push(SphericalCanvasAction::SelectOverlay(Some(field.clone())));
+                    actions.push(SphericalCanvasAction::SetOverlayVisible(true));
+                }
+            }
+        } else if is_ocean {
+            ui.weak("海洋底色:");
+            for (field, label) in [
+                (&sst_anom, "暖／寒流（海温纬向异常）"),
+                (&ssh_anom, "海面高度异常（SSH）"),
+            ] {
+                if has(field)
+                    && ui
+                        .selectable_label(cur_fill == Some(field), label)
+                        .clicked()
+                {
+                    actions.push(SphericalCanvasAction::SelectFill(field.clone()));
+                }
+            }
+            ui.separator();
+            let curr_on = cur_overlay == Some(&ocean_curr) && state.field_state().overlay_visible();
+            if has(&ocean_curr) && ui.selectable_label(curr_on, "洋流箭头").clicked() {
+                if curr_on {
+                    actions.push(SphericalCanvasAction::SetOverlayVisible(false));
+                } else {
+                    actions.push(SphericalCanvasAction::SelectOverlay(Some(
+                        ocean_curr.clone(),
+                    )));
+                    actions.push(SphericalCanvasAction::SetOverlayVisible(true));
+                }
+            }
+        }
+    });
+}
+
+/// Paints a compact, SSOT-driven floating legend/colorbar on the bottom-left
+/// of the spherical canvas so scalar ranges, zero anchors, categories, and
+/// vector speed scales read directly alongside the map.
+pub fn paint_spherical_canvas_legend(
+    ui: &egui::Ui,
+    presentation: &PublishedSphericalPresentation,
+    state: &SphericalCanvasState,
+    rect: egui::Rect,
+) {
+    if !state.field_state().fill_visible() || rect.width() < 280.0 || rect.height() < 160.0 {
+        return;
+    }
+    let Ok(catalog) = presentation.document().catalog_for_ui() else {
+        return;
+    };
+    let layers = presentation.layers();
+    let fill = layers.fill();
+    let Some(entry) = catalog.get(fill.field_id()) else {
+        return;
+    };
+    let schema = entry.schema();
+    let title = localized_field_key(schema.display.label_key());
+    let unit = schema.unit.symbol();
+    let header = if unit.is_empty() {
+        title.into_owned()
+    } else {
+        format!("{title} ({unit})")
+    };
+
+    let overlay_info = if state.field_state().overlay_visible() {
+        match layers.overlay() {
+            Some(crate::view::PreparedSphericalOverlay::Vector(vec_field)) => {
+                let ov_label = catalog
+                    .get(vec_field.field_id())
+                    .map(|e| {
+                        let s = e.schema();
+                        let name = localized_field_key(s.display.label_key());
+                        let u = s.unit.symbol();
+                        if u.is_empty() {
+                            name.into_owned()
+                        } else {
+                            format!("{name} ({u})")
+                        }
+                    })
+                    .unwrap_or_default();
+                let palette = layers.overlay_palette().unwrap_or(&[]);
+                Some((ov_label, vec_field.display_range().bounds(), palette))
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    let painter = ui.painter_at(rect);
+    let font_title = egui::FontId::proportional(12.5);
+    let font_tick = egui::FontId::proportional(11.0);
+    let bg = egui::Color32::from_rgba_unmultiplied(12, 18, 26, 215);
+    let border = egui::Stroke::new(
+        1.0_f32,
+        egui::Color32::from_rgba_unmultiplied(200, 218, 232, 70),
+    );
+    let ink = egui::Color32::from_rgb(235, 242, 247);
+    let muted = egui::Color32::from_rgb(185, 200, 212);
+
+    let to_color32 = |c: crate::view::LinearRgba| {
+        let [r, g, b, a] = c.to_srgba8();
+        egui::Color32::from_rgba_unmultiplied(r, g, b, a)
+    };
+
+    let pad = 10.0_f32;
+    let margin = 12.0_f32;
+    let overlay_extra_h = if overlay_info.is_some() {
+        38.0_f32
+    } else {
+        0.0
+    };
+
+    match fill.kind() {
+        crate::view::PreparedFieldKind::Scalar => {
+            let Some(range) = fill.display_range() else {
+                return;
+            };
+            let (min_val, max_val) = range.bounds();
+            let bar_w = 240.0_f32;
+            let bar_h = 14.0_f32;
+            let box_w = bar_w + 2.0 * pad;
+            let box_h = pad + 18.0 + bar_h + 18.0 + overlay_extra_h + pad;
+            let box_rect = egui::Rect::from_min_size(
+                egui::pos2(rect.min.x + margin, rect.max.y - margin - box_h),
+                egui::vec2(box_w, box_h),
+            );
+            painter.rect_filled(box_rect, 6.0, bg);
+            painter.rect_stroke(box_rect, 6.0, border, egui::StrokeKind::Inside);
+
+            let mut y = box_rect.min.y + pad;
+            painter.text(
+                egui::pos2(box_rect.min.x + pad, y),
+                egui::Align2::LEFT_TOP,
+                header,
+                font_title.clone(),
+                ink,
+            );
+            y += 18.0;
+
+            let bar_rect = egui::Rect::from_min_size(
+                egui::pos2(box_rect.min.x + pad, y),
+                egui::vec2(bar_w, bar_h),
+            );
+            let palette = layers.fill_palette();
+            const STEPS: usize = 48;
+            let step_w = bar_w / STEPS as f32;
+            for step in 0..STEPS {
+                let t = (step as f32 + 0.5) / STEPS as f32;
+                let color = to_color32(crate::view::sample_palette(palette, t));
+                let seg = egui::Rect::from_min_max(
+                    egui::pos2(bar_rect.min.x + step as f32 * step_w, bar_rect.min.y),
+                    egui::pos2(
+                        bar_rect.min.x + (step + 1) as f32 * step_w + 0.5,
+                        bar_rect.max.y,
+                    ),
+                );
+                painter.rect_filled(seg, 0.0, color);
+            }
+            painter.rect_stroke(
+                bar_rect,
+                1.0,
+                egui::Stroke::new(
+                    0.8_f32,
+                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 90),
+                ),
+                egui::StrokeKind::Inside,
+            );
+
+            // Highlight exact zero line (0 °C / 0 m sea level / 0 anomaly) if inside bounds.
+            if min_val < 0.0 && max_val > 0.0 {
+                let zero_t = (-min_val / (max_val - min_val)).clamp(0.0, 1.0);
+                let zx = bar_rect.min.x + zero_t * bar_w;
+                painter.line_segment(
+                    [
+                        egui::pos2(zx, bar_rect.min.y - 2.0),
+                        egui::pos2(zx, bar_rect.max.y + 2.0),
+                    ],
+                    egui::Stroke::new(1.5_f32, egui::Color32::WHITE),
+                );
+            }
+
+            let prec = usize::from(schema.display.decimal_places().min(1));
+            let tick_y = bar_rect.max.y + 3.0;
+            for (idx, frac) in [0.0_f32, 0.25, 0.5, 0.75, 1.0].into_iter().enumerate() {
+                let val = min_val + (max_val - min_val) * frac;
+                let text = format!("{val:.prec$}");
+                let align = match idx {
+                    0 => egui::Align2::LEFT_TOP,
+                    4 => egui::Align2::RIGHT_TOP,
+                    _ => egui::Align2::CENTER_TOP,
+                };
+                painter.text(
+                    egui::pos2(bar_rect.min.x + frac * bar_w, tick_y),
+                    align,
+                    text,
+                    font_tick.clone(),
+                    muted,
+                );
+            }
+            y = bar_rect.max.y + 20.0;
+
+            if let Some((ov_label, (ov_min, ov_max), ov_palette)) = overlay_info {
+                paint_vector_legend_row(
+                    &painter,
+                    egui::pos2(box_rect.min.x + pad, y),
+                    bar_w,
+                    &ov_label,
+                    ov_min,
+                    ov_max,
+                    ov_palette,
+                    &font_tick,
+                    ink,
+                    muted,
+                    to_color32,
+                );
+            }
+        }
+        crate::view::PreparedFieldKind::Category => {
+            let entries: Vec<_> = layers
+                .fill_palette()
+                .iter()
+                .zip(schema.category_labels.values())
+                .collect();
+            if entries.is_empty() {
+                return;
+            }
+            let cols = if entries.len() > 4 { 2 } else { 1 };
+            let rows = entries.len().div_ceil(cols);
+            let col_w = 148.0_f32;
+            let row_h = 16.0_f32;
+            let box_w = cols as f32 * col_w + 2.0 * pad;
+            let box_h = pad + 18.0 + rows as f32 * row_h + overlay_extra_h + pad;
+            let box_rect = egui::Rect::from_min_size(
+                egui::pos2(rect.min.x + margin, rect.max.y - margin - box_h),
+                egui::vec2(box_w, box_h),
+            );
+            painter.rect_filled(box_rect, 6.0, bg);
+            painter.rect_stroke(box_rect, 6.0, border, egui::StrokeKind::Inside);
+
+            let mut y = box_rect.min.y + pad;
+            painter.text(
+                egui::pos2(box_rect.min.x + pad, y),
+                egui::Align2::LEFT_TOP,
+                header,
+                font_title,
+                ink,
+            );
+            y += 18.0;
+            for (idx, (color, key)) in entries.iter().enumerate() {
+                let col = idx / rows;
+                let row = idx % rows;
+                let x = box_rect.min.x + pad + col as f32 * col_w;
+                let ry = y + row as f32 * row_h;
+                let swatch =
+                    egui::Rect::from_min_size(egui::pos2(x, ry + 2.0), egui::vec2(10.0, 10.0));
+                painter.rect_filled(swatch, 2.0, to_color32(**color));
+                painter.text(
+                    egui::pos2(x + 15.0, ry),
+                    egui::Align2::LEFT_TOP,
+                    localized_field_key(key),
+                    font_tick.clone(),
+                    muted,
+                );
+            }
+            if let Some((ov_label, (ov_min, ov_max), ov_palette)) = overlay_info {
+                paint_vector_legend_row(
+                    &painter,
+                    egui::pos2(box_rect.min.x + pad, y + rows as f32 * row_h + 4.0),
+                    box_w - 2.0 * pad,
+                    &ov_label,
+                    ov_min,
+                    ov_max,
+                    ov_palette,
+                    &font_tick,
+                    ink,
+                    muted,
+                    to_color32,
+                );
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_vector_legend_row(
+    painter: &egui::Painter,
+    origin: egui::Pos2,
+    width: f32,
+    label: &str,
+    min_val: f32,
+    max_val: f32,
+    palette: &[crate::view::LinearRgba],
+    font: &egui::FontId,
+    ink: egui::Color32,
+    muted: egui::Color32,
+    to_color32: impl Fn(crate::view::LinearRgba) -> egui::Color32,
+) {
+    painter.text(
+        origin,
+        egui::Align2::LEFT_TOP,
+        format!("叠加：{label}"),
+        font.clone(),
+        ink,
+    );
+    let bar_y = origin.y + 15.0;
+    let bar_h = 8.0_f32;
+    let bar_w = (width - 88.0).max(60.0);
+    const STEPS: usize = 24;
+    let step_w = bar_w / STEPS as f32;
+    for step in 0..STEPS {
+        let t = (step as f32 + 0.5) / STEPS as f32;
+        let color = to_color32(crate::view::sample_palette(palette, t));
+        let seg = egui::Rect::from_min_max(
+            egui::pos2(origin.x + step as f32 * step_w, bar_y),
+            egui::pos2(origin.x + (step + 1) as f32 * step_w + 0.5, bar_y + bar_h),
+        );
+        painter.rect_filled(seg, 0.0, color);
+    }
+    painter.text(
+        egui::pos2(origin.x + bar_w + 6.0, bar_y - 2.0),
+        egui::Align2::LEFT_TOP,
+        format!("{min_val:.1}–{max_val:.1}"),
+        font.clone(),
+        muted,
+    );
 }
 
 /// Draws projection, field, overlay, diagnostic, and vector controls for the single canvas.

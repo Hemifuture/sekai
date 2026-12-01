@@ -290,6 +290,12 @@ pub enum FieldPaletteHint {
     Sequential,
     /// A two-sided palette for scalar deviation.
     Diverging,
+    /// A fixed physical temperature ramp anchored around the 0 °C freezing line.
+    Temperature,
+    /// A perceptually spaced dry-to-wet moisture/precipitation ramp.
+    Precipitation,
+    /// A high-contrast cold-to-warm blue/neutral/red anomaly ramp (SST / SSH).
+    Anomaly,
     /// A sea-anchored elevation palette: water depths below the midpoint, land above.
     Hypsometric,
     /// A palette that distinguishes discrete values.
@@ -546,6 +552,9 @@ fn validate_schema(schema: &FieldSchema) -> Result<(), FieldSchemaError> {
             FieldValueType::ScalarF32,
             FieldPaletteHint::Sequential
                 | FieldPaletteHint::Diverging
+                | FieldPaletteHint::Temperature
+                | FieldPaletteHint::Precipitation
+                | FieldPaletteHint::Anomaly
                 | FieldPaletteHint::Hypsometric
         ) | (
             FieldValueType::CategoryU32 | FieldValueType::StableIdU32(_),

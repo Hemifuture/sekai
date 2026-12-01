@@ -115,6 +115,11 @@ const RIVER_COLOR: [f32; 4] = [0.05, 0.18, 0.45, 0.9];
 /// Minimum full rasterized river width; physical projection dominates once
 /// it spans more than one sample.
 const RIVER_RASTER_FLOOR_PX: f32 = 1.0;
+/// Crisp charcoal-ink coastline drawn over scalar/climate cell fills so
+/// continents stay visually anchored in both map and globe views.
+const COASTLINE_COLOR: [f32; 4] = [0.025, 0.035, 0.055, 0.88];
+const COASTLINE_WIDTH_PX: f32 = 1.4;
+const COASTLINE_KIND: u32 = 2;
 
 fn river_map_instance(segment: &RiverMapSegment, map_origin: [f64; 2]) -> GpuMapOverlayInstance {
     GpuMapOverlayInstance {
@@ -989,6 +994,10 @@ pub struct SphericalFieldRenderer {
     river_map_instance_count: u32,
     river_globe_buffer: Option<wgpu::Buffer>,
     river_globe_instance_count: u32,
+    coastline_map_buffer: Option<wgpu::Buffer>,
+    coastline_map_instance_count: u32,
+    coastline_globe_buffer: Option<wgpu::Buffer>,
+    coastline_globe_instance_count: u32,
     map_bind_group: wgpu::BindGroup,
     globe_bind_group: wgpu::BindGroup,
     map_pipeline: wgpu::RenderPipeline,
@@ -1198,6 +1207,10 @@ impl SphericalFieldRenderer {
             river_map_instance_count: 0,
             river_globe_buffer: None,
             river_globe_instance_count: 0,
+            coastline_map_buffer: None,
+            coastline_map_instance_count: 0,
+            coastline_globe_buffer: None,
+            coastline_globe_instance_count: 0,
             installed_source: None,
             installed_revisions: None,
             installed_packet_key: None,
@@ -1790,6 +1803,80 @@ impl SphericalFieldRenderer {
         self.river_globe_instance_count = 0;
     }
 
+    /// Installs (or replaces) crisp land–ocean coastline segments drawn over
+    /// non-amplified scalar/climate fills on both map and globe views.
+    pub fn set_coastline_segments(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        map: &PreparedProjectedMap,
+        globe: &PreparedGlobeMesh,
+        is_coast_edge: &[bool],
+    ) {
+        let map_instances: Vec<GpuMapOverlayInstance> = map
+            .edge_segments()
+            .iter()
+            .filter(|segment| {
+                is_coast_edge
+                    .get(segment.edge().raw() as usize)
+                    .copied()
+                    .unwrap_or(false)
+            })
+            .map(|segment| GpuMapOverlayInstance {
+                start: [segment.start().x() as f32, segment.start().y() as f32],
+                end: [segment.end().x() as f32, segment.end().y() as f32],
+                color: COASTLINE_COLOR,
+                width: COASTLINE_WIDTH_PX,
+                kind: COASTLINE_KIND,
+                width_vector: [0.0; 2],
+            })
+            .collect();
+        let globe_instances: Vec<GpuGlobeOverlayInstance> = globe
+            .edge_segments()
+            .iter()
+            .filter(|segment| {
+                is_coast_edge
+                    .get(segment.edge().raw() as usize)
+                    .copied()
+                    .unwrap_or(false)
+            })
+            .map(|segment| GpuGlobeOverlayInstance {
+                start: segment.start(),
+                width: COASTLINE_WIDTH_PX,
+                end_or_direction: segment.end(),
+                length: 0.0,
+                color: COASTLINE_COLOR,
+                kind: COASTLINE_KIND,
+                width_vector: [0.0; 3],
+            })
+            .collect();
+        (self.coastline_map_buffer, self.coastline_map_instance_count) = upload_instance_buffer(
+            device,
+            queue,
+            "Spherical Coastline Map Instances",
+            bytemuck::cast_slice(&map_instances),
+            map_instances.len(),
+        );
+        (
+            self.coastline_globe_buffer,
+            self.coastline_globe_instance_count,
+        ) = upload_instance_buffer(
+            device,
+            queue,
+            "Spherical Coastline Globe Instances",
+            bytemuck::cast_slice(&globe_instances),
+            globe_instances.len(),
+        );
+    }
+
+    /// Drops the display coastline segments.
+    pub fn clear_coastline_segments(&mut self) {
+        self.coastline_map_buffer = None;
+        self.coastline_map_instance_count = 0;
+        self.coastline_globe_buffer = None;
+        self.coastline_globe_instance_count = 0;
+    }
+
     /// Drops both amplified meshes (worlds without an amplified product).
     pub fn clear_amplified_meshes(&mut self) {
         self.amplified_map_vertex_buffer = None;
@@ -1872,6 +1959,15 @@ impl SphericalFieldRenderer {
                     pass.set_vertex_buffer(0, instances.slice(..));
                     pass.draw(0..9, 0..self.river_map_instance_count);
                 }
+                if let (true, Some(instances)) = (
+                    !self.amplified_visible && self.coastline_map_instance_count > 0,
+                    &self.coastline_map_buffer,
+                ) {
+                    pass.set_pipeline(&self.map_overlay_pipeline);
+                    pass.set_bind_group(0, &self.map_bind_group, &[]);
+                    pass.set_vertex_buffer(0, instances.slice(..));
+                    pass.draw(0..6, 0..self.coastline_map_instance_count);
+                }
                 if self.map_overlay_instance_count > 0 {
                     pass.set_pipeline(&self.map_overlay_pipeline);
                     pass.set_bind_group(0, &self.map_bind_group, &[]);
@@ -1914,6 +2010,15 @@ impl SphericalFieldRenderer {
                     pass.set_bind_group(0, &self.globe_bind_group, &[]);
                     pass.set_vertex_buffer(0, instances.slice(..));
                     pass.draw(0..9, 0..self.river_globe_instance_count);
+                }
+                if let (true, Some(instances)) = (
+                    !self.amplified_visible && self.coastline_globe_instance_count > 0,
+                    &self.coastline_globe_buffer,
+                ) {
+                    pass.set_pipeline(&self.globe_overlay_pipeline);
+                    pass.set_bind_group(0, &self.globe_bind_group, &[]);
+                    pass.set_vertex_buffer(0, instances.slice(..));
+                    pass.draw(0..6, 0..self.coastline_globe_instance_count);
                 }
                 if self.globe_overlay_instance_count > 0 {
                     pass.set_pipeline(&self.globe_overlay_pipeline);

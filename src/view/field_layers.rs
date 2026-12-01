@@ -2055,8 +2055,12 @@ fn fill_palette_for(
     state: &SphericalFieldDisplayState,
 ) -> Result<PaletteId, DisplayPrepareError> {
     let schema_palette = match field.schema().display.palette() {
-        FieldPaletteHint::Sequential | FieldPaletteHint::Vector => PaletteId::Sequential,
+        FieldPaletteHint::Sequential => PaletteId::Sequential,
+        FieldPaletteHint::Vector => PaletteId::VectorFlow,
         FieldPaletteHint::Diverging => PaletteId::Diverging,
+        FieldPaletteHint::Temperature => PaletteId::Temperature,
+        FieldPaletteHint::Precipitation => PaletteId::Precipitation,
+        FieldPaletteHint::Anomaly => PaletteId::Anomaly,
         FieldPaletteHint::Hypsometric => PaletteId::Hypsometric,
         FieldPaletteHint::Categorical => PaletteId::Categorical,
         FieldPaletteHint::LandOcean => PaletteId::LandOcean,
@@ -2072,8 +2076,12 @@ fn fill_palette_for(
 
 fn overlay_palette_for(field: &FieldView<'_>) -> Result<PaletteId, DisplayPrepareError> {
     match field.schema().display.palette() {
-        FieldPaletteHint::Sequential | FieldPaletteHint::Vector => Ok(PaletteId::Sequential),
+        FieldPaletteHint::Sequential => Ok(PaletteId::Sequential),
+        FieldPaletteHint::Vector => Ok(PaletteId::VectorFlow),
         FieldPaletteHint::Diverging => Ok(PaletteId::Diverging),
+        FieldPaletteHint::Temperature => Ok(PaletteId::Temperature),
+        FieldPaletteHint::Precipitation => Ok(PaletteId::Precipitation),
+        FieldPaletteHint::Anomaly => Ok(PaletteId::Anomaly),
         FieldPaletteHint::Hypsometric => Ok(PaletteId::Hypsometric),
         FieldPaletteHint::Categorical => Ok(PaletteId::Categorical),
         FieldPaletteHint::LandOcean => Ok(PaletteId::LandOcean),
@@ -2180,10 +2188,12 @@ fn vector_glyphs_need_rebuild(
 fn palette_matches_hint(palette: PaletteId, hint: FieldPaletteHint) -> bool {
     matches!(
         (palette, hint),
-        (
-            PaletteId::Sequential,
-            FieldPaletteHint::Sequential | FieldPaletteHint::Vector
-        ) | (PaletteId::Diverging, FieldPaletteHint::Diverging)
+        (PaletteId::Sequential, FieldPaletteHint::Sequential)
+            | (PaletteId::VectorFlow, FieldPaletteHint::Vector)
+            | (PaletteId::Diverging, FieldPaletteHint::Diverging)
+            | (PaletteId::Temperature, FieldPaletteHint::Temperature)
+            | (PaletteId::Precipitation, FieldPaletteHint::Precipitation)
+            | (PaletteId::Anomaly, FieldPaletteHint::Anomaly)
             | (PaletteId::Hypsometric, FieldPaletteHint::Hypsometric)
             | (PaletteId::Categorical, FieldPaletteHint::Categorical)
             | (PaletteId::LandOcean, FieldPaletteHint::LandOcean)

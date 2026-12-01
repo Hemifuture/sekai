@@ -94,6 +94,14 @@ pub enum PaletteId {
     Sequential,
     /// Cool and warm values around a neutral midpoint.
     Diverging,
+    /// Fixed physical temperature ramp (`-30 °C .. +40 °C`) anchored at `0 °C`.
+    Temperature,
+    /// Perceptually spaced dry-to-wet precipitation ramp (`0 .. 3500 mm/yr`).
+    Precipitation,
+    /// High-contrast cold-blue / neutral / warm-red anomaly ramp (SST / SSH).
+    Anomaly,
+    /// High-contrast flow ramp for wind, monsoon, and ocean-current vector glyphs.
+    VectorFlow,
     /// Twelve discrete colors for stable category indices.
     Categorical,
     /// Sea-anchored terrain colors: water depths below the midpoint, land heights above.
@@ -428,6 +436,110 @@ const DIVERGING: [LinearRgba; 5] = [
     LinearRgba::new(0.260, 0.055, 0.045, 1.0),
 ];
 
+/// Fixed lower bound (°C) of the cartographic temperature display ramp.
+pub const TEMPERATURE_DISPLAY_MIN_C: f32 = -30.0;
+/// Fixed upper bound (°C) of the cartographic temperature display ramp.
+pub const TEMPERATURE_DISPLAY_MAX_C: f32 = 40.0;
+/// Fixed upper bound (mm/yr) of the perceptual precipitation display ramp.
+/// Clamping extreme orographic spikes above this bound keeps desert, steppe,
+/// temperate forest, and rainforest bands legible across the whole world.
+pub const PRECIPITATION_DISPLAY_MAX_MM_YR: f32 = 3_500.0;
+/// Fixed symmetric half-range (°C) for zonal sea-surface temperature anomaly (warm/cold currents).
+pub const SST_ANOMALY_DISPLAY_RADIUS_C: f32 = 8.0;
+/// Fixed symmetric half-range (m) for geostrophic sea-surface height anomaly.
+pub const SSH_ANOMALY_DISPLAY_RADIUS_M: f32 = 1.5;
+/// Fixed upper bound (m/s) for seasonal monsoon wind-reversal magnitude `|u_Jul - u_Jan|`.
+pub const MONSOON_REVERSAL_DISPLAY_MAX_M_S: f32 = 16.0;
+/// Fixed upper bound (°C) for annual temperature range `T_max - T_min` (continentality).
+pub const TEMPERATURE_SEASONALITY_DISPLAY_MAX_C: f32 = 45.0;
+
+const TEMPERATURE_ENTRIES: usize = 71;
+const TEMPERATURE_STOPS: [(f32, LinearRgba); 9] = [
+    (-30.0, LinearRgba::new(0.026, 0.011, 0.141, 1.0)),
+    (-18.0, LinearRgba::new(0.019, 0.089, 0.451, 1.0)),
+    (-8.0, LinearRgba::new(0.039, 0.301, 0.708, 1.0)),
+    (0.0, LinearRgba::new(0.231, 0.761, 0.913, 1.0)),
+    (8.0, LinearRgba::new(0.175, 0.658, 0.227, 1.0)),
+    (16.0, LinearRgba::new(0.768, 0.716, 0.089, 1.0)),
+    (24.0, LinearRgba::new(0.913, 0.310, 0.031, 1.0)),
+    (32.0, LinearRgba::new(0.694, 0.039, 0.022, 1.0)),
+    (40.0, LinearRgba::new(0.195, 0.004, 0.013, 1.0)),
+];
+const TEMPERATURE: [LinearRgba; TEMPERATURE_ENTRIES] = build_piecewise_ramp(
+    TEMPERATURE_DISPLAY_MIN_C,
+    TEMPERATURE_DISPLAY_MAX_C,
+    &TEMPERATURE_STOPS,
+);
+
+const PRECIPITATION_ENTRIES: usize = 71;
+const PRECIPITATION_STOPS: [(f32, LinearRgba); 8] = [
+    (0.0, LinearRgba::new(0.871, 0.738, 0.480, 1.0)),
+    (100.0, LinearRgba::new(0.738, 0.527, 0.195, 1.0)),
+    (250.0, LinearRgba::new(0.539, 0.571, 0.162, 1.0)),
+    (500.0, LinearRgba::new(0.216, 0.521, 0.141, 1.0)),
+    (1_000.0, LinearRgba::new(0.033, 0.366, 0.159, 1.0)),
+    (1_600.0, LinearRgba::new(0.012, 0.254, 0.332, 1.0)),
+    (2_400.0, LinearRgba::new(0.011, 0.095, 0.462, 1.0)),
+    (3_500.0, LinearRgba::new(0.011, 0.015, 0.195, 1.0)),
+];
+const PRECIPITATION: [LinearRgba; PRECIPITATION_ENTRIES] =
+    build_piecewise_ramp(0.0, PRECIPITATION_DISPLAY_MAX_MM_YR, &PRECIPITATION_STOPS);
+
+const ANOMALY: [LinearRgba; 5] = [
+    LinearRgba::new(0.005, 0.027, 0.195, 1.0),
+    LinearRgba::new(0.028, 0.216, 0.672, 1.0),
+    LinearRgba::new(0.791, 0.839, 0.888, 1.0),
+    LinearRgba::new(0.888, 0.235, 0.039, 1.0),
+    LinearRgba::new(0.376, 0.008, 0.014, 1.0),
+];
+
+const VECTOR_FLOW: [LinearRgba; 4] = [
+    LinearRgba::new(0.209, 0.807, 0.956, 1.0),
+    LinearRgba::new(0.807, 0.973, 1.000, 1.0),
+    LinearRgba::new(1.000, 0.638, 0.107, 1.0),
+    LinearRgba::new(1.000, 0.074, 0.047, 1.0),
+];
+
+const fn build_piecewise_ramp<const N: usize>(
+    min_val: f32,
+    max_val: f32,
+    stops: &[(f32, LinearRgba)],
+) -> [LinearRgba; N] {
+    let mut table = [stops[0].1; N];
+    let mut i = 0;
+    while i < N {
+        let value = min_val + (max_val - min_val) * (i as f32) / ((N - 1) as f32);
+        let mut s = 0;
+        while s + 1 < stops.len() && value > stops[s + 1].0 {
+            s += 1;
+        }
+        let next = if s + 1 < stops.len() { s + 1 } else { s };
+        let span = stops[next].0 - stops[s].0;
+        let t = if span > 0.0 {
+            let raw = (value - stops[s].0) / span;
+            if raw < 0.0 {
+                0.0
+            } else if raw > 1.0 {
+                1.0
+            } else {
+                raw
+            }
+        } else {
+            0.0
+        };
+        let a = stops[s].1.components();
+        let b = stops[next].1.components();
+        table[i] = LinearRgba::new(
+            a[0] + (b[0] - a[0]) * t,
+            a[1] + (b[1] - a[1]) * t,
+            a[2] + (b[2] - a[2]) * t,
+            a[3] + (b[3] - a[3]) * t,
+        );
+        i += 1;
+    }
+    table
+}
+
 // plotbiomes Ricklefs_colors.rda converted from sRGB to linear light.
 const BIOME: [LinearRgba; 9] = [
     LinearRgba::new(0.5332764, 0.7529422, 0.7230551, 1.0),
@@ -547,6 +659,10 @@ pub const fn built_in_palette(id: PaletteId) -> &'static [LinearRgba] {
     match id {
         PaletteId::Sequential => &SEQUENTIAL,
         PaletteId::Diverging => &DIVERGING,
+        PaletteId::Temperature => &TEMPERATURE,
+        PaletteId::Precipitation => &PRECIPITATION,
+        PaletteId::Anomaly => &ANOMALY,
+        PaletteId::VectorFlow => &VECTOR_FLOW,
         PaletteId::Categorical => &CATEGORICAL,
         PaletteId::Hypsometric => &HYPSOMETRIC,
         PaletteId::LandOcean => &LAND_OCEAN,
@@ -582,8 +698,10 @@ pub fn sample_palette(palette: &[LinearRgba], t: f32) -> LinearRgba {
 }
 
 /// Colors derived terrain without reclassifying the published hydrology.
-/// Water uses the shared semantic water color; dry terrain retains its land
-/// hypsometric range even inside a below-sea-level closed depression.
+/// Ocean samples the bathymetric side of the hypsometric ramp (strictly below
+/// the `t = 0.5` sea-level land break so shelves and abyssal basins read clearly
+/// without ever turning land green); lakes retain their distinct inland blue;
+/// dry terrain retains its land hypsometric range even inside closed depressions.
 pub(crate) fn terrain_water_color(
     elevation_m: f32,
     sea_level_m: f64,
@@ -592,17 +710,25 @@ pub(crate) fn terrain_water_color(
 ) -> LinearRgba {
     use crate::world::natural::SurfaceWaterKind;
 
+    let raw_t =
+        (f64::from(elevation_m) - (sea_level_m - display_radius_m)) / (2.0 * display_radius_m);
     match water {
         SurfaceWaterKind::Ocean => {
-            return sample_palette(built_in_palette(PaletteId::LandOcean), 0.0);
+            // Entry 59 of the 121-entry hypsometric table sits at -100 m (just below sea level),
+            // keeping ocean strictly on the bathymetric side while preserving shelf/basin depth.
+            const OCEAN_MAX_T: f64 = 59.0 / (HYPSOMETRIC_ENTRIES - 1) as f64;
+            return sample_palette(
+                built_in_palette(PaletteId::Hypsometric),
+                raw_t.clamp(0.0, OCEAN_MAX_T) as f32,
+            );
         }
         SurfaceWaterKind::Lake => return LAKE_WATER_COLOR,
         SurfaceWaterKind::DryLand => {}
     }
-    let t = ((f64::from(elevation_m) - (sea_level_m - display_radius_m))
-        / (2.0 * display_radius_m))
-        .clamp(0.5, 1.0);
-    sample_palette(built_in_palette(PaletteId::Hypsometric), t as f32)
+    sample_palette(
+        built_in_palette(PaletteId::Hypsometric),
+        raw_t.clamp(0.5, 1.0) as f32,
+    )
 }
 
 #[cfg(test)]
@@ -612,16 +738,24 @@ mod terrain_water_tests {
 
     #[test]
     fn published_water_overrides_derived_elevation() {
-        let ocean_color = sample_palette(built_in_palette(PaletteId::LandOcean), 0.0);
-        for (water, color) in [
-            (SurfaceWaterKind::Lake, LAKE_WATER_COLOR),
-            (SurfaceWaterKind::Ocean, ocean_color),
-        ] {
-            for elevation in [-500.0, 500.0] {
-                assert_eq!(terrain_water_color(elevation, 0.0, 2000.0, water), color);
-            }
+        let shallow_ocean = sample_palette(
+            built_in_palette(PaletteId::Hypsometric),
+            59.0 / (HYPSOMETRIC_ENTRIES - 1) as f32,
+        );
+        let deep_ocean = terrain_water_color(-4_000.0, 0.0, 6_000.0, SurfaceWaterKind::Ocean);
+        let shelf_ocean = terrain_water_color(-150.0, 0.0, 6_000.0, SurfaceWaterKind::Ocean);
+        // Ocean shows bathymetry depth contrast (deeper is darker) and never turns land green.
+        assert!(deep_ocean.components()[2] < shelf_ocean.components()[2]);
+        assert_eq!(
+            terrain_water_color(500.0, 0.0, 2000.0, SurfaceWaterKind::Ocean),
+            shallow_ocean
+        );
+        for elevation in [-500.0, 500.0] {
+            assert_eq!(
+                terrain_water_color(elevation, 0.0, 2000.0, SurfaceWaterKind::Lake),
+                LAKE_WATER_COLOR
+            );
         }
-        assert_ne!(LAKE_WATER_COLOR, ocean_color);
         assert_eq!(
             terrain_water_color(-500.0, 0.0, 2000.0, SurfaceWaterKind::DryLand),
             sample_palette(built_in_palette(PaletteId::Hypsometric), 0.5)

@@ -40,7 +40,9 @@ pub use palette::{
     built_in_palette, category_color, prepare_cell_field, resolve_display_range, sample_palette,
     scalar_color, DisplayPrepareError, DisplayRangeMode, LinearRgba, PaletteId, PreparedCellField,
     PreparedFieldKind, ResolvedDisplayRange, DIAGNOSTIC_ERROR_COLOR, DIAGNOSTIC_INFO_COLOR,
-    DIAGNOSTIC_WARNING_COLOR, HYPSOMETRIC_DISPLAY_RADIUS_M,
+    DIAGNOSTIC_WARNING_COLOR, HYPSOMETRIC_DISPLAY_RADIUS_M, MONSOON_REVERSAL_DISPLAY_MAX_M_S,
+    PRECIPITATION_DISPLAY_MAX_MM_YR, SSH_ANOMALY_DISPLAY_RADIUS_M, SST_ANOMALY_DISPLAY_RADIUS_C,
+    TEMPERATURE_DISPLAY_MAX_C, TEMPERATURE_DISPLAY_MIN_C, TEMPERATURE_SEASONALITY_DISPLAY_MAX_C,
 };
 pub(crate) use palette::{terrain_water_color, SITE_FOOTPRINT_SRGB, SITE_REQUESTED_FOOTPRINT_SRGB};
 pub(crate) use palette::{WorldLoadingPalette, WORLD_LOADING_PALETTE};

@@ -22,15 +22,23 @@ use crate::generators::natural::{
 use crate::generators::spatial::SphericalSurfaceArtifact;
 use crate::view::{
     DisplayRangeMode, FieldCatalog, FieldPayloadRef, FieldViewError, OwnedViewDiagnostic,
-    SphericalPresentationSource,
+    SphericalPresentationSource, MONSOON_REVERSAL_DISPLAY_MAX_M_S, PRECIPITATION_DISPLAY_MAX_MM_YR,
+    SSH_ANOMALY_DISPLAY_RADIUS_M, SST_ANOMALY_DISPLAY_RADIUS_C, TEMPERATURE_DISPLAY_MAX_C,
+    TEMPERATURE_DISPLAY_MIN_C, TEMPERATURE_SEASONALITY_DISPLAY_MAX_C,
 };
 use crate::world::fields::{FieldId, FieldRegistry, ValueRange};
 use crate::world::natural::{
     annual_local_runoff_mm_field_id, circulation_annual_evaporation_mm_field_id,
-    circulation_annual_precipitation_mm_field_id,
-    circulation_mean_absorbed_shortwave_w_m2_field_id, circulation_mean_air_temperature_c_field_id,
-    circulation_mean_outgoing_longwave_w_m2_field_id, circulation_prevailing_wind_m_s_field_id,
-    circulation_surface_albedo_field_id, climatological_annual_total_mm,
+    circulation_annual_orographic_precipitation_mm_field_id,
+    circulation_annual_precipitation_mm_field_id, circulation_january_air_temperature_c_field_id,
+    circulation_january_precipitation_mm_field_id, circulation_january_wind_m_s_field_id,
+    circulation_july_air_temperature_c_field_id, circulation_july_precipitation_mm_field_id,
+    circulation_july_wind_m_s_field_id, circulation_mean_absorbed_shortwave_w_m2_field_id,
+    circulation_mean_air_temperature_c_field_id, circulation_mean_outgoing_longwave_w_m2_field_id,
+    circulation_monsoon_reversal_m_s_field_id, circulation_prevailing_wind_m_s_field_id,
+    circulation_sea_surface_height_anomaly_m_field_id, circulation_sst_zonal_anomaly_c_field_id,
+    circulation_surface_albedo_field_id, circulation_surface_ocean_current_m_s_field_id,
+    circulation_temperature_seasonality_c_field_id, climatological_annual_total_mm,
     climatological_monthly_mean, coastal_deposition_m_field_id,
     coastal_deposition_rate_m_per_year_field_id, coastal_erosion_m_field_id,
     coastal_erosion_rate_m_per_year_field_id, crust_kind_field_id, crust_thickness_field_id,
@@ -45,7 +53,8 @@ use crate::world::natural::{
     spherical_formation_field_registry, strahler_stream_order_field_id,
     surface_elevation_m_field_id, surface_water_kind_field_id, tectonic_displacement_m_field_id,
     tectonic_displacement_rate_m_per_year_field_id, ClimateBudgetReport, GlobalCirculationFields,
-    NaturalFieldRegistryError, PrimaryReliefValidationError, SeaLevelPolicy, CLIMATE_MONTH_COUNT,
+    LandOceanField, LandOceanKind, NaturalFieldRegistryError, PrimaryReliefValidationError,
+    SeaLevelPolicy, CLIMATE_MONTH_COUNT,
 };
 use crate::world::spatial::{canonical_east_north_basis, SphericalSurfaceSnapshot, SurfaceRef};
 use crate::world::RootSeed;
@@ -236,10 +245,22 @@ impl FormationAreaSummary {
 pub(super) struct FormationDisplayCache {
     annual_evaporation_mm: Vec<f32>,
     annual_precipitation_mm: Vec<f32>,
+    january_precipitation_mm: Vec<f32>,
+    july_precipitation_mm: Vec<f32>,
+    annual_orographic_precipitation_mm: Vec<f32>,
     mean_absorbed_shortwave_w_m2: Vec<f32>,
     mean_air_temperature_c: Vec<f32>,
+    january_air_temperature_c: Vec<f32>,
+    july_air_temperature_c: Vec<f32>,
+    temperature_seasonality_c: Vec<f32>,
     mean_outgoing_longwave_w_m2: Vec<f32>,
+    monsoon_reversal_m_s: Vec<f32>,
+    sst_zonal_anomaly_c: Vec<f32>,
+    sea_surface_height_anomaly_m: Vec<f32>,
     prevailing_wind_m_s: Vec<[f32; 2]>,
+    january_wind_m_s: Vec<[f32; 2]>,
+    july_wind_m_s: Vec<[f32; 2]>,
+    surface_ocean_current_m_s: Vec<[f32; 2]>,
 }
 
 impl FormationDisplayCache {
@@ -254,6 +275,18 @@ impl FormationDisplayCache {
                 FieldPayloadRef::ScalarF32(&self.annual_precipitation_mm),
             ),
             (
+                circulation_january_precipitation_mm_field_id(),
+                FieldPayloadRef::ScalarF32(&self.january_precipitation_mm),
+            ),
+            (
+                circulation_july_precipitation_mm_field_id(),
+                FieldPayloadRef::ScalarF32(&self.july_precipitation_mm),
+            ),
+            (
+                circulation_annual_orographic_precipitation_mm_field_id(),
+                FieldPayloadRef::ScalarF32(&self.annual_orographic_precipitation_mm),
+            ),
+            (
                 circulation_mean_absorbed_shortwave_w_m2_field_id(),
                 FieldPayloadRef::ScalarF32(&self.mean_absorbed_shortwave_w_m2),
             ),
@@ -262,12 +295,48 @@ impl FormationDisplayCache {
                 FieldPayloadRef::ScalarF32(&self.mean_air_temperature_c),
             ),
             (
+                circulation_january_air_temperature_c_field_id(),
+                FieldPayloadRef::ScalarF32(&self.january_air_temperature_c),
+            ),
+            (
+                circulation_july_air_temperature_c_field_id(),
+                FieldPayloadRef::ScalarF32(&self.july_air_temperature_c),
+            ),
+            (
+                circulation_temperature_seasonality_c_field_id(),
+                FieldPayloadRef::ScalarF32(&self.temperature_seasonality_c),
+            ),
+            (
                 circulation_mean_outgoing_longwave_w_m2_field_id(),
                 FieldPayloadRef::ScalarF32(&self.mean_outgoing_longwave_w_m2),
             ),
             (
+                circulation_monsoon_reversal_m_s_field_id(),
+                FieldPayloadRef::ScalarF32(&self.monsoon_reversal_m_s),
+            ),
+            (
+                circulation_sst_zonal_anomaly_c_field_id(),
+                FieldPayloadRef::ScalarF32(&self.sst_zonal_anomaly_c),
+            ),
+            (
+                circulation_sea_surface_height_anomaly_m_field_id(),
+                FieldPayloadRef::ScalarF32(&self.sea_surface_height_anomaly_m),
+            ),
+            (
                 circulation_prevailing_wind_m_s_field_id(),
                 FieldPayloadRef::Vector2F32(&self.prevailing_wind_m_s),
+            ),
+            (
+                circulation_january_wind_m_s_field_id(),
+                FieldPayloadRef::Vector2F32(&self.january_wind_m_s),
+            ),
+            (
+                circulation_july_wind_m_s_field_id(),
+                FieldPayloadRef::Vector2F32(&self.july_wind_m_s),
+            ),
+            (
+                circulation_surface_ocean_current_m_s_field_id(),
+                FieldPayloadRef::Vector2F32(&self.surface_ocean_current_m_s),
             ),
         ]
     }
@@ -275,6 +344,7 @@ impl FormationDisplayCache {
     pub(super) fn build(
         surface: &SphericalSurfaceSnapshot,
         fields: &GlobalCirculationFields,
+        land_ocean: &LandOceanField,
     ) -> Result<Self, SphericalFormationDisplayError> {
         let cell_count = surface.cells().len();
         if fields.cell_count() != cell_count {
@@ -284,18 +354,58 @@ impl FormationDisplayCache {
             });
         }
         let monthly_precipitation = fields.monthly_precipitation_mm_day().values();
+        let monthly_orographic = fields.monthly_orographic_precipitation_mm_day().values();
         let monthly_evaporation = fields.monthly_evaporation_mm_day().values();
         let monthly_absorbed_shortwave = fields.monthly_absorbed_shortwave_w_m2().values();
         let monthly_temperature = fields.monthly_air_temperature_c().values();
+        let monthly_sst = fields.monthly_sea_surface_temperature_c().values();
+        let monthly_ssh = fields.monthly_sea_surface_height_anomaly_m().values();
         let monthly_outgoing_longwave = fields.monthly_outgoing_longwave_w_m2().values();
         let monthly_wind = fields.near_surface_wind_m_s().values();
+        let monthly_current = fields.surface_ocean_current_m_s().values();
+
+        // Compute area-weighted zonal mean annual SST over ocean cells (36 x 5° bands)
+        // so warm western boundary currents (+) and cold eastern boundary currents (-)
+        // stand out cleanly on the warm/cold current anomaly overlay.
+        const SST_BANDS: usize = 36;
+        let mut band_sst_sum = [0.0_f64; SST_BANDS];
+        let mut band_area_sum = [0.0_f64; SST_BANDS];
+        let mut annual_sst = Vec::with_capacity(cell_count);
+        for (index, cell) in surface.cells().iter().enumerate() {
+            let sst_mean = climatological_monthly_mean(&monthly_sst[index]);
+            annual_sst.push(sst_mean);
+            if land_ocean.get(index) == Some(LandOceanKind::Ocean) {
+                let lat_deg = cell.centroid.components()[2]
+                    .clamp(-1.0, 1.0)
+                    .asin()
+                    .to_degrees();
+                let band = (((lat_deg + 90.0) / 5.0).floor() as isize)
+                    .clamp(0, (SST_BANDS - 1) as isize) as usize;
+                let area = cell.area.get();
+                band_sst_sum[band] += f64::from(sst_mean) * area;
+                band_area_sum[band] += area;
+            }
+        }
 
         let mut annual_evaporation_mm = Vec::with_capacity(cell_count);
         let mut annual_precipitation_mm = Vec::with_capacity(cell_count);
+        let mut january_precipitation_mm = Vec::with_capacity(cell_count);
+        let mut july_precipitation_mm = Vec::with_capacity(cell_count);
+        let mut annual_orographic_precipitation_mm = Vec::with_capacity(cell_count);
         let mut mean_absorbed_shortwave_w_m2 = Vec::with_capacity(cell_count);
         let mut mean_air_temperature_c = Vec::with_capacity(cell_count);
+        let mut january_air_temperature_c = Vec::with_capacity(cell_count);
+        let mut july_air_temperature_c = Vec::with_capacity(cell_count);
+        let mut temperature_seasonality_c = Vec::with_capacity(cell_count);
         let mut mean_outgoing_longwave_w_m2 = Vec::with_capacity(cell_count);
+        let mut monsoon_reversal_m_s = Vec::with_capacity(cell_count);
+        let mut sst_zonal_anomaly_c = Vec::with_capacity(cell_count);
+        let mut sea_surface_height_anomaly_m = Vec::with_capacity(cell_count);
         let mut prevailing_wind_m_s = Vec::with_capacity(cell_count);
+        let mut january_wind_m_s = Vec::with_capacity(cell_count);
+        let mut july_wind_m_s = Vec::with_capacity(cell_count);
+        let mut surface_ocean_current_m_s = Vec::with_capacity(cell_count);
+
         for (index, cell) in surface.cells().iter().enumerate() {
             annual_evaporation_mm.push(display_annual_water_total_mm(
                 "circulation_annual_evaporation_mm",
@@ -307,36 +417,107 @@ impl FormationDisplayCache {
                 index,
                 &monthly_precipitation[index],
             )?);
+            january_precipitation_mm.push(monthly_precipitation[index][0] * 365.0);
+            july_precipitation_mm.push(monthly_precipitation[index][6] * 365.0);
+            annual_orographic_precipitation_mm.push(display_annual_water_total_mm(
+                "circulation_annual_orographic_precipitation_mm",
+                index,
+                &monthly_orographic[index],
+            )?);
             mean_absorbed_shortwave_w_m2.push(climatological_monthly_mean(
                 &monthly_absorbed_shortwave[index],
             ));
-            mean_air_temperature_c.push(climatological_monthly_mean(&monthly_temperature[index]));
+            let temps = &monthly_temperature[index];
+            mean_air_temperature_c.push(climatological_monthly_mean(temps));
+            january_air_temperature_c.push(temps[0]);
+            july_air_temperature_c.push(temps[6]);
+            let (t_min, t_max) = temps
+                .iter()
+                .copied()
+                .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), v| {
+                    (lo.min(v), hi.max(v))
+                });
+            temperature_seasonality_c.push((t_max - t_min).max(0.0));
             mean_outgoing_longwave_w_m2.push(climatological_monthly_mean(
                 &monthly_outgoing_longwave[index],
             ));
+
+            let is_ocean = land_ocean.get(index) == Some(LandOceanKind::Ocean);
+            if is_ocean {
+                let lat_deg = cell.centroid.components()[2]
+                    .clamp(-1.0, 1.0)
+                    .asin()
+                    .to_degrees();
+                let band = (((lat_deg + 90.0) / 5.0).floor() as isize)
+                    .clamp(0, (SST_BANDS - 1) as isize) as usize;
+                let zonal_mean = if band_area_sum[band] > 0.0 {
+                    (band_sst_sum[band] / band_area_sum[band]) as f32
+                } else {
+                    annual_sst[index]
+                };
+                sst_zonal_anomaly_c.push(annual_sst[index] - zonal_mean);
+                sea_surface_height_anomaly_m.push(climatological_monthly_mean(&monthly_ssh[index]));
+            } else {
+                sst_zonal_anomaly_c.push(0.0);
+                sea_surface_height_anomaly_m.push(0.0);
+            }
+
+            let (east, north) = canonical_east_north_basis(cell.centroid);
+            let project_en = |vec: [f64; 3]| -> [f32; 2] {
+                [
+                    (east[0] * vec[0] + east[1] * vec[1] + east[2] * vec[2]) as f32,
+                    (north[0] * vec[0] + north[1] * vec[1] + north[2] * vec[2]) as f32,
+                ]
+            };
             let mut mean_wind = [0.0_f64; 3];
-            for month in &monthly_wind[index] {
-                for (axis, component) in month.iter().enumerate() {
-                    mean_wind[axis] += f64::from(*component);
+            let mut mean_curr = [0.0_f64; 3];
+            for month in 0..CLIMATE_MONTH_COUNT {
+                for axis in 0..3 {
+                    mean_wind[axis] += f64::from(monthly_wind[index][month][axis]);
+                    mean_curr[axis] += f64::from(monthly_current[index][month][axis]);
                 }
             }
-            for component in &mut mean_wind {
-                *component /= CLIMATE_MONTH_COUNT as f64;
+            for axis in 0..3 {
+                mean_wind[axis] /= CLIMATE_MONTH_COUNT as f64;
+                mean_curr[axis] /= CLIMATE_MONTH_COUNT as f64;
             }
-            let (east, north) = canonical_east_north_basis(cell.centroid);
-            let east_component =
-                east[0] * mean_wind[0] + east[1] * mean_wind[1] + east[2] * mean_wind[2];
-            let north_component =
-                north[0] * mean_wind[0] + north[1] * mean_wind[1] + north[2] * mean_wind[2];
-            prevailing_wind_m_s.push([east_component as f32, north_component as f32]);
+            let jan_w = monthly_wind[index][0].map(f64::from);
+            let jul_w = monthly_wind[index][6].map(f64::from);
+            let diff = [
+                jul_w[0] - jan_w[0],
+                jul_w[1] - jan_w[1],
+                jul_w[2] - jan_w[2],
+            ];
+            monsoon_reversal_m_s
+                .push((diff[0] * diff[0] + diff[1] * diff[1] + diff[2] * diff[2]).sqrt() as f32);
+            prevailing_wind_m_s.push(project_en(mean_wind));
+            january_wind_m_s.push(project_en(jan_w));
+            july_wind_m_s.push(project_en(jul_w));
+            surface_ocean_current_m_s.push(if is_ocean {
+                project_en(mean_curr)
+            } else {
+                [0.0, 0.0]
+            });
         }
         Ok(Self {
             annual_evaporation_mm,
             annual_precipitation_mm,
+            january_precipitation_mm,
+            july_precipitation_mm,
+            annual_orographic_precipitation_mm,
             mean_absorbed_shortwave_w_m2,
             mean_air_temperature_c,
+            january_air_temperature_c,
+            july_air_temperature_c,
+            temperature_seasonality_c,
             mean_outgoing_longwave_w_m2,
+            monsoon_reversal_m_s,
+            sst_zonal_anomaly_c,
+            sea_surface_height_anomaly_m,
             prevailing_wind_m_s,
+            january_wind_m_s,
+            july_wind_m_s,
+            surface_ocean_current_m_s,
         })
     }
 }
@@ -420,9 +601,12 @@ impl SphericalFormationFieldDocument {
             plate_count,
             surface.snapshot().total_cell_area().get(),
         )?;
-        let cache = FormationDisplayCache::build(surface.snapshot(), bundle.climate().fields())?;
-
         let terrain = formation_snapshot.terrain_fields();
+        let cache = FormationDisplayCache::build(
+            surface.snapshot(),
+            bundle.climate().fields(),
+            terrain.land_ocean(),
+        )?;
         let areas = surface.snapshot().cells();
         let total_area = surface.snapshot().total_cell_area().get();
         let crust_kinds = compatibility.crust_kinds().raw_values();
@@ -741,11 +925,52 @@ pub(super) fn formation_preferred_range(
     field: &FieldId,
 ) -> Option<DisplayRangeMode> {
     if [
+        circulation_mean_air_temperature_c_field_id(),
+        circulation_january_air_temperature_c_field_id(),
+        circulation_july_air_temperature_c_field_id(),
+    ]
+    .contains(field)
+    {
+        return ValueRange::new(TEMPERATURE_DISPLAY_MIN_C, TEMPERATURE_DISPLAY_MAX_C)
+            .ok()
+            .map(DisplayRangeMode::Manual);
+    }
+    if field == &circulation_temperature_seasonality_c_field_id() {
+        return ValueRange::new(0.0, TEMPERATURE_SEASONALITY_DISPLAY_MAX_C)
+            .ok()
+            .map(DisplayRangeMode::Manual);
+    }
+    if [
+        circulation_annual_precipitation_mm_field_id(),
+        circulation_january_precipitation_mm_field_id(),
+        circulation_july_precipitation_mm_field_id(),
+        circulation_annual_orographic_precipitation_mm_field_id(),
+    ]
+    .contains(field)
+    {
+        return ValueRange::new(0.0, PRECIPITATION_DISPLAY_MAX_MM_YR)
+            .ok()
+            .map(DisplayRangeMode::Manual);
+    }
+    if field == &circulation_monsoon_reversal_m_s_field_id() {
+        return ValueRange::new(0.0, MONSOON_REVERSAL_DISPLAY_MAX_M_S)
+            .ok()
+            .map(DisplayRangeMode::Manual);
+    }
+    if field == &circulation_sst_zonal_anomaly_c_field_id() {
+        return ValueRange::new(-SST_ANOMALY_DISPLAY_RADIUS_C, SST_ANOMALY_DISPLAY_RADIUS_C)
+            .ok()
+            .map(DisplayRangeMode::Manual);
+    }
+    if field == &circulation_sea_surface_height_anomaly_m_field_id() {
+        return ValueRange::new(-SSH_ANOMALY_DISPLAY_RADIUS_M, SSH_ANOMALY_DISPLAY_RADIUS_M)
+            .ok()
+            .map(DisplayRangeMode::Manual);
+    }
+    if [
         annual_local_runoff_mm_field_id(),
         circulation_annual_evaporation_mm_field_id(),
-        circulation_annual_precipitation_mm_field_id(),
         circulation_mean_absorbed_shortwave_w_m2_field_id(),
-        circulation_mean_air_temperature_c_field_id(),
         circulation_mean_outgoing_longwave_w_m2_field_id(),
         circulation_surface_albedo_field_id(),
         coastal_deposition_m_field_id(),

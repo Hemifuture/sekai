@@ -10,6 +10,7 @@ use crate::view::{
 
 const EDGE_KIND: u32 = 0;
 const VECTOR_KIND: u32 = 1;
+const VECTOR_GLYPH_WIDTH_PX: f32 = 3.2;
 
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -149,7 +150,7 @@ pub(super) fn prepare_map_overlay_instances(
                             origin[1] + direction[1] * glyph.length(),
                         ],
                         color: sample_palette(palette, glyph.color_position()).components(),
-                        width: 2.0,
+                        width: VECTOR_GLYPH_WIDTH_PX,
                         kind: VECTOR_KIND,
                         width_vector: [0.0; 2],
                     }
@@ -214,7 +215,7 @@ pub(super) fn prepare_globe_overlay_instances(
                         .radial()
                         .components()
                         .map(|component| component as f32),
-                    width: 2.0,
+                    width: VECTOR_GLYPH_WIDTH_PX,
                     end_or_direction: glyph.direction(),
                     length: glyph.length(),
                     color: sample_palette(palette, glyph.color_position()).components(),
@@ -520,7 +521,10 @@ mod tests {
                     .components()
                     .map(f32::to_bits)
             );
-            assert_eq!(actual.width.to_bits(), 2.0_f32.to_bits());
+            assert_eq!(
+                actual.width.to_bits(),
+                super::VECTOR_GLYPH_WIDTH_PX.to_bits()
+            );
             assert_eq!(actual.kind, VECTOR_KIND);
             assert_eq!(actual.width_vector, [0.0; 2]);
         }
@@ -547,7 +551,10 @@ mod tests {
                     .components()
                     .map(f32::to_bits)
             );
-            assert_eq!(actual.width.to_bits(), 2.0_f32.to_bits());
+            assert_eq!(
+                actual.width.to_bits(),
+                super::VECTOR_GLYPH_WIDTH_PX.to_bits()
+            );
             assert_eq!(actual.kind, VECTOR_KIND);
             assert_eq!(actual.width_vector, [0.0; 3]);
         }

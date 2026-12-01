@@ -60,8 +60,12 @@ impl AtlasFieldDocument {
             1,
         );
         let registry = atlas_field_registry().map_err(|e| e.to_string())?;
-        let cache = FormationDisplayCache::build(surface, snapshot.climate().fields())
-            .map_err(|e| e.to_string())?;
+        let cache = FormationDisplayCache::build(
+            surface,
+            snapshot.climate().fields(),
+            snapshot.fields().land_ocean(),
+        )
+        .map_err(|e| e.to_string())?;
         let source_cell_spacing_m =
             (surface.total_cell_area().get() / surface.cells().len() as f64).sqrt();
         let water = snapshot.source_water_field();

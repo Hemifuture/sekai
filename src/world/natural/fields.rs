@@ -886,6 +886,66 @@ pub fn circulation_prevailing_wind_m_s_field_id() -> FieldId {
     field_id("circulation_prevailing_wind_m_s")
 }
 
+/// Returns the stable January (NH winter) air-temperature field ID.
+pub fn circulation_january_air_temperature_c_field_id() -> FieldId {
+    field_id("circulation_january_air_temperature_c")
+}
+
+/// Returns the stable July (NH summer) air-temperature field ID.
+pub fn circulation_july_air_temperature_c_field_id() -> FieldId {
+    field_id("circulation_july_air_temperature_c")
+}
+
+/// Returns the stable annual air-temperature range (continentality) field ID.
+pub fn circulation_temperature_seasonality_c_field_id() -> FieldId {
+    field_id("circulation_temperature_seasonality_c")
+}
+
+/// Returns the stable January annualized precipitation field ID.
+pub fn circulation_january_precipitation_mm_field_id() -> FieldId {
+    field_id("circulation_january_precipitation_mm")
+}
+
+/// Returns the stable July annualized precipitation field ID.
+pub fn circulation_july_precipitation_mm_field_id() -> FieldId {
+    field_id("circulation_july_precipitation_mm")
+}
+
+/// Returns the stable annual orographic precipitation field ID.
+pub fn circulation_annual_orographic_precipitation_mm_field_id() -> FieldId {
+    field_id("circulation_annual_orographic_precipitation_mm")
+}
+
+/// Returns the stable seasonal monsoon wind-reversal magnitude `|u_Jul - u_Jan|` field ID.
+pub fn circulation_monsoon_reversal_m_s_field_id() -> FieldId {
+    field_id("circulation_monsoon_reversal_m_s")
+}
+
+/// Returns the stable January (NH winter) near-surface wind vector field ID.
+pub fn circulation_january_wind_m_s_field_id() -> FieldId {
+    field_id("circulation_january_wind_m_s")
+}
+
+/// Returns the stable July (NH summer) near-surface wind vector field ID.
+pub fn circulation_july_wind_m_s_field_id() -> FieldId {
+    field_id("circulation_july_wind_m_s")
+}
+
+/// Returns the stable annual-mean surface ocean current vector field ID.
+pub fn circulation_surface_ocean_current_m_s_field_id() -> FieldId {
+    field_id("circulation_surface_ocean_current_m_s")
+}
+
+/// Returns the stable zonal sea-surface temperature anomaly (warm/cold current) field ID.
+pub fn circulation_sst_zonal_anomaly_c_field_id() -> FieldId {
+    field_id("circulation_sst_zonal_anomaly_c")
+}
+
+/// Returns the stable annual-mean sea-surface height anomaly (SSH) field ID.
+pub fn circulation_sea_surface_height_anomaly_m_field_id() -> FieldId {
+    field_id("circulation_sea_surface_height_anomaly_m")
+}
+
 /// Builds the V1 formation-product field registry with sphere-area-safe limits.
 ///
 /// The registry covers the P2v5→P5 product surface: evolved crust identity,
@@ -1321,7 +1381,31 @@ fn current_surface_schemas() -> Result<Vec<FieldSchema>, FieldSchemaError> {
             annual_precipitation.clone(),
             FieldDomain::Cells,
             custom_unit("millimeter-per-year", "mm/year"),
-            FieldPaletteHint::Sequential,
+            FieldPaletteHint::Precipitation,
+            0,
+            Vec::new(),
+        )?,
+        unbounded_scalar_schema(
+            circulation_january_precipitation_mm_field_id(),
+            FieldDomain::Cells,
+            custom_unit("millimeter-per-year", "mm/year"),
+            FieldPaletteHint::Precipitation,
+            0,
+            Vec::new(),
+        )?,
+        unbounded_scalar_schema(
+            circulation_july_precipitation_mm_field_id(),
+            FieldDomain::Cells,
+            custom_unit("millimeter-per-year", "mm/year"),
+            FieldPaletteHint::Precipitation,
+            0,
+            Vec::new(),
+        )?,
+        unbounded_scalar_schema(
+            circulation_annual_orographic_precipitation_mm_field_id(),
+            FieldDomain::Cells,
+            custom_unit("millimeter-per-year", "mm/year"),
+            FieldPaletteHint::Precipitation,
             0,
             Vec::new(),
         )?,
@@ -1341,7 +1425,37 @@ fn current_surface_schemas() -> Result<Vec<FieldSchema>, FieldSchemaError> {
             custom_unit("degree-celsius", "°C"),
             AIR_TEMPERATURE_MIN_C,
             AIR_TEMPERATURE_MAX_C,
-            FieldPaletteHint::Diverging,
+            FieldPaletteHint::Temperature,
+            1,
+            Vec::new(),
+        )?,
+        scalar_schema(
+            circulation_january_air_temperature_c_field_id(),
+            FieldDomain::Cells,
+            custom_unit("degree-celsius", "°C"),
+            AIR_TEMPERATURE_MIN_C,
+            AIR_TEMPERATURE_MAX_C,
+            FieldPaletteHint::Temperature,
+            1,
+            Vec::new(),
+        )?,
+        scalar_schema(
+            circulation_july_air_temperature_c_field_id(),
+            FieldDomain::Cells,
+            custom_unit("degree-celsius", "°C"),
+            AIR_TEMPERATURE_MIN_C,
+            AIR_TEMPERATURE_MAX_C,
+            FieldPaletteHint::Temperature,
+            1,
+            Vec::new(),
+        )?,
+        scalar_schema(
+            circulation_temperature_seasonality_c_field_id(),
+            FieldDomain::Cells,
+            custom_unit("degree-celsius", "°C"),
+            0.0,
+            TEMPERATURE_SEASONALITY_MAX_C,
+            FieldPaletteHint::Sequential,
             1,
             Vec::new(),
         )?,
@@ -1355,10 +1469,49 @@ fn current_surface_schemas() -> Result<Vec<FieldSchema>, FieldSchemaError> {
             1,
             vec![mean_absorbed_shortwave, mean_air_temperature],
         )?,
+        unbounded_scalar_schema(
+            circulation_monsoon_reversal_m_s_field_id(),
+            FieldDomain::Cells,
+            custom_unit("meter-per-second", "m/s"),
+            FieldPaletteHint::Sequential,
+            1,
+            Vec::new(),
+        )?,
+        unbounded_scalar_schema(
+            circulation_sst_zonal_anomaly_c_field_id(),
+            FieldDomain::Cells,
+            custom_unit("degree-celsius", "°C"),
+            FieldPaletteHint::Anomaly,
+            1,
+            vec![land_ocean.clone()],
+        )?,
+        unbounded_scalar_schema(
+            circulation_sea_surface_height_anomaly_m_field_id(),
+            FieldDomain::Cells,
+            custom_unit("meter", "m"),
+            FieldPaletteHint::Anomaly,
+            2,
+            vec![land_ocean.clone()],
+        )?,
         vector_schema(
             prevailing_wind.clone(),
             custom_unit("meter-per-second", "m/s"),
             Vec::new(),
+        )?,
+        vector_schema(
+            circulation_january_wind_m_s_field_id(),
+            custom_unit("meter-per-second", "m/s"),
+            Vec::new(),
+        )?,
+        vector_schema(
+            circulation_july_wind_m_s_field_id(),
+            custom_unit("meter-per-second", "m/s"),
+            Vec::new(),
+        )?,
+        vector_schema(
+            circulation_surface_ocean_current_m_s_field_id(),
+            custom_unit("meter-per-second", "m/s"),
+            vec![land_ocean.clone()],
         )?,
         scalar_schema(
             surface_albedo,

@@ -202,6 +202,10 @@ fn palette_matches_hint(palette: PaletteId, hint: FieldPaletteHint) -> bool {
         (palette, hint),
         (PaletteId::Sequential, FieldPaletteHint::Sequential)
             | (PaletteId::Diverging, FieldPaletteHint::Diverging)
+            | (PaletteId::Temperature, FieldPaletteHint::Temperature)
+            | (PaletteId::Precipitation, FieldPaletteHint::Precipitation)
+            | (PaletteId::Anomaly, FieldPaletteHint::Anomaly)
+            | (PaletteId::VectorFlow, FieldPaletteHint::Vector)
             | (PaletteId::Hypsometric, FieldPaletteHint::Hypsometric)
             | (PaletteId::Categorical, FieldPaletteHint::Categorical)
             | (PaletteId::LandOcean, FieldPaletteHint::LandOcean)

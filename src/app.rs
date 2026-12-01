@@ -63,9 +63,10 @@ use crate::{
         },
         spherical::{
             apply_spherical_canvas_action, derived_pick_rows, interact_spherical_canvas,
-            queue_spherical_canvas_callback, show_spherical_controls, show_spherical_derived_pick,
-            show_spherical_inspector, SphericalCanvasAction, SphericalCanvasState,
-            SphericalDerivedPick, SphericalInspectorCache,
+            paint_spherical_canvas_legend, queue_spherical_canvas_callback,
+            show_spherical_controls, show_spherical_derived_pick, show_spherical_inspector,
+            SphericalCanvasAction, SphericalCanvasState, SphericalDerivedPick,
+            SphericalInspectorCache,
         },
     },
     view::{DisplayRevisionClock, VectorGlyphLod},
@@ -1549,6 +1550,43 @@ impl TemplateApp {
         renderer.set_river_segments(&render_state.device, &render_state.queue, &map, &globe);
     }
 
+    fn upload_coastline_segments(
+        presentation: &PublishedSphericalPresentation,
+        renderer: &mut crate::gpu::spherical::SphericalFieldRenderer,
+        render_state: &RenderState,
+    ) {
+        let Ok(catalog) = presentation.document().catalog_for_ui() else {
+            renderer.clear_coastline_segments();
+            return;
+        };
+        let land_ocean_id = crate::world::natural::land_ocean_field_id();
+        let Some(land_ocean) = catalog
+            .get(&land_ocean_id)
+            .and_then(|entry| entry.view())
+            .and_then(|view| view.category_values())
+        else {
+            renderer.clear_coastline_segments();
+            return;
+        };
+        let surface = presentation.document().surface_for_ui();
+        let is_coast_edge: Vec<bool> = surface
+            .edges()
+            .iter()
+            .map(|edge| {
+                let a = edge.cells[0].raw() as usize;
+                let b = edge.cells[1].raw() as usize;
+                land_ocean.get(a) != land_ocean.get(b)
+            })
+            .collect();
+        renderer.set_coastline_segments(
+            &render_state.device,
+            &render_state.queue,
+            presentation.map(),
+            presentation.globe(),
+            &is_coast_edge,
+        );
+    }
+
     /// Returns the formation profile surface of the selected tier and radius, from the
     /// ready geometry when it matches and otherwise built here.
     ///
@@ -2224,6 +2262,7 @@ impl TemplateApp {
             );
             projected
         });
+        Self::upload_coastline_segments(&published, &mut renderer, render_state);
         Ok(PreparedWorldPublication {
             token: completion.token,
             cancellation: pending.cancellation.clone(),
@@ -2543,6 +2582,11 @@ impl TemplateApp {
                             Some(std::sync::Arc::new((vertices, indices)));
                     }
                     self.upload_river_segments(renderer, &render_state);
+                    self.spherical_presentation.read_resource(|current| {
+                        if let Some(published) = current.as_ref() {
+                            Self::upload_coastline_segments(published, renderer, &render_state);
+                        }
+                    });
                 }
                 self.spherical_runtime_error = None;
             }
@@ -2597,6 +2641,12 @@ impl TemplateApp {
             let queued = self.spherical_presentation.read_resource(|current| {
                 current.as_ref().is_some_and(|presentation| {
                     queue_spherical_canvas_callback(
+                        ui,
+                        presentation,
+                        &self.spherical_canvas_state,
+                        rect,
+                    );
+                    paint_spherical_canvas_legend(
                         ui,
                         presentation,
                         &self.spherical_canvas_state,
