@@ -72,8 +72,6 @@ pub enum SphericalCanvasAction {
     SetCoastlinesVisible(bool),
     /// Shows or hides river polylines across terrain and climate views.
     SetRiversVisible(bool),
-    /// Shows or hides Imhof cartographic hillshade relief over the map.
-    SetHillshadeVisible(bool),
     /// Shows or hides cartographic isolines (0 °C frost isotherm and elevation contours).
     SetIsolinesVisible(bool),
     /// Shows or hides the dedicated right-hand hover inspection panel.
@@ -193,7 +191,6 @@ pub struct SphericalCanvasState {
     show_graticule: bool,
     show_coastlines: bool,
     show_rivers: bool,
-    show_hillshade: bool,
     show_isolines: bool,
     show_hover_panel: bool,
     composite_layers: Vec<CompositeOverlayLayer>,
@@ -221,7 +218,6 @@ impl Default for SphericalCanvasState {
             show_graticule: true,
             show_coastlines: true,
             show_rivers: true,
-            show_hillshade: true,
             show_isolines: true,
             show_hover_panel: true,
             composite_layers: Vec::new(),
@@ -355,13 +351,6 @@ impl SphericalCanvasState {
             SphericalCanvasAction::SetRiversVisible(visible) => {
                 self.show_rivers = visible;
                 Ok(SphericalCanvasInvalidation::ACTIVE_PRESENTER_UNIFORM)
-            }
-            SphericalCanvasAction::SetHillshadeVisible(visible) => {
-                if self.show_hillshade != visible {
-                    self.show_hillshade = visible;
-                    self.composite_dirty = true;
-                }
-                Ok(SphericalCanvasInvalidation::NONE)
             }
             SphericalCanvasAction::SetIsolinesVisible(visible) => {
                 if self.show_isolines != visible {
@@ -531,11 +520,6 @@ impl SphericalCanvasState {
     /// Returns the fixed-size display-only vector animation state.
     pub const fn vector_animation(&self) -> VectorAnimationUniform {
         self.vector_animation
-    }
-
-    /// Returns whether Imhof cartographic hillshade relief is enabled.
-    pub const fn show_hillshade(&self) -> bool {
-        self.show_hillshade
     }
 
     /// Returns whether cartographic isolines (0 °C frost line and contours) are enabled.
@@ -840,7 +824,6 @@ impl SphericalCanvasStateWire {
             show_graticule: true,
             show_coastlines: true,
             show_rivers: true,
-            show_hillshade: true,
             show_isolines: true,
             show_hover_panel: true,
             composite_layers: Vec::new(),
@@ -1138,7 +1121,6 @@ impl SphericalCanvasPreferencesWire {
             show_graticule: true,
             show_coastlines: true,
             show_rivers: true,
-            show_hillshade: true,
             show_isolines: true,
             show_hover_panel: true,
             composite_layers: Vec::new(),
@@ -1812,14 +1794,13 @@ fn show_quick_overlay_bar(
         show_composite_overlay_picker(ui, presentation, state, actions);
     });
 
-    // Popover 2: Cartographic map elements (hillshade, isolines, coastlines, rivers, graticule).
-    let active_elements = usize::from(state.show_hillshade)
-        + usize::from(state.show_isolines)
+    // Popover 2: Cartographic map elements (isolines, coastlines, rivers, graticule).
+    let active_elements = usize::from(state.show_isolines)
         + usize::from(state.show_coastlines)
         + usize::from(state.show_rivers)
         + usize::from(state.show_graticule);
     let elem_button = egui::Button::new(
-        egui::RichText::new(format!("要素 ({active_elements}/5)"))
+        egui::RichText::new(format!("要素 ({active_elements}/4)"))
             .size(11.5)
             .color(theme::rgb(p.ink_secondary)),
     )
@@ -1835,13 +1816,6 @@ fn show_quick_overlay_bar(
                 .color(theme::rgb(p.ink_primary)),
         );
         ui.add_space(4.0);
-        let mut hillshade = state.show_hillshade;
-        if ui
-            .checkbox(&mut hillshade, "山体阴影（Imhof 立体感）")
-            .changed()
-        {
-            actions.push(SphericalCanvasAction::SetHillshadeVisible(hillshade));
-        }
         let mut isolines = state.show_isolines;
         if ui
             .checkbox(&mut isolines, "等值线（0 °C / 1500·3000 m）")

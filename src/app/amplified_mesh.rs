@@ -1084,18 +1084,6 @@ pub(super) fn build_river_polylines(
     context: &AmplifiedDetailContext,
     selection: &DetailSelection,
 ) -> Vec<RiverPolylineSegment> {
-    if let DetailEvaluator::Atlas { document, .. } = &context.evaluator {
-        return document
-            .snapshot()
-            .rivers()
-            .iter()
-            .map(|river| RiverPolylineSegment {
-                start: river.endpoints[0],
-                end: river.endpoints[1],
-                width_m: None,
-            })
-            .collect();
-    }
     if context.river_cells.is_empty() {
         return Vec::new();
     }

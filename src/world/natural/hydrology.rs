@@ -26,6 +26,24 @@ pub const CLIMATOLOGICAL_YEAR_SECONDS: f64 = 31_556_952.0;
 /// exactly `86_400 s`; climatological rate/total conversions share this one
 /// domain fact instead of restating the number in presentation code.
 pub const MEAN_SOLAR_DAY_SECONDS: f64 = 86_400.0;
+/// Hydraulic geometry width coefficient `a` in `w = a * Q^0.5` (Leopold & Maddock 1953).
+pub const HYDRAULIC_RIVER_WIDTH_COEFFICIENT: f64 = 5.0;
+/// Minimum published physical river channel width in metres.
+pub const HYDRAULIC_RIVER_WIDTH_MIN_M: f64 = 2.0;
+/// Maximum published physical river channel width in metres.
+pub const HYDRAULIC_RIVER_WIDTH_MAX_M: f64 = 5_000.0;
+
+/// Computes bankfull river channel width in metres from mean annual discharge (m³/s)
+/// using Leopold & Maddock (1953) downstream hydraulic geometry (`w = a * Q^0.5`).
+pub fn hydraulic_river_width_m(mean_discharge_m3_s: f64) -> f64 {
+    let q = if mean_discharge_m3_s.is_finite() {
+        mean_discharge_m3_s.max(0.0)
+    } else {
+        0.0
+    };
+    (HYDRAULIC_RIVER_WIDTH_COEFFICIENT * q.sqrt())
+        .clamp(HYDRAULIC_RIVER_WIDTH_MIN_M, HYDRAULIC_RIVER_WIDTH_MAX_M)
+}
 /// Uniform mean month duration used for every climatological month.
 pub const SECONDS_PER_CLIMATOLOGICAL_MONTH: f64 = CLIMATOLOGICAL_YEAR_SECONDS / MONTH_COUNT as f64;
 /// Largest representable V1 Strahler stream order.

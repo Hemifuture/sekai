@@ -940,7 +940,6 @@ pub struct TemplateApp {
     amplified_detail: Option<AmplifiedDetailEngine>,
     river_polylines: Option<std::sync::Arc<Vec<crate::view::RiverPolylineSegment>>>,
     river_radius_m: Option<f64>,
-    hillshade_cache: Option<Vec<[f32; 4]>>,
     /// The active mesh's pre-projected map geometry (worker-produced;
     /// recomputed on the UI thread only when the projection changes).
     amplified_map_projected:
@@ -1114,7 +1113,6 @@ impl Default for TemplateApp {
             amplified_detail: None,
             river_polylines: None,
             river_radius_m: None,
-            hillshade_cache: None,
             formation_geometry: None,
             world_build: None,
             pending_open_build: None,
@@ -1364,7 +1362,6 @@ impl TemplateApp {
             .insert::<crate::gpu::spherical::SphericalFieldRenderer>(renderer);
         self.spherical_canvas_state
             .replace_field_state(published.state().clone());
-        self.hillshade_cache = None;
         self.spherical_canvas_state.mark_composite_dirty();
         self.spherical_presentation.with_resource(|current| {
             *current = Some(published);
@@ -1493,7 +1490,6 @@ impl TemplateApp {
             .field_state()
             .layer_visibility()
             .amplified
-            || self.spherical_canvas_state.show_hillshade()
             || !self.spherical_canvas_state.composite_layers().is_empty();
         if !needs_amplified {
             return;
@@ -1738,42 +1734,21 @@ impl TemplateApp {
         else {
             return;
         };
-        let hillshade_enabled = self.spherical_canvas_state.show_hillshade();
         let isolines_enabled = self.spherical_canvas_state.show_isolines();
         let active_layers = self.spherical_canvas_state.composite_layers().to_vec();
         let opacity = self.spherical_canvas_state.composite_opacity();
         let selected_month = self.spherical_canvas_state.selected_month();
-        let mut hillshade_cache = self.hillshade_cache.take();
         self.spherical_presentation.read_resource(|current| {
             let Some(presentation) = current.as_ref() else {
                 renderer.clear_composite_overlay();
                 renderer.clear_isoline_segments();
                 return;
             };
-            let surface = presentation.document().surface_for_ui();
-            if hillshade_enabled
-                && hillshade_cache
-                    .as_ref()
-                    .is_none_or(|cached| cached.len() != surface.cells().len())
-            {
-                if let Ok(catalog) = presentation.document().catalog_for_ui() {
-                    if let Some(el) = catalog
-                        .get(&surface_elevation_m_field_id())
-                        .and_then(|e| e.view())
-                        .and_then(|v| v.scalar_values())
-                    {
-                        hillshade_cache =
-                            Some(composite_overlay::compute_hillshade_rgba(surface, el));
-                    }
-                }
-            }
             if let Some(colors) = composite_overlay::build_composite_overlay_rgba(
                 presentation,
                 &active_layers,
                 opacity,
-                hillshade_enabled,
                 selected_month,
-                hillshade_cache.as_deref(),
             ) {
                 renderer.set_composite_overlay_colors(
                     &render_state.device,
@@ -1797,7 +1772,6 @@ impl TemplateApp {
                 renderer.clear_isoline_segments();
             }
         });
-        self.hillshade_cache = hillshade_cache;
     }
 
     /// Returns the formation profile surface of the selected tier and radius, from the
@@ -2038,6 +2012,7 @@ impl TemplateApp {
             } else {
                 result.as_ref().ok().and_then(|candidate| {
                     if let SphericalWorldFieldDocument::CivAtlas(document) = candidate.document() {
+                        let published_rivers = document.snapshot().rivers();
                         let detail = Arc::new(amplified_mesh::AmplifiedDetailContext {
                             evaluator: atlas_detail::DetailEvaluator::atlas(
                                 Arc::clone(document),
@@ -2046,9 +2021,18 @@ impl TemplateApp {
                             .ok()?,
                             sea_level_m: 0.0,
                             display_radius_m: f64::from(document.display_radius_m),
-                            river_cells: Vec::new(),
-                            river_orders: Vec::new(),
-                            river_drainage_area_km2: Vec::new(),
+                            river_cells: published_rivers
+                                .iter()
+                                .map(|river| (river.from_cell, river.to_cell))
+                                .collect(),
+                            river_orders: published_rivers
+                                .iter()
+                                .map(|river| river.strahler_order)
+                                .collect(),
+                            river_drainage_area_km2: published_rivers
+                                .iter()
+                                .map(|river| river.drainage_area_km2)
+                                .collect(),
                         });
                         let selection = amplified_mesh::select_detail_batches(
                             &detail,
@@ -2625,7 +2609,6 @@ impl TemplateApp {
             .insert::<crate::gpu::spherical::SphericalFieldRenderer>(prepared.renderer);
         self.spherical_canvas_state
             .replace_field_state(prepared.published.state().clone());
-        self.hillshade_cache = None;
         self.spherical_canvas_state.mark_composite_dirty();
         self.site_climatology.synchronize_world(Some(
             *prepared.published.source().build_result_hash().as_bytes(),

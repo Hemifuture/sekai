@@ -1,5 +1,5 @@
-//! Pure presentation compositor for Imhof-style cartographic hillshade,
-//! multi-selected semi-transparent data overlays, and Voronoi-edge isolines.
+//! Pure presentation compositor for multi-selected semi-transparent data
+//! overlays and Voronoi-edge isolines.
 //!
 //! Emits two RGBA slots per Voronoi cell — `[cell * 2 + 0]` (fine-LOD dry land)
 //! and `[cell * 2 + 1]` (fine-LOD water) — so coastal peninsulas, islands, and
@@ -27,15 +27,7 @@ use crate::world::natural::{
     surface_elevation_m_field_id, surface_terrain_slope_deg_field_id, surface_water_kind_field_id,
     SurfaceWaterKind, CLIMATE_MONTH_COUNT,
 };
-use crate::world::spatial::{canonical_east_north_basis, SphericalSurfaceSnapshot};
-
-/// Swiss-atlas directional illumination (azimuth 315° NW, altitude 40°) with
-/// Imhof aerial-perspective warm highlights and cool slate-indigo shadows.
-const HILLSHADE_SUN_ELEV_RAD: f64 = 40.0 * std::f64::consts::PI / 180.0;
-const HILLSHADE_VERTICAL_EXAGGERATION: f64 = 20.0;
-const HILLSHADE_HIGHLIGHT_RGB: [f32; 3] = [0.95, 0.92, 0.84];
-const HILLSHADE_SHADOW_RGB: [f32; 3] = [0.04, 0.06, 0.11];
-const OCEAN_HILLSHADE_SCALE: f32 = 0.32;
+use crate::world::spatial::SphericalSurfaceSnapshot;
 
 /// Sea-ice freezing point of standard seawater (°C) for seasonal ice cover mask.
 const SEA_ICE_FREEZING_C: f32 = -1.8;
@@ -63,116 +55,18 @@ fn composite_over(acc: &mut [f32; 4], rgb: [f32; 3], alpha: f32) {
     acc[3] = a + acc[3] * inv;
 }
 
-/// Computes full-strength per-cell Imhof cartographic hillshade (`[r, g, b, alpha]`
-/// straight linear RGBA) from the spherical Voronoi least-squares elevation gradient.
-/// Water leaves modulate alpha by `OCEAN_HILLSHADE_SCALE` during compositing.
-pub(crate) fn compute_hillshade_rgba(
-    surface: &SphericalSurfaceSnapshot,
-    elevation_m: &[f32],
-) -> Vec<[f32; 4]> {
-    let n = surface.cells().len();
-    if elevation_m.len() != n {
-        return vec![[0.0; 4]; n];
-    }
-    let radius_m = surface.radius().get();
-    let (sin_el, cos_el) = HILLSHADE_SUN_ELEV_RAD.sin_cos();
-    let inv_sqrt2 = std::f64::consts::FRAC_1_SQRT_2;
-    let sun_e = -cos_el * inv_sqrt2;
-    let sun_n = cos_el * inv_sqrt2;
-    let sun_z = sin_el;
-
-    let mut sxx = vec![0.0_f64; n];
-    let mut sxy = vec![0.0_f64; n];
-    let mut syy = vec![0.0_f64; n];
-    let mut sxz = vec![0.0_f64; n];
-    let mut syz = vec![0.0_f64; n];
-
-    let cells = surface.cells();
-    let bases: Vec<([f64; 3], [f64; 3])> = cells
-        .iter()
-        .map(|cell| canonical_east_north_basis(cell.centroid))
-        .collect();
-
-    for edge in surface.edges() {
-        let a = edge.cells[0].raw() as usize;
-        let b = edge.cells[1].raw() as usize;
-        let za = f64::from(elevation_m[a]);
-        let zb = f64::from(elevation_m[b]);
-        if !za.is_finite() || !zb.is_finite() {
-            continue;
-        }
-        let pa = cells[a].centroid.components();
-        let pb = cells[b].centroid.components();
-        let dp_ab = [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]];
-        let (ea, na) = bases[a];
-        let dxa = (dp_ab[0] * ea[0] + dp_ab[1] * ea[1] + dp_ab[2] * ea[2]) * radius_m;
-        let dya = (dp_ab[0] * na[0] + dp_ab[1] * na[1] + dp_ab[2] * na[2]) * radius_m;
-        let dza = zb - za;
-        sxx[a] += dxa * dxa;
-        sxy[a] += dxa * dya;
-        syy[a] += dya * dya;
-        sxz[a] += dxa * dza;
-        syz[a] += dya * dza;
-
-        let (eb, nb) = bases[b];
-        let dxb = (-dp_ab[0] * eb[0] - dp_ab[1] * eb[1] - dp_ab[2] * eb[2]) * radius_m;
-        let dyb = (-dp_ab[0] * nb[0] - dp_ab[1] * nb[1] - dp_ab[2] * nb[2]) * radius_m;
-        let dzb = za - zb;
-        sxx[b] += dxb * dxb;
-        sxy[b] += dxb * dyb;
-        syy[b] += dyb * dyb;
-        sxz[b] += dxb * dzb;
-        syz[b] += dyb * dzb;
-    }
-
-    let mut out = vec![[0.0_f32; 4]; n];
-    for idx in 0..n {
-        let det = sxx[idx] * syy[idx] - sxy[idx] * sxy[idx];
-        if det.abs() <= 1e-12 {
-            continue;
-        }
-        let dz_dx = (syy[idx] * sxz[idx] - sxy[idx] * syz[idx]) / det;
-        let dz_dy = (sxx[idx] * syz[idx] - sxy[idx] * sxz[idx]) / det;
-        let gx = -dz_dx * HILLSHADE_VERTICAL_EXAGGERATION;
-        let gy = -dz_dy * HILLSHADE_VERTICAL_EXAGGERATION;
-        let inv_len = 1.0 / (gx * gx + gy * gy + 1.0).sqrt();
-        let dot = (gx * sun_e + gy * sun_n + sun_z) * inv_len;
-        let delta = (dot - sun_z) as f32;
-        if delta > 0.0 {
-            let alpha = (delta * 0.72).clamp(0.0, 0.25);
-            out[idx] = [
-                HILLSHADE_HIGHLIGHT_RGB[0],
-                HILLSHADE_HIGHLIGHT_RGB[1],
-                HILLSHADE_HIGHLIGHT_RGB[2],
-                alpha,
-            ];
-        } else {
-            let alpha = ((-delta) * 0.92).clamp(0.0, 0.42);
-            out[idx] = [
-                HILLSHADE_SHADOW_RGB[0],
-                HILLSHADE_SHADOW_RGB[1],
-                HILLSHADE_SHADOW_RGB[2],
-                alpha,
-            ];
-        }
-    }
-    out
-}
-
 /// Builds the dual-slot per-cell linear RGBA composite buffer (`2 * cell_count`):
-/// - `[cell * 2 + 0]` = fine-LOD dry-land composite (land + global layers + full hillshade)
-/// - `[cell * 2 + 1]` = fine-LOD water composite (ocean + global layers + subtle bathymetry hillshade)
+/// - `[cell * 2 + 0]` = fine-LOD dry-land composite (land + global layers)
+/// - `[cell * 2 + 1]` = fine-LOD water composite (ocean + global layers)
 ///
-/// Returns `None` when neither hillshade nor any translucent layer is active.
+/// Returns `None` when no translucent layer is active.
 pub(crate) fn build_composite_overlay_rgba(
     presentation: &PublishedSphericalPresentation,
     active_layers: &[CompositeOverlayLayer],
     layer_opacity: f32,
-    hillshade_enabled: bool,
     selected_month: Option<usize>,
-    cached_hillshade: Option<&[[f32; 4]]>,
 ) -> Option<Vec<[f32; 4]>> {
-    if !hillshade_enabled && active_layers.is_empty() {
+    if active_layers.is_empty() {
         return None;
     }
     let surface = presentation.document().surface_for_ui();
@@ -201,20 +95,6 @@ pub(crate) fn build_composite_overlay_rgba(
             }
         })
         .collect();
-
-    let computed_hillshade;
-    let hillshade: Option<&[[f32; 4]]> = if hillshade_enabled {
-        if let Some(cached) = cached_hillshade.filter(|h| h.len() == n) {
-            Some(cached)
-        } else if let Some(el) = elevation {
-            computed_hillshade = compute_hillshade_rgba(surface, el);
-            Some(&computed_hillshade)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
 
     let month_idx = selected_month.map(|m| m.min(CLIMATE_MONTH_COUNT - 1));
     let monthly_sst_zonal = if active_layers.contains(&CompositeOverlayLayer::SstAnomaly) {
@@ -612,18 +492,6 @@ pub(crate) fn build_composite_overlay_rgba(
                     }
                 }
             }
-        }
-    }
-
-    if let Some(hs) = hillshade {
-        for i in 0..n {
-            let h = hs[i];
-            composite_over(&mut accum[i * 2], [h[0], h[1], h[2]], h[3]);
-            composite_over(
-                &mut accum[i * 2 + 1],
-                [h[0], h[1], h[2]],
-                h[3] * OCEAN_HILLSHADE_SCALE,
-            );
         }
     }
 

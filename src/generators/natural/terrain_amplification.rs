@@ -54,14 +54,11 @@ const RELIEF_REFERENCE_M: f64 = 900.0;
 const RELIEF_FLOOR: f64 = 0.05;
 
 // River carving (spec §7, amendment A4/A10). Hydraulic geometry after
-// Leopold & Maddock 1953: width w = a·Q^0.5, depth d ∝ Q^0.4.
-const RIVER_WIDTH_COEFFICIENT: f64 = 5.0;
+// Leopold & Maddock 1953: width via SSOT `hydraulic_river_width_m`, depth d ∝ Q^0.4.
 const RIVER_DEPTH_COEFFICIENT: f64 = 2.0;
 const RIVER_DEPTH_EXPONENT: f64 = 0.4;
 const RIVER_DEPTH_MIN_M: f64 = 3.0;
 const RIVER_DEPTH_MAX_M: f64 = 80.0;
-const RIVER_WIDTH_MIN_M: f64 = 2.0;
-const RIVER_WIDTH_MAX_M: f64 = 5_000.0;
 /// V-shaped valley wall (~19°) in high relief.
 const VALLEY_SLOPE_STEEP: f64 = 0.35;
 /// Near-flat floodplain apron in low relief.
@@ -603,8 +600,7 @@ impl TerrainAmplifier {
             let from = segment.from().raw();
             let to = segment.to().raw();
             let discharge = f64::from(segment.mean_discharge_m3_s()).max(0.0);
-            let width_m = (RIVER_WIDTH_COEFFICIENT * discharge.sqrt())
-                .clamp(RIVER_WIDTH_MIN_M, RIVER_WIDTH_MAX_M);
+            let width_m = crate::world::natural::hydraulic_river_width_m(discharge);
             let bed_from = bed_m[&from];
             let from_id = segment.from();
             let to_id = segment.to();

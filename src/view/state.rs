@@ -215,7 +215,7 @@ fn palette_matches_hint(palette: PaletteId, hint: FieldPaletteHint) -> bool {
 }
 
 /// One selectable semi-transparent overlay layer that can be stacked over any
-/// base map alongside hillshade, isolines, coastlines, rivers, and vectors.
+/// base map alongside isolines, coastlines, rivers, and vectors.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
 )]

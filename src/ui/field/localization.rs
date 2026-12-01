@@ -18,15 +18,16 @@ pub(crate) const ATLAS_AUTHOR_DETAILS_LABEL: &str = "地形形状（作者初态
 pub(crate) const ATLAS_SOURCE_DETAILS_LABEL: &str = "来源、尺度与已解析范围";
 pub(crate) const ATLAS_MONTHLY_RUNOFF_LABEL: &str = "全球逐月汇流（m³/s）";
 pub(crate) const ATLAS_BUDGET_MONTH_LABEL: &str = "月份";
-pub(crate) const ATLAS_RUNOFF_TERMS: [&str; 5] = [
+pub(crate) const ATLAS_RUNOFF_TERMS: [&str; 6] = [
     "陆地产生的径流",
     "湖面直接降水",
     "入海流量",
+    "湖面蒸发",
     "湖泊滞留",
     "干洼地滞留",
 ];
 pub(crate) const ATLAS_MONTHLY_RUNOFF_HINT: &str =
-    "各项均为所选月份的平均流率。库存和湖面取初始地形，本阶段仅计算来水去向。";
+    "各项均为所选月份的平均流率。湖泊按 Priestley–Taylor 蒸发扣除，库存和湖面取初始地形。";
 pub(crate) const ATLAS_INTEGER_LABELS: [&str; 3] = ["来源请求格数", "板块数", "大陆数（0 为自动）"];
 pub(crate) const ATLAS_SHAPE_LABELS: [&str; 8] = [
     "初态陆地比例",
@@ -40,7 +41,7 @@ pub(crate) const ATLAS_SHAPE_LABELS: [&str; 8] = [
 ];
 pub(crate) const ATLAS_SCOPE_HINT: &str =
     "地形采用固定规范尺度与地球参考半径；气候质量不改变来源格数。";
-pub(crate) const ATLAS_HYDROLOGY_HINT: &str = "海岸按细地形床面与海洋来源的连通性判定。海峡或分水岭窄于连通支持尺度时仍可能未解析。河流沿来源格按当前降水汇流，线宽为显示样式。湖面取初态，湖蒸发和地下水未解析。站点统计为来源格尺度。";
+pub(crate) const ATLAS_HYDROLOGY_HINT: &str = "海岸与湖岸均按细地形床面连通性判定。河流按填洼后最陡坡汇流，依流量与 Strahler 级数呈现水力河宽与平滑曲流，并在细水陆边界截断。湖面按 Priestley–Taylor 扣除蒸发，地下水未解析。站点统计为来源格尺度。";
 pub(crate) const ATLAS_PERFORMANCE_HINT: &str =
     "草稿／标准使用快速诊断气候（来源格直算），高档使用 C2 流体精算；完成海岸连通性与当前视图 GPU 安装后发布地图。";
 pub(crate) const ATLAS_DISPLAY_LOD_HINT: &str =

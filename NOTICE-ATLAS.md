@@ -12,4 +12,5 @@ guaner-334/civ-atlas，固定提交
 实际构建对应源码包括本仓库及该路径包；TypeScript 参照仅用于离线验证，
 产品生成过程不依赖网页服务、JavaScript 或磁盘世界缓存。
 
-本次工作仅在本地实现和验证，不构成网站部署或对外发布。
+本仓库（https://github.com/Hemifuture/sekai）公开发布上述对应源码，
+GitHub Pages 在线预览（https://hemifuture.github.io/sekai/）由本仓库主分支直接构建部署。

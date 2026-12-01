@@ -2,6 +2,7 @@
 //! with marine inundation resolved on the author bed (`2026-11-03-world-truth-scope-design.md` R3).
 
 pub(crate) mod coast;
+pub(crate) mod lakes;
 
 use std::sync::Arc;
 
@@ -17,14 +18,13 @@ use crate::world::spatial::{dot, SphericalSurfaceSnapshot, SurfaceRef, UnitVecto
 use crate::world::CellId;
 
 /// Identity version for fixed-bed water classes, material prior and current runoff.
-/// Version 6 selects the measured R5 starting scale for coastal refinement.
-pub const ATLAS_TERRAIN_MODEL_VERSION: u32 = 6;
+/// Version 7 adds flood-connected fine-scale lake reachability (`LakeMap`) eliminating
+/// Delaunay-edge cuts and disconnected puddles.
+pub const ATLAS_TERRAIN_MODEL_VERSION: u32 = 7;
 /// Atomic Atlas product epoch.
-/// Version 15 fixes the Bolton LCL datum in `DiagnosticSeasonalV1` orographic
-/// lifting (computing sea-level LCL from uncooled `T_sl` before comparing
-/// against `[z_base, z_top]`) and bounds open-ocean evaporation by SSOT
-/// Priestley–Taylor surface net radiation without scaling by `moisture_scale`.
-pub const ATLAS_CURRENT_VERSION: u32 = 16;
+/// Version 17 upgrades current runoff routing to depression-free Priority-Flood with
+/// Priestley–Taylor lake evaporation, Strahler stream orders, and hydraulic channel widths.
+pub const ATLAS_CURRENT_VERSION: u32 = 17;
 /// Measured Atlas Standard C2 face resolution (2026-11-20 work-grid comparisons).
 pub(crate) const ATLAS_STANDARD_CLIMATE_FACE_RESOLUTION: u16 = 16;
 /// Keep the measured Standard FAS grid independently of the fine work resolution.
@@ -180,16 +180,29 @@ pub(crate) enum AtlasSiteBody {
     Lake { lake: usize, surface_m: f64 },
 }
 
-/// Source-site bodies and the marine footprint shared by all subcell consumers.
+/// Source-site bodies, marine footprint, and connected fine-scale lake reachability
+/// shared by all subcell consumers.
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct AtlasSiteWater {
     /// One entry per source site; `None` is dry land.
     pub sites: Vec<Option<AtlasSiteBody>>,
     coast: coast::CoastMap,
+    lakes: lakes::LakeMap,
+    lake_surfaces: Vec<f64>,
 }
 impl AtlasSiteWater {
-    pub(crate) fn new(sites: Vec<Option<AtlasSiteBody>>, coast: coast::CoastMap) -> Self {
-        Self { sites, coast }
+    pub(crate) fn new(
+        sites: Vec<Option<AtlasSiteBody>>,
+        coast: coast::CoastMap,
+        lakes: lakes::LakeMap,
+        lake_surfaces: Vec<f64>,
+    ) -> Self {
+        Self {
+            sites,
+            coast,
+            lakes,
+            lake_surfaces,
+        }
     }
 
     /// A negative bed is marine only in a component reached by a submerged ocean source.
@@ -210,34 +223,29 @@ impl AtlasSiteWater {
         )
     }
 
-    /// Shared point classification for inventory, picking and display. Lake levels are
-    /// the original source priors and remain separate from marine inundation.
+    /// Shared point classification for inventory, picking and display. Marine reachability
+    /// takes precedence over inland lakes; lakes require both flood-connected basin reachability
+    /// in [`lakes::LakeMap`] and a bed strictly below the lake surface.
     pub(crate) fn classify(
         &self,
-        corners: [usize; 3],
+        _corners: [usize; 3],
         sample: &LocatedSurfaceSample,
     ) -> (SurfaceWaterKind, Option<f64>, Option<usize>) {
         if self.is_ocean(sample) {
             return (SurfaceWaterKind::Ocean, Some(0.0), None);
         }
-        let bodies = corners.map(|i| self.sites[i]);
-        let lake = bodies
-            .iter()
-            .filter_map(|body| match body {
-                Some(AtlasSiteBody::Lake { lake, surface_m }) => Some((*lake, *surface_m)),
-                _ => None,
-            })
-            .max_by(|a, b| a.1.total_cmp(&b.1).then(b.0.cmp(&a.0)));
-        match lake {
-            Some((lake, surface)) if sample.bed_elevation_m < surface => {
-                (SurfaceWaterKind::Lake, Some(surface), Some(lake))
+        if let Some(lake) = self.lakes.lake_at(sample.source_face, sample.weights) {
+            if let Some(&surface) = self.lake_surfaces.get(lake) {
+                if sample.bed_elevation_m < surface {
+                    return (SurfaceWaterKind::Lake, Some(surface), Some(lake));
+                }
             }
-            _ => (SurfaceWaterKind::DryLand, None, None),
         }
+        (SurfaceWaterKind::DryLand, None, None)
     }
 }
 
-/// An upstream lake on the fixed bed; evaporation is not modeled by C2.
+/// An initialized lake on the fixed bed with Priestley–Taylor surface evaporation.
 #[derive(Debug, Clone, Serialize)]
 pub struct AtlasLake {
     pub(crate) surface_elevation_m: f64,
@@ -245,6 +253,7 @@ pub struct AtlasLake {
     pub(crate) volume_m3: f64,
     pub(crate) resolved_monthly_inflow_m3_s: [f64; CLIMATE_MONTH_COUNT],
     pub(crate) resolved_monthly_outflow_m3_s: [f64; CLIMATE_MONTH_COUNT],
+    pub(crate) resolved_monthly_evaporation_m3_s: [f64; CLIMATE_MONTH_COUNT],
     pub(crate) direct_monthly_precipitation_m3_s: [f64; CLIMATE_MONTH_COUNT],
 }
 impl AtlasLake {
@@ -261,22 +270,27 @@ impl AtlasLake {
     pub const fn volume_m3(&self) -> f64 {
         self.volume_m3
     }
-    /// Current resolved river inflow from C2 precipitation and dry-land runoff.
+    /// Current resolved river inflow from Sekai precipitation and dry-land runoff.
     pub fn monthly_inflow_m3_s(&self) -> &[f64; CLIMATE_MONTH_COUNT] {
         &self.resolved_monthly_inflow_m3_s
     }
-    /// Resolved outflow to a source-grid outlet, zero while the lake retains inflow.
+    /// Resolved outflow to a source-grid outlet, zero while the lake retains inflow or evaporates all supply.
     pub fn monthly_outflow_m3_s(&self) -> &[f64; CLIMATE_MONTH_COUNT] {
         &self.resolved_monthly_outflow_m3_s
+    }
+    /// Resolved lake-surface evaporation rate (m³/s), bounded by Priestley–Taylor PET and available supply.
+    pub fn monthly_evaporation_m3_s(&self) -> &[f64; CLIMATE_MONTH_COUNT] {
+        &self.resolved_monthly_evaporation_m3_s
     }
     /// Direct precipitation over the initialized lake area, independent of dry runoff.
     pub fn monthly_precipitation_m3_s(&self) -> &[f64; CLIMATE_MONTH_COUNT] {
         &self.direct_monthly_precipitation_m3_s
     }
-    /// Net resolved input, not total dV/dt: lake evaporation and groundwater are unavailable.
+    /// Net resolved input after lake evaporation and outflow (groundwater remains unmodeled).
     pub fn monthly_resolved_net_input_m3_s(&self) -> [f64; CLIMATE_MONTH_COUNT] {
         std::array::from_fn(|m| {
             self.resolved_monthly_inflow_m3_s[m] + self.direct_monthly_precipitation_m3_s[m]
+                - self.resolved_monthly_evaporation_m3_s[m]
                 - self.resolved_monthly_outflow_m3_s[m]
         })
     }
@@ -285,13 +299,23 @@ impl AtlasLake {
 /// Current resolved channel between two source sites, driven by Sekai precipitation.
 #[derive(Debug, Clone, Serialize)]
 pub struct AtlasRiverSegment {
+    /// Upstream source cell index.
+    pub from_cell: u32,
+    /// Downstream receiver cell index.
+    pub to_cell: u32,
     /// Unit directions of the segment ends.
     pub endpoints: [[f64; 3]; 2],
     /// Mean of the current twelve monthly discharges, in cubic metres per second.
     pub mean_discharge_m3_s: f64,
+    /// Upstream contributing catchment area at `from_cell`, in square kilometres.
+    pub drainage_area_km2: f32,
+    /// Strahler (1957) stream order of this reach (`>= 1`).
+    pub strahler_order: u8,
+    /// Physical bankfull channel width in metres (Leopold & Maddock 1953).
+    pub width_m: f32,
 }
 
-/// Resolved routing budget. Unmodeled lake evaporation is deliberately absent.
+/// Resolved routing budget including Priestley–Taylor lake surface evaporation.
 #[derive(Debug, Clone, Serialize)]
 pub struct AtlasRunoffBudget {
     /// Generated dry-land runoff before routing, in cubic metres per second.
@@ -300,7 +324,9 @@ pub struct AtlasRunoffBudget {
     pub monthly_direct_lake_precipitation_m3_s: [f64; CLIMATE_MONTH_COUNT],
     /// Runoff entering ocean terminals, including dry fractions in coastal ocean cells.
     pub monthly_ocean_delivery_m3_s: [f64; CLIMATE_MONTH_COUNT],
-    /// Runoff retained at initialized sub-spill lake terminals.
+    /// Water evaporated from lake surfaces (bounded by Priestley–Taylor PET and supply).
+    pub monthly_lake_evaporation_m3_s: [f64; CLIMATE_MONTH_COUNT],
+    /// Surplus runoff retained at closed endorheic lake terminals after evaporation.
     pub monthly_lake_retention_m3_s: [f64; CLIMATE_MONTH_COUNT],
     /// Current runoff collecting at initially dry, unseeded depressions.
     pub monthly_dry_depression_retention_m3_s: [f64; CLIMATE_MONTH_COUNT],
@@ -309,26 +335,28 @@ pub struct AtlasRunoffBudget {
 }
 
 impl AtlasRunoffBudget {
-    /// The two source and three terminal rates (m³/s) shown in the monthly water budget.
-    pub(crate) fn monthly_terms_m3_s(&self, month: usize) -> [f64; 5] {
+    /// The two source and four sink/terminal rates (m³/s) shown in the monthly water budget.
+    pub(crate) fn monthly_terms_m3_s(&self, month: usize) -> [f64; 6] {
         [
             self.monthly_runoff_m3_s[month],
             self.monthly_direct_lake_precipitation_m3_s[month],
             self.monthly_ocean_delivery_m3_s[month],
+            self.monthly_lake_evaporation_m3_s[month],
             self.monthly_lake_retention_m3_s[month],
             self.monthly_dry_depression_retention_m3_s[month],
         ]
     }
 
-    /// Recompute sources minus terminals in m³/s for a zero-based model month.
+    /// Recompute sources minus sinks/terminals in m³/s for a zero-based model month.
     pub(crate) fn routing_residual_m3_s(&self, month: usize) -> f64 {
-        let [runoff, rain, ocean, lake, dry] = self.monthly_terms_m3_s(month);
-        runoff + rain - ocean - lake - dry
+        let [runoff, rain, ocean, evap, lake, dry] = self.monthly_terms_m3_s(month);
+        runoff + rain - ocean - evap - lake - dry
     }
 
     fn validate(&self, lakes: &[AtlasLake]) -> Result<(), AtlasTerrainValidationError> {
         let valid_rate = |rate: f64| rate.is_finite() && rate >= 0.0;
         let mut lake_rain = [0.0; CLIMATE_MONTH_COUNT];
+        let mut lake_evap = [0.0; CLIMATE_MONTH_COUNT];
         let mut lake_retention = [0.0; CLIMATE_MONTH_COUNT];
         for lake in lakes {
             for (m, net) in lake
@@ -338,20 +366,22 @@ impl AtlasRunoffBudget {
             {
                 let rain = lake.direct_monthly_precipitation_m3_s[m];
                 let inflow = lake.resolved_monthly_inflow_m3_s[m];
+                let evap = lake.resolved_monthly_evaporation_m3_s[m];
                 let outflow = lake.resolved_monthly_outflow_m3_s[m];
-                if ![inflow, rain, outflow].into_iter().all(valid_rate)
+                if ![inflow, rain, evap, outflow].into_iter().all(valid_rate)
                     || !net.is_finite()
                     || net < -(inflow + rain) * WATER_VOLUME_RELATIVE_TOLERANCE
                 {
                     return Err(AtlasTerrainValidationError::RunoffMismatch);
                 }
                 lake_rain[m] += rain;
+                lake_evap[m] += evap;
                 lake_retention[m] += net;
             }
         }
         for m in 0..CLIMATE_MONTH_COUNT {
             let terms = self.monthly_terms_m3_s(m);
-            let [runoff, rain, _, retained, _] = terms;
+            let [runoff, rain, _, evap, retained, _] = terms;
             let input = runoff + rain;
             let tolerance = input * WATER_VOLUME_RELATIVE_TOLERANCE;
             let residual = self.routing_residual_m3_s(m);
@@ -362,6 +392,7 @@ impl AtlasRunoffBudget {
                 || residual.abs() > tolerance
                 || !lake_retention[m].is_finite()
                 || (lake_rain[m] - rain).abs() > tolerance
+                || (lake_evap[m] - evap).abs() > tolerance
                 || (lake_retention[m] - retained).abs() > tolerance
             {
                 return Err(AtlasTerrainValidationError::RunoffMismatch);
@@ -570,6 +601,9 @@ impl AtlasTerrainSnapshot {
             || self.site_water.sites.len() != n
             || self.site_water.coast.face_count()
                 != self.fine.coarse_terrain().site_triangles().len() / 3
+            || self.site_water.lakes.face_count()
+                != self.fine.coarse_terrain().site_triangles().len() / 3
+            || self.site_water.lake_surfaces.len() != self.lakes.len()
         {
             return Err(AtlasTerrainValidationError::SourceMismatch);
         }
@@ -788,7 +822,8 @@ mod tests {
             monthly_runoff_m3_s: [9.0; CLIMATE_MONTH_COUNT],
             monthly_direct_lake_precipitation_m3_s: [1.0; CLIMATE_MONTH_COUNT],
             monthly_ocean_delivery_m3_s: [5.0; CLIMATE_MONTH_COUNT],
-            monthly_lake_retention_m3_s: [3.0; CLIMATE_MONTH_COUNT],
+            monthly_lake_evaporation_m3_s: [1.0; CLIMATE_MONTH_COUNT],
+            monthly_lake_retention_m3_s: [2.0; CLIMATE_MONTH_COUNT],
             monthly_dry_depression_retention_m3_s: [2.0; CLIMATE_MONTH_COUNT],
             monthly_routing_residual_m3_s: [0.0; CLIMATE_MONTH_COUNT],
         };
@@ -798,6 +833,7 @@ mod tests {
             volume_m3: 50.0,
             resolved_monthly_inflow_m3_s: [2.0; CLIMATE_MONTH_COUNT],
             resolved_monthly_outflow_m3_s: [0.0; CLIMATE_MONTH_COUNT],
+            resolved_monthly_evaporation_m3_s: [1.0; CLIMATE_MONTH_COUNT],
             direct_monthly_precipitation_m3_s: [1.0; CLIMATE_MONTH_COUNT],
         }];
         assert!(budget.validate(&lakes).is_ok());
@@ -837,13 +873,22 @@ mod tests {
     }
 
     #[test]
-    fn point_rule_requires_marine_connection_then_considers_the_highest_lake() {
+    fn point_rule_requires_marine_connection_then_connected_lake_reachability() {
         let lake = |lake, surface_m| Some(AtlasSiteBody::Lake { lake, surface_m });
         let mut coast = coast::CoastMap::unrefined(2);
         coast.set_marine(0);
+        let lake_map = lakes::LakeMap::from_parts(
+            vec![
+                lakes::LakeMap::pack_leaf(Some(0)),
+                lakes::LakeMap::pack_leaf(Some(1)),
+            ],
+            Vec::new(),
+        );
         let water = AtlasSiteWater {
             sites: vec![Some(AtlasSiteBody::Ocean), lake(0, 5.0), lake(1, 9.0), None],
             coast,
+            lakes: lake_map,
+            lake_surfaces: vec![5.0, 9.0],
         };
         assert_eq!(
             water.source_field(),
@@ -868,7 +913,7 @@ mod tests {
             kind([3, 3, 3], -1.0, 0),
             (SurfaceWaterKind::Ocean, Some(0.0), None)
         );
-        // Above sea level an ocean corner yields to an adjacent lake surface.
+        // Above sea level an ocean corner yields to a connected lake surface.
         assert_eq!(
             kind([0, 1, 3], 2.0, 0),
             (SurfaceWaterKind::Lake, Some(5.0), Some(0))
@@ -878,9 +923,21 @@ mod tests {
             (SurfaceWaterKind::Lake, Some(9.0), Some(1))
         );
         assert_eq!(kind([1, 2, 3], 9.0, 1).0, SurfaceWaterKind::DryLand);
-        // Even an upstream ocean corner cannot flood a disconnected depression.
+        // Even an upstream ocean corner cannot flood a disconnected marine depression
+        // when no connected lake covers that face.
+        let dry_lake_water = AtlasSiteWater {
+            lakes: lakes::LakeMap::empty(2),
+            ..water
+        };
         assert_eq!(
-            kind([0, 3, 3], -50.0, 1),
+            dry_lake_water.classify(
+                [0, 3, 3],
+                &LocatedSurfaceSample {
+                    bed_elevation_m: -50.0,
+                    source_face: 1,
+                    weights: [0.25, 0.25, 0.5],
+                },
+            ),
             (SurfaceWaterKind::DryLand, None, None)
         );
     }

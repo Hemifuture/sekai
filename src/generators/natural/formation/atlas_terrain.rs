@@ -9,6 +9,7 @@ mod coast;
 mod coast_regression;
 mod diagnostic_climate;
 mod geometry;
+mod lakes;
 mod runoff;
 
 use crate::engine::{
@@ -362,23 +363,8 @@ fn prepare_source(
     cancellation: &BuildCancellation,
 ) -> Result<(Arc<FineTerrain>, Arc<SphericalSurfaceSnapshot>), AtlasGenerationError> {
     let terrain = Arc::new(generate_terrain(params, &|| cancellation.is_cancelled())?);
-    let build_surface = || {
-        let directions = terrain
-            .site_xyz()
-            .chunks_exact(3)
-            .map(|p| {
-                UnitVector3::new(f64::from(p[0]), f64::from(p[1]), f64::from(p[2]))
-                    .map_err(|e| AtlasGenerationError::Geometry(e.to_string()))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok::<_, AtlasGenerationError>(build_source_voronoi_surface(
-            Meters::new(EARTH_WATER_REFERENCE_RADIUS_M)
-                .expect("Earth reference radius is positive"),
-            &directions,
-            terrain.site_triangles(),
-            &mut || cancellation.is_cancelled(),
-        )?)
-    };
+    let build_surface =
+        || build_voronoi_from_flat(terrain.site_xyz(), terrain.site_triangles(), cancellation);
     let build_fine =
         || FineTerrain::new(Arc::clone(&terrain), scale, &|| cancellation.is_cancelled());
     #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
@@ -389,6 +375,26 @@ fn prepare_source(
     #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
     let (surface, fine) = (build_surface()?, build_fine()?);
     Ok((Arc::new(fine), Arc::new(surface)))
+}
+
+fn build_voronoi_from_flat(
+    site_xyz: &[f32],
+    site_triangles: &[usize],
+    cancellation: &BuildCancellation,
+) -> Result<SphericalSurfaceSnapshot, AtlasGenerationError> {
+    let directions = site_xyz
+        .chunks_exact(3)
+        .map(|p| {
+            UnitVector3::new(f64::from(p[0]), f64::from(p[1]), f64::from(p[2]))
+                .map_err(|e| AtlasGenerationError::Geometry(e.to_string()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(build_source_voronoi_surface(
+        Meters::new(EARTH_WATER_REFERENCE_RADIUS_M).expect("Earth reference radius is positive"),
+        &directions,
+        site_triangles,
+        &mut || cancellation.is_cancelled(),
+    )?)
 }
 
 struct MinorArc {
@@ -674,6 +680,53 @@ mod tests {
             "ATLAS timing generate_ms={generate_ms} explicit_full_audit_ms={audit_ms} \
              engine_validate_hash_ms={}",
             publication.elapsed().as_millis()
+        );
+    }
+
+    #[test]
+    fn civ_atlas_draft_pipeline_validates_hydrology_and_water_budget() {
+        let t0 = std::time::Instant::now();
+        let request = AtlasTerrainRequest {
+            author: TerrainParams {
+                seed: 42,
+                shape: civ_atlas_terrain::TerrainShape {
+                    cells: 12_000,
+                    ..Default::default()
+                },
+            },
+            quality: NaturalQualityProfile::Draft,
+            ..Default::default()
+        };
+        let cancel = BuildCancellation::new();
+        let artifact = AtlasTerrainGenerator::generate(&request, &cancel).unwrap();
+        let snapshot = artifact.snapshot();
+        snapshot.validate().unwrap();
+        eprintln!(
+            "CIV_ATLAS full Draft(12k) ms={} cells={} lakes={} rivers={}",
+            t0.elapsed().as_millis(),
+            snapshot.surface().cells().len(),
+            snapshot.lakes().len(),
+            snapshot.rivers().len()
+        );
+        assert!(snapshot.initial_water_inventory_m3() > 0.0);
+        assert!(!snapshot.rivers().is_empty());
+        assert!(
+            snapshot
+                .runoff_budget()
+                .monthly_dry_depression_retention_m3_s
+                .iter()
+                .all(|&v| v == 0.0),
+            "Priority-Flood routing should eliminate dead-end dry-depression runoff traps"
+        );
+        assert!(snapshot.rivers().iter().all(|r| {
+            r.strahler_order >= 1
+                && r.drainage_area_km2 > 0.0
+                && r.width_m >= crate::world::natural::HYDRAULIC_RIVER_WIDTH_MIN_M as f32
+                && r.width_m <= crate::world::natural::HYDRAULIC_RIVER_WIDTH_MAX_M as f32
+        }));
+        assert_eq!(
+            snapshot.fields().bed_elevation_m().len(),
+            snapshot.surface().cells().len()
         );
     }
 }

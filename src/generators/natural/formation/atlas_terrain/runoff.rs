@@ -1,23 +1,24 @@
-//! Current rates on the fixed bed, routed on the upstream source-site graph
-//! (world-truth-scope R1.2 item 5); no invented elapsed time or lake filling.
+//! Current runoff rates on the fixed bed, routed on the upstream source-site graph
+//! using Barnes et al. (2014) Priority-Flood depression-free surfaces, O'Callaghan & Mark (1984)
+//! steepest descent, Priestley & Taylor (1972) lake evaporation, Strahler (1957) stream ordering,
+//! and Leopold & Maddock (1953) hydraulic channel width (`world-truth-scope` R1.2 item 5).
 use super::{
     geometry::{site_neighbors, BuiltGeometry},
     AtlasGenerationError,
 };
 use crate::engine::BuildCancellation;
-use crate::generators::natural::hydrology::{
-    route_monthly_discharge, upstream_to_downstream_order,
-};
+use crate::generators::natural::hydrology::upstream_to_downstream_order;
 use crate::world::natural::atlas_terrain::AtlasSiteBody;
 use crate::world::natural::{
-    budyko_fu_evaporation_fraction, formation_runoff_fraction, priestley_taylor_pet_mm_day,
-    AtlasRiverSegment, AtlasRunoffBudget, ClimateModelProfile, GlobalCirculationSnapshot,
-    HydroErosionSpec, CLIMATE_MONTH_COUNT, MEAN_SOLAR_DAY_SECONDS,
+    budyko_fu_evaporation_fraction, formation_runoff_fraction, hydraulic_river_width_m,
+    priestley_taylor_pet_mm_day, AtlasRiverSegment, AtlasRunoffBudget, ClimateModelProfile,
+    GlobalCirculationSnapshot, HydroErosionSpec, CLIMATE_MONTH_COUNT, MEAN_SOLAR_DAY_SECONDS,
 };
 use crate::world::spatial::{central_angle, SphericalSurfaceSnapshot};
 use crate::world::CellId;
 use civ_atlas_terrain::Terrain;
-use std::collections::VecDeque;
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, VecDeque};
 
 pub(super) fn dry_runoff_rate_m3_s(
     precipitation_mm_day: f32,
@@ -29,8 +30,35 @@ pub(super) fn dry_runoff_rate_m3_s(
         * formation_runoff_fraction(permeability)
 }
 
-fn precipitation_rate_m3_s(precipitation_mm_day: f32, area_m2: f64) -> f64 {
-    f64::from(precipitation_mm_day) / 1000.0 / MEAN_SOLAR_DAY_SECONDS * area_m2
+#[inline]
+fn rate_mm_day_to_m3_s(rate_mm_day: f64, area_m2: f64) -> f64 {
+    (rate_mm_day.max(0.0) / 1000.0 / MEAN_SOLAR_DAY_SECONDS) * area_m2
+}
+
+#[derive(Clone, Copy)]
+struct FloodEntry {
+    elev: f64,
+    cell: usize,
+}
+
+impl PartialEq for FloodEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.elev.to_bits() == other.elev.to_bits() && self.cell == other.cell
+    }
+}
+impl Eq for FloodEntry {}
+impl PartialOrd for FloodEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for FloodEntry {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .elev
+            .total_cmp(&self.elev)
+            .then_with(|| other.cell.cmp(&self.cell))
+    }
 }
 
 struct CurrentRouting {
@@ -38,10 +66,14 @@ struct CurrentRouting {
     lake_root: Vec<usize>,
 }
 
-/// Steepest descent (O'Callaghan & Mark 1984) on the upstream coarse bed. Ocean
-/// sites are terminals at sea level; a lake drains through its lowest non-lake
-/// neighbour when that neighbour is not above the lake surface, and every lake
-/// site routes to the lake site touching that outlet.
+/// Depression-free Priority-Flood (Barnes et al. 2014) + steepest-descent (O'Callaghan & Mark 1984)
+/// routing on the upstream source-site graph.
+///
+/// Ocean sites are terminals at sea level. Dry-land cells route strictly downhill along the
+/// Priority-Flood filled surface so shallow noise depressions and flat coastal plains never
+/// truncate continental rivers mid-basin. Each lake selects its lowest-filled boundary outlet
+/// (proving acyclicity) and spills when that outlet's raw potential does not exceed the lake
+/// surface; topographically closed basins remain endorheic terminals.
 fn current_routing(
     terrain: &Terrain,
     surface: &SphericalSurfaceSnapshot,
@@ -57,28 +89,98 @@ fn current_routing(
         None => f64::from(bed[i]),
     };
     let direction = |i: usize| surface.cells()[i].site;
+
+    // 1. Barnes (2014) Priority-Flood from all ocean terminals.
+    let mut visited = vec![false; n];
+    let mut filled = vec![0.0_f64; n];
+    let mut flood_parent = vec![None::<usize>; n];
+    let mut heap = BinaryHeap::with_capacity(n / 4);
+    for i in 0..n {
+        if i % 1024 == 0 {
+            super::check_cancelled(cancellation)?;
+        }
+        if sites[i] == Some(AtlasSiteBody::Ocean) {
+            visited[i] = true;
+            filled[i] = 0.0;
+            if site_neighbors(terrain, i)
+                .iter()
+                .any(|&j| sites[j] != Some(AtlasSiteBody::Ocean))
+            {
+                heap.push(FloodEntry { elev: 0.0, cell: i });
+            }
+        }
+    }
+    // Fallback for all-land worlds: seed the globally lowest site.
+    if heap.is_empty() && n > 0 {
+        let lowest = (0..n)
+            .min_by(|&a, &b| potential(a).total_cmp(&potential(b)).then(a.cmp(&b)))
+            .unwrap_or(0);
+        visited[lowest] = true;
+        filled[lowest] = potential(lowest);
+        heap.push(FloodEntry {
+            elev: filled[lowest],
+            cell: lowest,
+        });
+    }
+
+    let mut pops = 0usize;
+    while let Some(FloodEntry { elev, cell: u }) = heap.pop() {
+        if pops % 1024 == 0 {
+            super::check_cancelled(cancellation)?;
+        }
+        pops += 1;
+        for &v in site_neighbors(terrain, u) {
+            if visited[v] {
+                continue;
+            }
+            visited[v] = true;
+            flood_parent[v] = Some(u);
+            let next_elev = potential(v).max(elev + 1.0e-4);
+            filled[v] = next_elev;
+            heap.push(FloodEntry {
+                elev: next_elev,
+                cell: v,
+            });
+        }
+    }
+
+    // 2. Assign dry-land receivers via steepest descent on the depression-free filled surface.
     let mut receiver = vec![None; n];
     for i in 0..n {
-        if i % 256 == 0 {
+        if i % 512 == 0 {
             super::check_cancelled(cancellation)?;
         }
         if sites[i].is_some() {
             continue;
         }
-        let mut best: Option<(usize, f64)> = None;
+        let fi = filled[i];
+        let mut best: Option<(usize, f64, f64)> = None;
         for &j in site_neighbors(terrain, i) {
-            let drop = potential(i) - potential(j);
-            // A level step is only allowed into a terminal sea, so no cycle forms.
-            if drop < 0.0 || (drop == 0.0 && sites[j] != Some(AtlasSiteBody::Ocean)) {
+            let is_ocean = sites[j] == Some(AtlasSiteBody::Ocean);
+            let fj = if is_ocean { 0.0 } else { filled[j] };
+            if !is_ocean && fj >= fi {
                 continue;
             }
-            let slope = drop / central_angle(direction(i), direction(j));
-            if best.is_none_or(|(_, s)| slope > s) {
-                best = Some((j, slope));
+            let drop = (fi - fj).max(0.0);
+            let slope = drop / central_angle(direction(i), direction(j)).max(1.0e-9);
+            let better = best.is_none_or(|(bj, bslope, bfj)| {
+                slope
+                    .total_cmp(&bslope)
+                    .then_with(|| bfj.total_cmp(&fj))
+                    .then_with(|| bj.cmp(&j))
+                    .is_gt()
+            });
+            if better {
+                best = Some((j, slope, fj));
             }
         }
-        receiver[i] = best.map(|(j, _)| CellId::from_raw(j as u32));
+        receiver[i] = best
+            .map(|(j, _, _)| CellId::from_raw(j as u32))
+            .or_else(|| flood_parent[i].map(|p| CellId::from_raw(p as u32)));
     }
+
+    // 3. Route each lake to its lowest-filled non-lake outlet (guaranteed acyclic because
+    //    `filled[outlet] < min_{u in lake} filled[u]`).
     let mut lake_root = Vec::with_capacity(geometry.lakes.len());
     for (lake, record) in geometry.lakes.iter().enumerate() {
         let member =
@@ -91,9 +193,18 @@ fn current_routing(
                     .filter(|&&j| !member(j))
                     .map(move |&j| (i, j))
             })
-            .min_by(|a, b| potential(a.1).total_cmp(&potential(b.1)).then(a.cmp(b)))
+            .min_by(|a, b| {
+                filled[a.1]
+                    .total_cmp(&filled[b.1])
+                    .then_with(|| potential(a.1).total_cmp(&potential(b.1)))
+                    .then(a.cmp(b))
+            })
             .ok_or_else(|| AtlasGenerationError::Geometry("lake has no shore".into()))?;
-        if potential(outlet) <= record.surface_elevation_m {
+        let min_lake_filled = (0..n)
+            .filter(|&i| member(i))
+            .map(|i| filled[i])
+            .fold(f64::INFINITY, f64::min);
+        if filled[outlet] < min_lake_filled && potential(outlet) <= record.surface_elevation_m {
             receiver[root] = Some(CellId::from_raw(outlet as u32));
         }
         let mut queue = VecDeque::from([root]);
@@ -127,22 +238,45 @@ pub(super) fn build_current_runoff(
     } = current_routing(terrain, surface, geometry, cancellation)?;
     let n = receiver.len();
     let order = upstream_to_downstream_order(&receiver, Some(cancellation))?;
+    let mut lake_of_root = vec![None::<usize>; n];
+    for (lake, &root) in lake_root.iter().enumerate() {
+        lake_of_root[root] = Some(lake);
+    }
+
     let precipitation = climate.fields().monthly_precipitation_mm_day().values();
     let air_temp = climate.fields().monthly_air_temperature_c().values();
     let asr = climate.fields().monthly_absorbed_shortwave_w_m2().values();
     let use_budyko_fu = climate.profile() == ClimateModelProfile::DiagnosticSeasonalV1;
-    let mut discharge = vec![[0.0; 1]; n];
-    let mut annual_discharge_sum = vec![0.0; n];
+
+    // Accumulate upstream catchment areas once (static across months).
+    let mut drainage_area_km2: Vec<f64> = surface
+        .cells()
+        .iter()
+        .map(|cell| cell.area.get() / 1_000_000.0)
+        .collect();
+    for &cell in &order {
+        let i = cell.raw() as usize;
+        if let Some(downstream) = receiver[i] {
+            drainage_area_km2[downstream.raw() as usize] += drainage_area_km2[i];
+        }
+    }
+
+    let mut discharge = vec![0.0_f64; n];
+    let mut annual_outflow_sum = vec![0.0_f64; n];
+    let mut lake_evap_demand = vec![0.0_f64; geometry.lakes.len()];
     let mut budget = AtlasRunoffBudget {
         monthly_runoff_m3_s: [0.0; CLIMATE_MONTH_COUNT],
         monthly_direct_lake_precipitation_m3_s: [0.0; CLIMATE_MONTH_COUNT],
         monthly_ocean_delivery_m3_s: [0.0; CLIMATE_MONTH_COUNT],
+        monthly_lake_evaporation_m3_s: [0.0; CLIMATE_MONTH_COUNT],
         monthly_lake_retention_m3_s: [0.0; CLIMATE_MONTH_COUNT],
         monthly_dry_depression_retention_m3_s: [0.0; CLIMATE_MONTH_COUNT],
         monthly_routing_residual_m3_s: [0.0; CLIMATE_MONTH_COUNT],
     };
+
     for m in 0..CLIMATE_MONTH_COUNT {
         super::check_cancelled(cancellation)?;
+        lake_evap_demand.fill(0.0);
         for (cell, slot) in discharge.iter_mut().enumerate() {
             let dry_area =
                 surface.cells()[cell].area.get() * f64::from(geometry.fields.dry_fraction[cell]);
@@ -153,7 +287,7 @@ pub(super) fn build_current_runoff(
                     f64::from(asr[cell][m]),
                 );
                 let runoff_fraction = (1.0 - budyko_fu_evaporation_fraction(pet_mm, p_mm)).max(0.0);
-                p_mm / 1000.0 / MEAN_SOLAR_DAY_SECONDS * dry_area * runoff_fraction
+                rate_mm_day_to_m3_s(p_mm * runoff_fraction, dry_area)
             } else {
                 dry_runoff_rate_m3_s(
                     precipitation[cell][m],
@@ -162,52 +296,122 @@ pub(super) fn build_current_runoff(
                 )
             };
             budget.monthly_runoff_m3_s[m] += runoff;
-            *slot = [runoff];
+            *slot = runoff;
         }
         for &(cell, lake, area) in &geometry.lake_cells {
-            let rain = precipitation_rate_m3_s(precipitation[cell][m], area);
+            let rain = rate_mm_day_to_m3_s(f64::from(precipitation[cell][m]), area);
             geometry.lakes[lake].direct_monthly_precipitation_m3_s[m] += rain;
             budget.monthly_direct_lake_precipitation_m3_s[m] += rain;
-            discharge[lake_root[lake]][0] += rain;
+            discharge[lake_root[lake]] += rain;
+
+            // Priestley & Taylor (1972) open-water evaporation demand on the lake surface.
+            let pet_mm =
+                priestley_taylor_pet_mm_day(f64::from(air_temp[cell][m]), f64::from(asr[cell][m]));
+            lake_evap_demand[lake] += rate_mm_day_to_m3_s(pet_mm, area);
         }
-        route_monthly_discharge(&receiver, &order, &mut discharge, None, Some(cancellation))?;
-        for i in 0..n {
-            annual_discharge_sum[i] += discharge[i][0];
-            if receiver[i].is_none() {
+
+        // Route upstream-to-downstream so lake evaporation reduces outflow before downstream delivery.
+        for (pos, &cell) in order.iter().enumerate() {
+            if pos % 1024 == 0 {
+                super::check_cancelled(cancellation)?;
+            }
+            let i = cell.raw() as usize;
+            let mut outgoing = discharge[i];
+            if let Some(lake) = lake_of_root[i] {
+                let record = &mut geometry.lakes[lake];
+                let direct_rain = record.direct_monthly_precipitation_m3_s[m];
+                record.resolved_monthly_inflow_m3_s[m] = (outgoing - direct_rain).max(0.0);
+                let evap = lake_evap_demand[lake].min(outgoing).max(0.0);
+                record.resolved_monthly_evaporation_m3_s[m] = evap;
+                budget.monthly_lake_evaporation_m3_s[m] += evap;
+                outgoing = (outgoing - evap).max(0.0);
+                if receiver[i].is_some() {
+                    record.resolved_monthly_outflow_m3_s[m] = outgoing;
+                }
+            }
+            annual_outflow_sum[i] += outgoing;
+            if let Some(downstream) = receiver[i] {
+                discharge[downstream.raw() as usize] += outgoing;
+            } else {
                 let terminal = match geometry.water.sites[i] {
                     Some(AtlasSiteBody::Ocean) => &mut budget.monthly_ocean_delivery_m3_s,
                     Some(AtlasSiteBody::Lake { .. }) => &mut budget.monthly_lake_retention_m3_s,
                     None => &mut budget.monthly_dry_depression_retention_m3_s,
                 };
-                terminal[m] += discharge[i][0];
-            }
-        }
-        for (lake, &root) in lake_root.iter().enumerate() {
-            let record = &mut geometry.lakes[lake];
-            record.resolved_monthly_inflow_m3_s[m] =
-                discharge[root][0] - record.direct_monthly_precipitation_m3_s[m];
-            if receiver[root].is_some() {
-                record.resolved_monthly_outflow_m3_s[m] = discharge[root][0];
+                terminal[m] += outgoing;
             }
         }
         budget.monthly_routing_residual_m3_s[m] = budget.routing_residual_m3_s(m);
     }
+
     let is_lake = |i: usize| matches!(geometry.water.sites[i], Some(AtlasSiteBody::Lake { .. }));
+    let threshold = f64::from(spec.river_discharge_threshold_m3_s());
+    let mut published = vec![false; n];
+    for i in 0..n {
+        if receiver[i].is_some() {
+            let mean = annual_outflow_sum[i] / CLIMATE_MONTH_COUNT as f64;
+            if mean >= threshold && (!is_lake(i) || lake_of_root[i].is_some()) {
+                published[i] = true;
+            }
+        }
+    }
+
+    // Strahler (1957) stream ordering over the published river DAG, propagating orders
+    // through intermediate lake cells so lake outflows inherit tributary hierarchy.
+    let mut max_in_order = vec![0u8; n];
+    let mut max_in_count = vec![0u16; n];
+    let mut strahler_order = vec![0u8; n];
+    for &cell in &order {
+        let i = cell.raw() as usize;
+        let ord = if published[i] {
+            let o = if max_in_count[i] == 0 {
+                1
+            } else if max_in_count[i] >= 2 {
+                max_in_order[i].saturating_add(1)
+            } else {
+                max_in_order[i]
+            };
+            strahler_order[i] = o;
+            o
+        } else if is_lake(i) && max_in_count[i] > 0 {
+            if max_in_count[i] >= 2 {
+                max_in_order[i].saturating_add(1)
+            } else {
+                max_in_order[i]
+            }
+        } else {
+            0
+        };
+        if ord > 0 {
+            if let Some(downstream) = receiver[i] {
+                let d = downstream.raw() as usize;
+                if ord > max_in_order[d] {
+                    max_in_order[d] = ord;
+                    max_in_count[d] = 1;
+                } else if ord == max_in_order[d] {
+                    max_in_count[d] = max_in_count[d].saturating_add(1);
+                }
+            }
+        }
+    }
+
     let mut rivers = Vec::new();
     for i in 0..n {
-        if let Some(downstream) = receiver[i] {
-            let mean = annual_discharge_sum[i] / CLIMATE_MONTH_COUNT as f64;
-            if mean >= f64::from(spec.river_discharge_threshold_m3_s())
-                && (!is_lake(i) || lake_root.contains(&i))
-            {
-                rivers.push(AtlasRiverSegment {
-                    endpoints: [
-                        surface.cells()[i].site.components(),
-                        surface.cells()[downstream.raw() as usize].site.components(),
-                    ],
-                    mean_discharge_m3_s: mean,
-                });
-            }
+        if published[i] {
+            let downstream = receiver[i].expect("published reach has a receiver");
+            let mean = annual_outflow_sum[i] / CLIMATE_MONTH_COUNT as f64;
+            rivers.push(AtlasRiverSegment {
+                from_cell: i as u32,
+                to_cell: downstream.raw(),
+                endpoints: [
+                    surface.cells()[i].site.components(),
+                    surface.cells()[downstream.raw() as usize].site.components(),
+                ],
+                mean_discharge_m3_s: mean,
+                drainage_area_km2: drainage_area_km2[i] as f32,
+                strahler_order: strahler_order[i].max(1),
+                width_m: hydraulic_river_width_m(mean) as f32,
+            });
         }
     }
     Ok((rivers, budget))

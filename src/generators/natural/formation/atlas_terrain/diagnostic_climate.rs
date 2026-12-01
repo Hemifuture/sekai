@@ -494,7 +494,12 @@ mod tests {
                 lake_volume_m3: vec![0.0; n],
                 relative_permeability: vec![0.5; n],
             },
-            water: AtlasSiteWater::new(vec![None; n], CoastMap::unrefined(0)),
+            water: AtlasSiteWater::new(
+                vec![None; n],
+                CoastMap::unrefined(0),
+                crate::world::natural::atlas_terrain::lakes::LakeMap::empty(0),
+                Vec::new(),
+            ),
             lakes: Vec::new(),
             lake_cells: Vec::new(),
         };

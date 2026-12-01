@@ -1968,8 +1968,8 @@ impl SphericalFieldRenderer {
         self.coastline_globe_instance_count = 0;
     }
 
-    /// Uploads pre-composited linear RGBA per-cell colors (hillshade and/or
-    /// stacked semi-transparent layers) drawn with alpha blending over the base fill.
+    /// Uploads pre-composited linear RGBA per-cell colors (stacked
+    /// semi-transparent layers) drawn with alpha blending over the base fill.
     pub fn set_composite_overlay_colors(
         &mut self,
         device: &wgpu::Device,
@@ -2017,7 +2017,7 @@ impl SphericalFieldRenderer {
         self.composite_overlay_active = true;
     }
 
-    /// Disables the translucent multi-layer / hillshade composite pass.
+    /// Disables the translucent multi-layer composite pass.
     pub fn clear_composite_overlay(&mut self) {
         self.composite_overlay_active = false;
     }

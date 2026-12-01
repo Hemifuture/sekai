@@ -174,7 +174,9 @@ pub(super) fn build_geometry(
     }
     let (sites, lake_surface) = site_water(terrain);
     let coast = super::coast::build(fine, &sites, cancellation)?;
-    let water = AtlasSiteWater::new(sites, coast);
+    let lakes_map =
+        super::lakes::build_lake_map(fine, &sites, &coast, &lake_surface, cancellation)?;
+    let water = AtlasSiteWater::new(sites, coast, lakes_map, lake_surface.clone());
     // Rayon is native-only; the browser build integrates cells sequentially.
     #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
     let cell_indices = (0..n).into_par_iter();
@@ -191,6 +193,7 @@ pub(super) fn build_geometry(
             volume_m3: 0.0,
             resolved_monthly_inflow_m3_s: [0.0; CLIMATE_MONTH_COUNT],
             resolved_monthly_outflow_m3_s: [0.0; CLIMATE_MONTH_COUNT],
+            resolved_monthly_evaporation_m3_s: [0.0; CLIMATE_MONTH_COUNT],
             direct_monthly_precipitation_m3_s: [0.0; CLIMATE_MONTH_COUNT],
         })
         .collect::<Vec<_>>();
