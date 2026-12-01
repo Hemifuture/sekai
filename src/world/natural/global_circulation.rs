@@ -294,6 +294,25 @@ pub(crate) const DIAGNOSTIC_BUDYKO_FU_OMEGA: f64 = 2.6;
 /// for the conservative finite-volume moisture balance per month.
 pub(crate) const DIAGNOSTIC_MOISTURE_NEWTON_MAX_PASSES: u32 = 16;
 
+/// Estimated surface net radiation (`W m^-2`) from TOA absorbed shortwave and
+/// local surface temperature, combining `MARINE_ATMOSPHERIC_SHORTWAVE_SHARE`
+/// atmospheric SW absorption with Wild et al. (2015) global-mean surface net LW
+/// (`56 W m^-2` at CERES `398.3 W m^-2`) scaled by local Stefan–Boltzmann
+/// emission.
+pub(crate) fn surface_net_radiation_w_m2(
+    surface_temperature_c: f64,
+    absorbed_shortwave_w_m2: f64,
+) -> f64 {
+    if !surface_temperature_c.is_finite() || !absorbed_shortwave_w_m2.is_finite() {
+        return 0.0;
+    }
+    let t_k = (surface_temperature_c + CELSIUS_TO_KELVIN_OFFSET_K).max(180.0);
+    let net_lw_w_m2 = DIAGNOSTIC_WILD_SURFACE_NET_LONGWAVE_W_M2
+        * (STEFAN_BOLTZMANN_CONSTANT_W_M2_K4 * t_k.powi(4)
+            / CERES_EBAF_SURFACE_UP_LONGWAVE_GLOBAL_MEAN_W_M2);
+    (absorbed_shortwave_w_m2 * (1.0 - MARINE_ATMOSPHERIC_SHORTWAVE_SHARE) - net_lw_w_m2).max(0.0)
+}
+
 /// Priestley & Taylor (1972) equilibrium potential evapotranspiration (`mm day^-1`)
 /// using Bolton (1980) saturation vapor-pressure slope and Wild et al. (2015)
 /// surface net radiation partitioning.
@@ -307,15 +326,8 @@ pub(crate) fn priestley_taylor_pet_mm_day(
     if air_temperature_c <= -40.0 {
         return 0.0;
     }
-    let t_k = (air_temperature_c + CELSIUS_TO_KELVIN_OFFSET_K).max(180.0);
-    // Scale Wild et al. (2015) global-mean surface net LW (56 W/m^2 at CERES 398.3 W/m^2)
-    // by local Stefan–Boltzmann surface emission so cool midlatitudes are not over-cooled.
-    let net_lw_w_m2 = DIAGNOSTIC_WILD_SURFACE_NET_LONGWAVE_W_M2
-        * (STEFAN_BOLTZMANN_CONSTANT_W_M2_K4 * t_k.powi(4)
-            / CERES_EBAF_SURFACE_UP_LONGWAVE_GLOBAL_MEAN_W_M2);
     let surface_net_radiation_w_m2 =
-        (absorbed_shortwave_w_m2 * (1.0 - MARINE_ATMOSPHERIC_SHORTWAVE_SHARE) - net_lw_w_m2)
-            .max(0.0);
+        surface_net_radiation_w_m2(air_temperature_c, absorbed_shortwave_w_m2);
     if surface_net_radiation_w_m2 <= 0.0 {
         return 0.0;
     }
@@ -384,7 +396,7 @@ pub(crate) fn budyko_fu_evaporation_and_slope(
 /// wind, and Smith & Barstad (2004) + Budyko–Fu finite-volume water cycle.
 pub(crate) fn diagnostic_seasonal_model_fingerprint() -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"sekai.diagnostic-seasonal-climate.v3\0");
+    hasher.update(b"sekai.diagnostic-seasonal-climate.v4\0");
     hasher.update(&(CLIMATE_MONTH_COUNT as u64).to_le_bytes());
     hasher.update(
         &ClimateLayerLayout::canonical(ClimateModelProfile::DiagnosticSeasonalV1).fingerprint(),

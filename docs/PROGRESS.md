@@ -1,5 +1,9 @@
 # Sekai 项目进度
 
+## 2026-11-30 Atlas 快速诊断气候 R2.1 终审收口（阶段 15）
+
+响应 Opus 5.5 high 第三轮复审（`PASS WITH MINOR NOTES`）指出的唯一必须修复项 N1（Bolton LCL 基准重复计入地形冷却）与 N2（海洋蒸发能量上限不应乘 `moisture_scale` 且应与陆面同源使用地表净辐射），改以海平面等效气块 `T_sl` 计算海平面 LCL，抽离 SSOT `surface_net_radiation_w_m2` 供陆面 PET 与海洋蒸发上限共用，`ATLAS_CURRENT_VERSION` 升至 15，`diagnostic_seasonal_model_fingerprint` 升至 `v4`。3 种子（42 / 27276201 / 1）Release 复测全部收敛且保持 22–23/23 质量门通过（含种子 1 地形响应 `0.018` Pass、背风雨影 `0.056–0.133`、热带陆地降水 `1,911–2,272 mm/yr`、气候–径流账本差 `3e-11..1e-10`、诊断气候耗时约 `1.93 s`）。规格见 [快速诊断气候规格](superpowers/specs/2026-11-30-atlas-diagnostic-climate-design.md)。
+
 ## 2026-11-30 Atlas 快速诊断气候 R2 水文闭合修订（阶段 14）与终审准备
 
 针对 Opus 5.5 high 第二轮复审指出的 4 项水汽/水文 P1（硬阈值 `RH_0=0.45` 致 18–23% 陆地 `< 10 mm/yr`、缺辐合抬升致热带陆地偏干 850–990 mm/yr、各向同性涡动扩散与单格 LCL 致背风雨影衰减与种子 1 地形响应未过、气候–径流陆地账本偏差 `-1.5%`）及全部 P2 项完成定点击破：改用季节偏离热力季风（Held & Suarez 1994 阻尼）、边界层辐合抬升凝结、光滑 `RH^2 / tau_res` 凝结、中纬斜压加权+地形阻隔涡动扩散、海拔感知 Bolton-LCL 地形雨、Priestley–Taylor 辐射上限约束的海洋蒸发，以及精确切线 Semismooth Newton Budyko–Fu 闭合；全部限幅入 `v3` 指纹，`ATLAS_CURRENT_VERSION` 升至 14。同机 3 种子（42 / 27276201 / 1）Release 实测：TOA `~1e-8 W/m²`、全球 `E/P` `4e-9..2.8e-8`、纯干气候–径流账本差 `3e-11..1.2e-10`、热带陆地降水 `1,995–2,374 mm/yr`、`< 10 mm/yr` 占比降至 `5.5%–8.3%`、背风雨影恢复至 `0.123–0.229`、种子 1 地形响应达标（`0.044`）、9 类植被带均衡且外推率降至 `18%–20%`。规格见 [快速诊断气候规格](superpowers/specs/2026-11-30-atlas-diagnostic-climate-design.md)。

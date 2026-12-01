@@ -19,17 +19,18 @@ use super::topology::{LinearSolveStats, RealGraphMatrix, VoronoiTopology};
 use crate::engine::BuildCancellation;
 use crate::world::natural::{
     bolton_lcl_height_m, budyko_fu_evaporation_and_slope, budyko_fu_evaporation_fraction,
-    priestley_taylor_pet_mm_day, saturation_specific_humidity_kg_kg, ATMOSPHERE_COLUMN_DEPTH_M,
-    BULK_MOISTURE_TRANSFER_COEFFICIENT, DIAGNOSTIC_COLUMN_RH_PRECIP_EXPONENT,
-    DIAGNOSTIC_EDDY_MOISTURE_DIFFUSIVITY_M2_S, DIAGNOSTIC_FALLOUT_MAX_SWEEPS,
-    DIAGNOSTIC_LINEAR_RELATIVE_TOLERANCE, DIAGNOSTIC_MOISTURE_INEXACT_TOL,
-    DIAGNOSTIC_MOISTURE_NEWTON_MAX_PASSES, DIAGNOSTIC_MONTHLY_MEAN_WIND_FLOOR_M_S,
-    DIAGNOSTIC_PRIESTLEY_TAYLOR_ALPHA, DIAGNOSTIC_SMITH_BARSTAD_FALLOUT_SECONDS,
-    DIAGNOSTIC_VAPOR_RESIDENCE_SECONDS, HELD_SUAREZ_BOUNDARY_LAYER_TOP_SIGMA,
-    MEAN_SOLAR_DAY_SECONDS, P4_LARGE_SCALE_CONDENSATION_RELATIVE_HUMIDITY,
-    P4_LARGE_SCALE_CONDENSATION_RELAXATION_SECONDS, P4_MAX_SPECIFIC_HUMIDITY_KG_KG,
-    P4_REFERENCE_AIR_DENSITY_KG_M3, REFERENCE_SURFACE_RELATIVE_HUMIDITY,
-    SEAWATER_SATURATION_VAPOR_PRESSURE_FRACTION, WATER_VAPORIZATION_LATENT_HEAT_J_KG,
+    priestley_taylor_pet_mm_day, saturation_specific_humidity_kg_kg, surface_net_radiation_w_m2,
+    ATMOSPHERE_COLUMN_DEPTH_M, BULK_MOISTURE_TRANSFER_COEFFICIENT,
+    DIAGNOSTIC_COLUMN_RH_PRECIP_EXPONENT, DIAGNOSTIC_EDDY_MOISTURE_DIFFUSIVITY_M2_S,
+    DIAGNOSTIC_FALLOUT_MAX_SWEEPS, DIAGNOSTIC_LINEAR_RELATIVE_TOLERANCE,
+    DIAGNOSTIC_MOISTURE_INEXACT_TOL, DIAGNOSTIC_MOISTURE_NEWTON_MAX_PASSES,
+    DIAGNOSTIC_MONTHLY_MEAN_WIND_FLOOR_M_S, DIAGNOSTIC_PRIESTLEY_TAYLOR_ALPHA,
+    DIAGNOSTIC_SMITH_BARSTAD_FALLOUT_SECONDS, DIAGNOSTIC_VAPOR_RESIDENCE_SECONDS,
+    HELD_SUAREZ_BOUNDARY_LAYER_TOP_SIGMA, MEAN_SOLAR_DAY_SECONDS,
+    P4_LARGE_SCALE_CONDENSATION_RELATIVE_HUMIDITY, P4_LARGE_SCALE_CONDENSATION_RELAXATION_SECONDS,
+    P4_MAX_SPECIFIC_HUMIDITY_KG_KG, P4_REFERENCE_AIR_DENSITY_KG_M3,
+    REFERENCE_SURFACE_RELATIVE_HUMIDITY, SEAWATER_SATURATION_VAPOR_PRESSURE_FRACTION,
+    WATER_VAPORIZATION_LATENT_HEAT_J_KG,
 };
 use crate::world::spatial::dot;
 
@@ -49,6 +50,7 @@ pub(super) struct MonthMoistureSolution {
 pub(super) fn solve_month_moisture(
     topo: &VoronoiTopology,
     orography_m: &[f64],
+    t_sl_c: &[f64],
     air_temp_c: &[f32],
     sst_c: &[f32],
     asr_w_m2: &[f64],
@@ -146,14 +148,16 @@ pub(super) fn solve_month_moisture(
                 * P4_REFERENCE_AIR_DENSITY_KG_M3
                 * bulk_speed,
         );
-        // Radiative energy ceiling on open-ocean latent heat flux
-        // (`<= DIAGNOSTIC_PRIESTLEY_TAYLOR_ALPHA * max(ASR_m, ASR_ann) / L_v`;
-        // Priestley & Taylor 1972 upper bound with seasonal ocean heat storage
-        // discharge represented by `max(ASR_m, ASR_ann)`). Inactive on Earth-like
-        // climates (~11 mm/day tropical ceiling) and bounds +30 K warm extremes.
-        let avail_rad = asr_w_m2[i].max(annual_asr_w_m2[i]).max(1.0);
+        // Radiative energy ceiling on open-ocean latent heat flux using the same
+        // SSOT surface net radiation as `priestley_taylor_pet_mm_day`
+        // (`<= DIAGNOSTIC_PRIESTLEY_TAYLOR_ALPHA * max(R_net_m, R_net_ann) / L_v`,
+        // Priestley & Taylor 1972; unscaled by `moisture_scale` so warm/humid
+        // extremes cannot exceed available surface radiative energy).
+        let r_net_m = surface_net_radiation_w_m2(f64::from(sst_c[i]), asr_w_m2[i]);
+        let r_net_ann = surface_net_radiation_w_m2(f64::from(sst_c[i]), annual_asr_w_m2[i]);
+        let avail_rad = r_net_m.max(r_net_ann);
         e_ocean_cap.push(
-            ocean_fraction[i] * moisture_scale * DIAGNOSTIC_PRIESTLEY_TAYLOR_ALPHA * avail_rad
+            ocean_fraction[i] * DIAGNOSTIC_PRIESTLEY_TAYLOR_ALPHA * avail_rad
                 / WATER_VAPORIZATION_LATENT_HEAT_J_KG,
         );
 
@@ -238,22 +242,24 @@ pub(super) fn solve_month_moisture(
             dp_non_oro_dq[i] = ds_bg + ds_conv + ds_sat;
             rhs_non_oro_kg[i] = rhs_bg + rhs_conv + rhs_sat;
 
-            // Update Bolton-LCL orographic saturation fraction from current `q`
-            // (freezes only in late passes if a cell sits on a LCL kink).
+            // Compute Bolton-LCL altitude above sea level from the uncooled
+            // sea-level-equivalent parcel (`t_sl_c[i]`, conserved `qi`), then
+            // compare sea-level altitude `[z_base, z_top]` against `lcl_sl_m`
+            // without double-counting elevation lapse cooling.
             if pass < 8 && !tight_converged {
                 k_oro_kg[i] = if w_oro[i] > 0.0 && qi > 1.0e-12 && wind_speed[i] > 0.0 {
-                    let sat_frac = match bolton_lcl_height_m(qi, f64::from(air_temp_c[i])) {
+                    let sat_frac = match bolton_lcl_height_m(qi, t_sl_c[i]) {
                         Some(0.0) => 1.0,
-                        Some(lcl_m) => {
+                        Some(lcl_sl_m) => {
                             let uplift_m = (w_oro[i] / wind_speed[i]) * topo.areas_m2[i].sqrt();
                             let z_base = orography_m[i].max(0.0);
                             let z_top = z_base + uplift_m;
-                            if z_base >= lcl_m {
+                            if z_base >= lcl_sl_m {
                                 1.0
-                            } else if z_top <= lcl_m || uplift_m <= 0.0 {
+                            } else if z_top <= lcl_sl_m || uplift_m <= 0.0 {
                                 0.0
                             } else {
-                                ((z_top - lcl_m) / uplift_m).clamp(0.0, 1.0)
+                                ((z_top - lcl_sl_m) / uplift_m).clamp(0.0, 1.0)
                             }
                         }
                         None => 0.0,

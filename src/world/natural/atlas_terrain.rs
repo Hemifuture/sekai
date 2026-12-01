@@ -20,11 +20,11 @@ use crate::world::CellId;
 /// Version 6 selects the measured R5 starting scale for coastal refinement.
 pub const ATLAS_TERRAIN_MODEL_VERSION: u32 = 6;
 /// Atomic Atlas product epoch.
-/// Version 14 refines `DiagnosticSeasonalV1` hydrology with boundary-layer
-/// convergence ascent condensation, elevation-aware Bolton-LCL orographic uplift,
-/// midlatitude-weighted terrain-blocked eddy moisture diffusion, Bretherton-style
-/// smooth column-RH rainout, and exact cell-by-cell climate/runoff Budyko–Fu closure.
-pub const ATLAS_CURRENT_VERSION: u32 = 14;
+/// Version 15 fixes the Bolton LCL datum in `DiagnosticSeasonalV1` orographic
+/// lifting (computing sea-level LCL from uncooled `T_sl` before comparing
+/// against `[z_base, z_top]`) and bounds open-ocean evaporation by SSOT
+/// Priestley–Taylor surface net radiation without scaling by `moisture_scale`.
+pub const ATLAS_CURRENT_VERSION: u32 = 15;
 /// Measured Atlas Standard C2 face resolution (2026-11-20 work-grid comparisons).
 pub(crate) const ATLAS_STANDARD_CLIMATE_FACE_RESOLUTION: u16 = 16;
 /// Keep the measured Standard FAS grid independently of the fine work resolution.

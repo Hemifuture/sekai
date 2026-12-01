@@ -165,6 +165,7 @@ pub(super) fn solve(
         let moist = moisture::solve_month_moisture(
             &topo,
             &orography_m,
+            &ebm_sol.t_sl_by_month[m],
             &ebm_sol.air_temp_c_by_month[m],
             &ebm_sol.sst_c_by_month[m],
             &ebm_sol.asr_by_month[m],
