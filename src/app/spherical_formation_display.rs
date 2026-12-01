@@ -568,8 +568,12 @@ impl FormationDisplayCache {
             ));
 
             let is_ocean = land_ocean.get(index) == Some(LandOceanKind::Ocean);
+            // Classify every cell's potential dry-land Köppen regime (identical to
+            // PotentialVegetation::from_climate) so fine-LOD coastal peninsulas and
+            // mid-ocean islands inside coarse-ocean Voronoi cells always receive full
+            // climate coverage; the amplified LOD mesh masks water leaves to bathymetry.
             koppen_climate.push(classify_koppen_peel_2007(
-                is_ocean,
+                false,
                 lat_rad,
                 temps,
                 &monthly_precipitation[index],
@@ -591,10 +595,8 @@ impl FormationDisplayCache {
                     f64::from(monthly_absorbed_shortwave[index][m]),
                 );
                 pet_yr += pet_mm_day * days_per_month;
-                if !is_ocean {
-                    let rf = (1.0 - budyko_fu_evaporation_fraction(pet_mm_day, p_mm_day)).max(0.0);
-                    runoff_yr += p_mm_day * days_per_month * rf;
-                }
+                let rf = (1.0 - budyko_fu_evaporation_fraction(pet_mm_day, p_mm_day)).max(0.0);
+                runoff_yr += p_mm_day * days_per_month * rf;
             }
             mean_relative_humidity_pct
                 .push(((rh_sum / CLIMATE_MONTH_COUNT as f64) * 100.0).clamp(0.0, 100.0) as f32);
@@ -698,6 +700,34 @@ impl FormationDisplayCache {
                 surface_ocean_current_m_s.push([0.0, 0.0]);
                 january_ocean_current_m_s.push([0.0, 0.0]);
                 july_ocean_current_m_s.push([0.0, 0.0]);
+            }
+        }
+        // Propagate adjacent ocean SST/SSH anomalies onto coastal coarse-land cells
+        // so fine-LOD coastal bays and straits rendered via the amplified mesh never
+        // display zero-anomaly holes.
+        let mut sst_nb_sum = vec![0.0_f32; cell_count];
+        let mut ssh_nb_sum = vec![0.0_f32; cell_count];
+        let mut ocean_nb_cnt = vec![0u32; cell_count];
+        for edge in surface.edges() {
+            let a = edge.cells[0].raw() as usize;
+            let b = edge.cells[1].raw() as usize;
+            let oa = land_ocean.get(a) == Some(LandOceanKind::Ocean);
+            let ob = land_ocean.get(b) == Some(LandOceanKind::Ocean);
+            if !oa && ob {
+                sst_nb_sum[a] += sst_zonal_anomaly_c[b];
+                ssh_nb_sum[a] += sea_surface_height_anomaly_m[b];
+                ocean_nb_cnt[a] += 1;
+            } else if oa && !ob {
+                sst_nb_sum[b] += sst_zonal_anomaly_c[a];
+                ssh_nb_sum[b] += sea_surface_height_anomaly_m[a];
+                ocean_nb_cnt[b] += 1;
+            }
+        }
+        for i in 0..cell_count {
+            if ocean_nb_cnt[i] > 0 {
+                let denom = ocean_nb_cnt[i] as f32;
+                sst_zonal_anomaly_c[i] = sst_nb_sum[i] / denom;
+                sea_surface_height_anomaly_m[i] = ssh_nb_sum[i] / denom;
             }
         }
         Ok(Self {

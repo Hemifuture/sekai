@@ -1421,10 +1421,18 @@ impl SphericalFieldDisplayState {
     /// zoom and picks follow the same fine-bed shoreline. The renderer still falls back
     /// to the cell fill when no amplified mesh is installed.
     pub fn layer_visibility(&self) -> SphericalLayerVisibility {
+        use crate::world::natural::*;
         let amplified = self.fill_visible
             && self.fill_field.as_ref().is_some_and(|id| {
-                id == &crate::world::natural::surface_elevation_m_field_id()
-                    || id == &crate::world::natural::potential_biome_field_id()
+                id == &surface_elevation_m_field_id()
+                    || id == &potential_biome_field_id()
+                    || id == &circulation_koppen_climate_field_id()
+                    || id == &circulation_aridity_index_field_id()
+                    || id == &circulation_budyko_runoff_mm_field_id()
+                    || id == &circulation_annual_orographic_precipitation_mm_field_id()
+                    || id == &surface_terrain_slope_deg_field_id()
+                    || id == &circulation_sst_zonal_anomaly_c_field_id()
+                    || id == &circulation_sea_surface_height_anomaly_m_field_id()
             });
         SphericalLayerVisibility {
             fill: self.fill_visible,

@@ -783,6 +783,7 @@ struct CachedBatch {
     directions: Vec<[f64; 3]>,
     colors: Vec<[u8; 4]>,
     dry_sources: Vec<u32>,
+    owner_cells: Vec<u32>,
     indices: Vec<u32>,
     leaves: u32,
     last_used: u64,
@@ -848,6 +849,7 @@ pub(super) fn build_detail_mesh(
     let mut directions = Vec::with_capacity(selection.leaves * 2);
     let mut colors = Vec::with_capacity(selection.leaves * 2);
     let mut dry_sources = Vec::with_capacity(selection.leaves * 2);
+    let mut owner_cells = Vec::with_capacity(selection.leaves * 2);
     let mut indices = Vec::with_capacity(selection.leaves * TRIANGLE_CORNERS);
     for batch in &selection.batches {
         let entry = cache
@@ -859,10 +861,11 @@ pub(super) fn build_detail_mesh(
         directions.extend_from_slice(&entry.directions);
         colors.extend_from_slice(&entry.colors);
         dry_sources.extend_from_slice(&entry.dry_sources);
+        owner_cells.extend_from_slice(&entry.owner_cells);
         indices.extend(entry.indices.iter().map(|&index| base + index));
     }
     cache.evict_unused();
-    AmplifiedSurfaceMesh::with_dry_sources(directions, colors, indices, dry_sources).ok()
+    AmplifiedSurfaceMesh::with_sources(directions, colors, indices, dry_sources, owner_cells).ok()
 }
 
 /// Builds the missing batches with interleaved striping over the
@@ -964,18 +967,21 @@ fn build_batch(context: &AmplifiedDetailContext, batch: &DetailBatch) -> Option<
         .collect();
     let mut colors = vec![UNREAD_CORNER_COLOR; directions.len()];
     let mut dry_sources = vec![0; directions.len()];
+    let mut owner_cells = vec![cell.raw(); directions.len()];
     for (leaf, triangle) in triangles.chunks_exact_mut(TRIANGLE_CORNERS).enumerate() {
         let provoking = u32::try_from(directions.len()).ok()?;
         let corner = directions[triangle[0] as usize];
         directions.push(corner);
         colors.push(flat_color(context, &readings[leaf]));
         dry_sources.push(readings[leaf].dry_source.map_or(0, |cell| cell.raw() + 1));
+        owner_cells.push(readings[leaf].cell.raw());
         triangle[0] = provoking;
     }
     Some(CachedBatch {
         directions,
         colors,
         dry_sources,
+        owner_cells,
         indices: triangles,
         leaves: batch.leaves() as u32,
         last_used: 0,

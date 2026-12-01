@@ -2791,11 +2791,19 @@ pub fn show_spherical_hover_panel(
                 ui.group(|ui| {
                     ui.strong("气候与生态分区");
                     if let Some((raw, name)) = koppen {
+                        let (swatch_raw, display_name) = if is_ocean {
+                            (0u32, "海洋".to_owned())
+                        } else {
+                            (raw, name)
+                        };
                         ui.horizontal(|ui| {
                             let pal = crate::view::built_in_palette(PaletteId::Koppen);
-                            super::field::color_swatch(ui, crate::view::category_color(raw, pal));
+                            super::field::color_swatch(
+                                ui,
+                                crate::view::category_color(swatch_raw, pal),
+                            );
                             ui.weak("柯本:");
-                            ui.label(name);
+                            ui.label(display_name);
                         });
                     }
                     if let Some((raw, name)) = biome {

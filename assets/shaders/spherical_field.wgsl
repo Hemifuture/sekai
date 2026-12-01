@@ -146,7 +146,7 @@ fn vs_map_composite(
 ) -> VertexOutput {
     var output: VertexOutput;
     output.position = frame.transform * vec4<f32>(position, 0.0, 1.0);
-    output.color = composite_colors[cell];
+    output.color = composite_colors[cell * 2u];
     return output;
 }
 
@@ -157,7 +157,7 @@ fn vs_globe_composite(
 ) -> VertexOutput {
     var output: VertexOutput;
     output.position = frame.transform * vec4<f32>(position, 1.0);
-    output.color = composite_colors[cell];
+    output.color = composite_colors[cell * 2u];
     return output;
 }
 
@@ -166,11 +166,24 @@ fn fs_fill(input: VertexOutput) -> @location(0) vec4<f32> {
     return input.color;
 }
 
-fn leaf_color(terrain: vec4<f32>, dry_source: u32) -> vec4<f32> {
-    if frame.field_kind == 1u && dry_source != 0u {
+fn leaf_color(terrain: vec4<f32>, dry_source: u32, owner_cell: u32) -> vec4<f32> {
+    if frame.amplified_mode == 2u && dry_source != 0u {
+        return decode_fill_color(dry_source - 1u);
+    }
+    if frame.amplified_mode == 3u && dry_source == 0u {
+        return decode_fill_color(owner_cell);
+    }
+    if frame.amplified_mode == 1u && frame.field_kind == 1u && dry_source != 0u {
         return decode_fill_color(dry_source - 1u);
     }
     return vec4<f32>(srgb_to_linear(terrain.rgb), terrain.a);
+}
+
+fn decode_amplified_composite(dry_source: u32, owner_cell: u32) -> vec4<f32> {
+    if dry_source != 0u {
+        return composite_colors[(dry_source - 1u) * 2u];
+    }
+    return composite_colors[owner_cell * 2u + 1u];
 }
 
 @vertex
@@ -178,10 +191,11 @@ fn vs_map_amplified(
     @location(0) position: vec2<f32>,
     @location(1) color: vec4<f32>,
     @location(2) dry_source: u32,
+    @location(3) owner_cell: u32,
 ) -> AmplifiedOutput {
     var output: AmplifiedOutput;
     output.position = frame.detail_transform * vec4<f32>(position, 0.0, 1.0);
-    output.color = leaf_color(color, dry_source);
+    output.color = leaf_color(color, dry_source, owner_cell);
     return output;
 }
 
@@ -190,10 +204,37 @@ fn vs_globe_amplified(
     @location(0) position: vec3<f32>,
     @location(1) color: vec4<f32>,
     @location(2) dry_source: u32,
+    @location(3) owner_cell: u32,
 ) -> AmplifiedOutput {
     var output: AmplifiedOutput;
     output.position = frame.detail_transform * vec4<f32>(position, 1.0);
-    output.color = leaf_color(color, dry_source);
+    output.color = leaf_color(color, dry_source, owner_cell);
+    return output;
+}
+
+@vertex
+fn vs_map_amplified_composite(
+    @location(0) position: vec2<f32>,
+    @location(1) _color: vec4<f32>,
+    @location(2) dry_source: u32,
+    @location(3) owner_cell: u32,
+) -> AmplifiedOutput {
+    var output: AmplifiedOutput;
+    output.position = frame.detail_transform * vec4<f32>(position, 0.0, 1.0);
+    output.color = decode_amplified_composite(dry_source, owner_cell);
+    return output;
+}
+
+@vertex
+fn vs_globe_amplified_composite(
+    @location(0) position: vec3<f32>,
+    @location(1) _color: vec4<f32>,
+    @location(2) dry_source: u32,
+    @location(3) owner_cell: u32,
+) -> AmplifiedOutput {
+    var output: AmplifiedOutput;
+    output.position = frame.detail_transform * vec4<f32>(position, 1.0);
+    output.color = decode_amplified_composite(dry_source, owner_cell);
     return output;
 }
 

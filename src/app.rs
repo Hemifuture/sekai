@@ -1354,12 +1354,14 @@ impl TemplateApp {
     /// Gated on the amplified layer actually standing in for the cell
     /// fill, so data-inspection fields never trigger rebuilds.
     fn schedule_amplified_detail(&mut self, rect: egui::Rect) {
-        if !self
+        let needs_amplified = self
             .spherical_canvas_state
             .field_state()
             .layer_visibility()
             .amplified
-        {
+            || self.spherical_canvas_state.show_hillshade()
+            || !self.spherical_canvas_state.composite_layers().is_empty();
+        if !needs_amplified {
             return;
         }
         let view = self.spherical_canvas_state.presentation_view_state();
@@ -1630,20 +1632,8 @@ impl TemplateApp {
                         .and_then(|e| e.view())
                         .and_then(|v| v.scalar_values())
                     {
-                        let wk = catalog
-                            .get(&crate::world::natural::surface_water_kind_field_id())
-                            .and_then(|e| e.view())
-                            .and_then(|v| v.category_values());
-                        let is_ocean: Vec<bool> = (0..surface.cells().len())
-                            .map(|i| {
-                                wk.map_or(el[i] < 0.0, |w| {
-                                    w[i] == crate::world::natural::SurfaceWaterKind::Ocean as u32
-                                })
-                            })
-                            .collect();
-                        hillshade_cache = Some(composite_overlay::compute_hillshade_rgba(
-                            surface, el, &is_ocean,
-                        ));
+                        hillshade_cache =
+                            Some(composite_overlay::compute_hillshade_rgba(surface, el));
                     }
                 }
             }

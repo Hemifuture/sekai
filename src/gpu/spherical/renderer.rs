@@ -168,6 +168,7 @@ struct GpuAmplifiedMapVertex {
     position: [f32; 2],
     color: [u8; 4],
     dry_source: u32,
+    owner_cell: u32,
 }
 
 /// One amplified globe vertex: unit direction plus pre-lit sRGB color.
@@ -177,6 +178,7 @@ struct GpuAmplifiedGlobeVertex {
     position: [f32; 3],
     color: [u8; 4],
     dry_source: u32,
+    owner_cell: u32,
 }
 
 #[repr(C)]
@@ -463,6 +465,21 @@ impl SphericalFrameUniform {
             }
             PreparedFieldKind::Category => (0.0, 1.0, 1),
         };
+        let amplified_mode = if !visibility.amplified {
+            0
+        } else {
+            let fill_id = packet.layers().fill().field_id();
+            if fill_id == &crate::world::natural::surface_elevation_m_field_id() {
+                1
+            } else if fill_id == &crate::world::natural::circulation_sst_zonal_anomaly_c_field_id()
+                || fill_id
+                    == &crate::world::natural::circulation_sea_surface_height_anomaly_m_field_id()
+            {
+                3
+            } else {
+                2
+            }
+        };
         Ok(Self {
             transform,
             display_min,
@@ -478,7 +495,7 @@ impl SphericalFrameUniform {
             globe_silhouette_clip: u32::from(globe_silhouette_clip),
             fill_visible: u32::from(visibility.fill),
             overlay_visible: u32::from(visibility.overlay),
-            amplified_mode: u32::from(visibility.amplified),
+            amplified_mode,
             _padding: 0,
             detail_transform,
         })
@@ -979,6 +996,8 @@ pub struct SphericalFieldRenderer {
     bind_group_layout: wgpu::BindGroupLayout,
     amplified_map_pipeline: wgpu::RenderPipeline,
     amplified_globe_pipeline: wgpu::RenderPipeline,
+    amplified_map_composite_pipeline: wgpu::RenderPipeline,
+    amplified_globe_composite_pipeline: wgpu::RenderPipeline,
     amplified_map_vertex_buffer: Option<wgpu::Buffer>,
     amplified_map_index_buffer: Option<wgpu::Buffer>,
     amplified_map_index_count: u32,
@@ -1183,12 +1202,28 @@ impl SphericalFieldRenderer {
             target_format,
             &bind_group_layout,
             SphericalRenderMode::Map,
+            "vs_map_amplified",
         );
         let amplified_globe_pipeline = create_amplified_pipeline(
             device,
             target_format,
             &bind_group_layout,
             SphericalRenderMode::Globe,
+            "vs_globe_amplified",
+        );
+        let amplified_map_composite_pipeline = create_amplified_pipeline(
+            device,
+            target_format,
+            &bind_group_layout,
+            SphericalRenderMode::Map,
+            "vs_map_amplified_composite",
+        );
+        let amplified_globe_composite_pipeline = create_amplified_pipeline(
+            device,
+            target_format,
+            &bind_group_layout,
+            SphericalRenderMode::Globe,
+            "vs_globe_amplified_composite",
         );
         let globe_overlay_pipeline = create_overlay_pipeline(
             device,
@@ -1235,6 +1270,8 @@ impl SphericalFieldRenderer {
             globe_overlay_pipeline,
             amplified_map_pipeline,
             amplified_globe_pipeline,
+            amplified_map_composite_pipeline,
+            amplified_globe_composite_pipeline,
             amplified_map_vertex_buffer: None,
             amplified_map_index_buffer: None,
             amplified_map_index_count: 0,
@@ -1759,6 +1796,7 @@ impl SphericalFieldRenderer {
                 ],
                 color: vertex.color,
                 dry_source: vertex.dry_source,
+                owner_cell: vertex.owner_cell,
             })
             .collect();
         (
@@ -1791,6 +1829,7 @@ impl SphericalFieldRenderer {
             .enumerate()
             .map(|(i, (direction, color))| GpuAmplifiedGlobeVertex {
                 dry_source: mesh.dry_sources()[i],
+                owner_cell: mesh.owner_cells()[i],
                 position: [
                     (direction[0] - anchor[0]) as f32,
                     (direction[1] - anchor[1]) as f32,
@@ -2139,14 +2178,26 @@ impl SphericalFieldRenderer {
                     pass.draw_indexed(0..self.map_index_count, 0, 0..1);
                 }
                 if self.composite_overlay_active && self.composite_cell_count > 0 {
-                    pass.set_pipeline(&self.map_composite_pipeline);
-                    pass.set_bind_group(0, &self.map_bind_group, &[]);
-                    pass.set_vertex_buffer(0, self.map_vertex_buffer.slice(..));
-                    pass.set_index_buffer(
-                        self.map_index_buffer.slice(..),
-                        wgpu::IndexFormat::Uint32,
-                    );
-                    pass.draw_indexed(0..self.map_index_count, 0, 0..1);
+                    if let (true, Some(vertices), Some(indices)) = (
+                        self.amplified_map_index_count > 0,
+                        &self.amplified_map_vertex_buffer,
+                        &self.amplified_map_index_buffer,
+                    ) {
+                        pass.set_pipeline(&self.amplified_map_composite_pipeline);
+                        pass.set_bind_group(0, &self.map_bind_group, &[]);
+                        pass.set_vertex_buffer(0, vertices.slice(..));
+                        pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
+                        pass.draw_indexed(0..self.amplified_map_index_count, 0, 0..1);
+                    } else {
+                        pass.set_pipeline(&self.map_composite_pipeline);
+                        pass.set_bind_group(0, &self.map_bind_group, &[]);
+                        pass.set_vertex_buffer(0, self.map_vertex_buffer.slice(..));
+                        pass.set_index_buffer(
+                            self.map_index_buffer.slice(..),
+                            wgpu::IndexFormat::Uint32,
+                        );
+                        pass.draw_indexed(0..self.map_index_count, 0, 0..1);
+                    }
                 }
                 if let (true, Some(instances)) = (
                     self.isolines_visible && self.isoline_map_instance_count > 0,
@@ -2158,7 +2209,7 @@ impl SphericalFieldRenderer {
                     pass.draw(0..6, 0..self.isoline_map_instance_count);
                 }
                 if let (true, Some(instances)) = (
-                    (!self.amplified_visible || self.composite_overlay_active)
+                    !self.amplified_visible
                         && self.coastlines_visible
                         && self.coastline_map_instance_count > 0,
                     &self.coastline_map_buffer,
@@ -2212,14 +2263,26 @@ impl SphericalFieldRenderer {
                     pass.draw_indexed(0..self.globe_index_count, 0, 0..1);
                 }
                 if self.composite_overlay_active && self.composite_cell_count > 0 {
-                    pass.set_pipeline(&self.globe_composite_pipeline);
-                    pass.set_bind_group(0, &self.globe_bind_group, &[]);
-                    pass.set_vertex_buffer(0, self.globe_vertex_buffer.slice(..));
-                    pass.set_index_buffer(
-                        self.globe_index_buffer.slice(..),
-                        wgpu::IndexFormat::Uint32,
-                    );
-                    pass.draw_indexed(0..self.globe_index_count, 0, 0..1);
+                    if let (true, Some(vertices), Some(indices)) = (
+                        self.amplified_globe_index_count > 0,
+                        &self.amplified_globe_vertex_buffer,
+                        &self.amplified_globe_index_buffer,
+                    ) {
+                        pass.set_pipeline(&self.amplified_globe_composite_pipeline);
+                        pass.set_bind_group(0, &self.globe_bind_group, &[]);
+                        pass.set_vertex_buffer(0, vertices.slice(..));
+                        pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
+                        pass.draw_indexed(0..self.amplified_globe_index_count, 0, 0..1);
+                    } else {
+                        pass.set_pipeline(&self.globe_composite_pipeline);
+                        pass.set_bind_group(0, &self.globe_bind_group, &[]);
+                        pass.set_vertex_buffer(0, self.globe_vertex_buffer.slice(..));
+                        pass.set_index_buffer(
+                            self.globe_index_buffer.slice(..),
+                            wgpu::IndexFormat::Uint32,
+                        );
+                        pass.draw_indexed(0..self.globe_index_count, 0, 0..1);
+                    }
                 }
                 if let (true, Some(instances)) = (
                     self.isolines_visible && self.isoline_globe_instance_count > 0,
@@ -2231,7 +2294,7 @@ impl SphericalFieldRenderer {
                     pass.draw(0..6, 0..self.isoline_globe_instance_count);
                 }
                 if let (true, Some(instances)) = (
-                    (!self.amplified_visible || self.composite_overlay_active)
+                    !self.amplified_visible
                         && self.coastlines_visible
                         && self.coastline_globe_instance_count > 0,
                     &self.coastline_globe_buffer,
@@ -2842,6 +2905,7 @@ fn create_amplified_pipeline(
     target_format: wgpu::TextureFormat,
     bind_group_layout: &wgpu::BindGroupLayout,
     mode: SphericalRenderMode,
+    entry_point: &'static str,
 ) -> wgpu::RenderPipeline {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("Spherical Amplified Shader"),
@@ -2854,21 +2918,19 @@ fn create_amplified_pipeline(
         bind_group_layouts: &[bind_group_layout],
         push_constant_ranges: &[],
     });
-    const MAP_ATTRIBUTES: [wgpu::VertexAttribute; 3] =
-        wgpu::vertex_attr_array![0 => Float32x2, 1 => Unorm8x4, 2 => Uint32];
-    const GLOBE_ATTRIBUTES: [wgpu::VertexAttribute; 3] =
-        wgpu::vertex_attr_array![0 => Float32x3, 1 => Unorm8x4, 2 => Uint32];
-    let (label, entry_point, array_stride, attributes, cull_mode) = match mode {
+    const MAP_ATTRIBUTES: [wgpu::VertexAttribute; 4] =
+        wgpu::vertex_attr_array![0 => Float32x2, 1 => Unorm8x4, 2 => Uint32, 3 => Uint32];
+    const GLOBE_ATTRIBUTES: [wgpu::VertexAttribute; 4] =
+        wgpu::vertex_attr_array![0 => Float32x3, 1 => Unorm8x4, 2 => Uint32, 3 => Uint32];
+    let (label, array_stride, attributes, cull_mode) = match mode {
         SphericalRenderMode::Map => (
             "Spherical Amplified Map Pipeline",
-            "vs_map_amplified",
             std::mem::size_of::<GpuAmplifiedMapVertex>() as u64,
             &MAP_ATTRIBUTES[..],
             None,
         ),
         SphericalRenderMode::Globe => (
             "Spherical Amplified Globe Pipeline",
-            "vs_globe_amplified",
             std::mem::size_of::<GpuAmplifiedGlobeVertex>() as u64,
             &GLOBE_ATTRIBUTES[..],
             Some(wgpu::Face::Back),
