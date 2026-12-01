@@ -23,9 +23,11 @@ jobs:
         with:
           components: rust-src
           targets: wasm32-unknown-unknown
+      - name: Override repo rust-toolchain with nightly for Pages build
+        run: echo "RUSTUP_TOOLCHAIN=nightly" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@v2
       - name: Download and install Trunk binary
-        run: wget -qO- https://github.com/trunk-rs/trunk/releases/latest/download/trunk-x86_64-unknown-linux-gnu.tar.gz | tar -xzf-
+        run: curl -fsSL --retry 5 --retry-delay 2 https://github.com/trunk-rs/trunk/releases/latest/download/trunk-x86_64-unknown-linux-gnu.tar.gz | tar -xzf-
       - name: Build
         run: |
           mkdir -p "$RUNNER_TEMP/bin"
