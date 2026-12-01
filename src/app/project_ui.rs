@@ -1392,6 +1392,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = TemplateApp::default();
         app.project_ui.protected_source = Some(path.clone());
+        #[cfg(windows)]
         let alias = directory.join(".").join("original.sekai");
         #[cfg(not(windows))]
         let alias = directory.join(".").join("Original.sekai");
