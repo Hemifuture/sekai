@@ -175,12 +175,15 @@ impl FieldDocument for AtlasFieldDocument {
 pub(super) fn show_summary(ui: &mut egui::Ui, document: &AtlasFieldDocument) {
     let snapshot = document.snapshot();
     let params = snapshot.fine_terrain().coarse_terrain().params();
-    ui.strong(text::ATLAS_SUMMARY_LABEL);
-    ui.label(text::atlas_source_cells(
-        params.seed,
-        document.surface().cells().len(),
-        params.cells,
-    ));
+    crate::ui::theme::tinted_card(ui, |ui| {
+        ui.strong(text::ATLAS_SUMMARY_LABEL);
+        ui.label(text::atlas_source_cells(
+            params.seed,
+            document.surface().cells().len(),
+            params.cells,
+        ));
+    });
+    ui.add_space(4.0);
     ui.collapsing(text::ATLAS_SOURCE_DETAILS_LABEL, |ui| {
         ui.label(text::atlas_source_version(
             civ_atlas_terrain::UPSTREAM_PACKAGE_VERSION,

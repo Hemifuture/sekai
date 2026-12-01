@@ -148,6 +148,12 @@ fn draw_scalar_legend(ui: &mut egui::Ui, palette: &[LinearRgba]) {
 pub(crate) fn color_swatch(ui: &mut egui::Ui, color: LinearRgba) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 12.0), egui::Sense::hover());
     let [r, g, b, a] = color.to_srgba8();
-    ui.painter()
-        .rect_filled(rect, 1.0, egui::Color32::from_rgba_unmultiplied(r, g, b, a));
+    let painter = ui.painter();
+    painter.rect_filled(rect, 3.0, egui::Color32::from_rgba_unmultiplied(r, g, b, a));
+    painter.rect_stroke(
+        rect,
+        3.0,
+        egui::Stroke::new(0.8_f32, ui.visuals().widgets.noninteractive.bg_stroke.color),
+        egui::StrokeKind::Inside,
+    );
 }

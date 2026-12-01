@@ -49,6 +49,7 @@ pub use palette::{
     TERRAIN_SLOPE_DISPLAY_MAX_DEG, WATER_BALANCE_DISPLAY_RADIUS_MM_YR,
 };
 pub(crate) use palette::{terrain_water_color, SITE_FOOTPRINT_SRGB, SITE_REQUESTED_FOOTPRINT_SRGB};
+pub(crate) use palette::{UiThemePalette, UI_THEME_DARK, UI_THEME_LIGHT};
 pub(crate) use palette::{WorldLoadingPalette, WORLD_LOADING_PALETTE};
 pub use prepared::{DisplayRevision, DisplayRevisionClock};
 pub use resident::ResidentBytesError;

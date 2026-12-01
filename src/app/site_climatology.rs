@@ -203,33 +203,45 @@ impl SiteClimatologyPanel {
         self.synchronize_world(Some(
             *world.presentation_source().build_result_hash().as_bytes(),
         ));
-        ui.separator();
-        ui.collapsing(SITE_CLIMATOLOGY_HEADING, |ui| {
-            let Some(_) = inputs(world) else {
-                ui.label(SITE_FORMATION_ONLY_HINT);
-                return;
-            };
-            self.show_region_controls(ui, selection);
-            self.show_recommendations(ui, world);
-            let Some(region_inputs) = self.region_inputs() else {
-                ui.weak(SITE_NO_ANCHOR_HINT);
-                return;
-            };
-            if !matches!(&self.sampled, Some(Ok(site)) if site.inputs == region_inputs) {
-                self.sampled = Some(sample(world, region_inputs));
-                self.message = None;
-            }
-            match &self.sampled {
-                Some(Ok(site)) => {
-                    show_site(ui, &site.export);
-                    self.show_export(ui);
+        let p = crate::ui::theme::palette(ui);
+        crate::ui::theme::section_card(
+            ui,
+            Some(crate::ui::theme::DomainAccent::Hydro),
+            Some(SITE_CLIMATOLOGY_HEADING),
+            |ui| {
+                let Some(_) = inputs(world) else {
+                    ui.label(
+                        egui::RichText::new(SITE_FORMATION_ONLY_HINT)
+                            .color(crate::ui::theme::rgb(p.ink_muted)),
+                    );
+                    return;
+                };
+                self.show_region_controls(ui, selection);
+                ui.add_space(4.0);
+                self.show_recommendations(ui, world);
+                let Some(region_inputs) = self.region_inputs() else {
+                    ui.add_space(4.0);
+                    ui.weak(SITE_NO_ANCHOR_HINT);
+                    return;
+                };
+                if !matches!(&self.sampled, Some(Ok(site)) if site.inputs == region_inputs) {
+                    self.sampled = Some(sample(world, region_inputs));
+                    self.message = None;
                 }
-                Some(Err(error)) => {
-                    ui.colored_label(egui::Color32::LIGHT_RED, error);
+                match &self.sampled {
+                    Some(Ok(site)) => {
+                        ui.add_space(6.0);
+                        show_site(ui, &site.export);
+                        ui.add_space(6.0);
+                        self.show_export(ui);
+                    }
+                    Some(Err(error)) => {
+                        ui.colored_label(crate::ui::theme::rgb(p.status_error), error);
+                    }
+                    None => {}
                 }
-                None => {}
-            }
-        });
+            },
+        );
     }
 
     fn show_region_controls(
@@ -239,6 +251,7 @@ impl SiteClimatologyPanel {
     ) {
         egui::Grid::new("site_region")
             .num_columns(2)
+            .spacing([10.0, 5.0])
             .show(ui, |ui| {
                 ui.label(SITE_HEADING_LABEL);
                 ui.add(
@@ -266,24 +279,29 @@ impl SiteClimatologyPanel {
             Some(SelectedSurfaceEntity::Cell(cell)) => Some(cell),
             _ => None,
         };
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(
-                    selected_cell.is_some(),
-                    egui::Button::new(SITE_USE_SELECTION_LABEL),
-                )
-                .clicked()
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            if crate::ui::theme::secondary_button(
+                ui,
+                selected_cell.is_some(),
+                SITE_USE_SELECTION_LABEL,
+            )
+            .clicked()
             {
                 self.anchor = selected_cell;
             }
             if let Some(anchor) = self.anchor {
-                ui.label(format!("Cell {}", anchor.raw()));
+                crate::ui::theme::status_pill(
+                    ui,
+                    &format!("Cell {}", anchor.raw()),
+                    crate::ui::theme::DomainAccent::Hydro,
+                );
             }
         });
     }
 
     fn show_recommendations(&mut self, ui: &mut egui::Ui, world: &SphericalWorldFieldDocument) {
-        if ui.button(SITE_RECOMMEND_LABEL).clicked() {
+        if crate::ui::theme::secondary_button(ui, true, SITE_RECOMMEND_LABEL).clicked() {
             let region = SiteRegion::new(
                 CellId::from_raw(0),
                 self.heading_deg,
@@ -330,14 +348,22 @@ impl SiteClimatologyPanel {
         let Some(Ok(site)) = &self.sampled else {
             return;
         };
-        ui.label(format!(
-            "{SITE_FINGERPRINT_LABEL}：{}",
-            site.fingerprint_hex
-        ));
-        if ui.button(SITE_EXPORT_LABEL).clicked() {
+        let p = crate::ui::theme::palette(ui);
+        ui.label(
+            egui::RichText::new(format!(
+                "{SITE_FINGERPRINT_LABEL}：{}",
+                site.fingerprint_hex
+            ))
+            .monospace()
+            .size(11.0)
+            .color(crate::ui::theme::rgb(p.ink_muted)),
+        );
+        ui.add_space(4.0);
+        if crate::ui::theme::primary_button(ui, true, SITE_EXPORT_LABEL).clicked() {
             self.message = Some(write_export(ui.ctx(), &site.bytes, &site.fingerprint_hex));
         }
         if let Some(message) = &self.message {
+            ui.add_space(3.0);
             ui.label(message);
         }
     }

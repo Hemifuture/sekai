@@ -1,0 +1,577 @@
+//! Modern, light, and colorful egui theme styling and reusable UI primitives.
+//!
+//! All color values come from [`crate::view::UiThemePalette`] as the single
+//! source of truth; no ad-hoc RGB literals belong in call sites.
+
+use egui::{
+    vec2, Color32, CornerRadius, FontId, Frame, Margin, Response, RichText, Sense, Shadow, Stroke,
+    Style, Theme, ThemePreference, Ui, Visuals,
+};
+
+use crate::view::{UiThemePalette, UI_THEME_DARK, UI_THEME_LIGHT};
+
+/// Semantic accent category shared by the map ribbon, overlay popover,
+/// left studio sidebar, and right hover inspector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DomainAccent {
+    Primary,
+    Terrain,
+    Climate,
+    Biome,
+    Temp,
+    Hydro,
+    Wind,
+    Ocean,
+    Ice,
+    Ok,
+    Warn,
+    Error,
+}
+
+impl DomainAccent {
+    /// Resolves this semantic accent to its sRGB color in `palette`.
+    pub(crate) const fn rgb(self, palette: &UiThemePalette) -> [u8; 3] {
+        match self {
+            Self::Primary => palette.accent_primary,
+            Self::Terrain => palette.domain_terrain,
+            Self::Climate => palette.domain_climate,
+            Self::Biome => palette.domain_biome,
+            Self::Temp => palette.domain_temp,
+            Self::Hydro => palette.domain_hydro,
+            Self::Wind => palette.domain_wind,
+            Self::Ocean => palette.domain_ocean,
+            Self::Ice => palette.domain_ice,
+            Self::Ok => palette.status_ok,
+            Self::Warn => palette.status_warn,
+            Self::Error => palette.status_error,
+        }
+    }
+
+    /// Resolves this semantic accent to an opaque [`Color32`].
+    pub(crate) fn color(self, palette: &UiThemePalette) -> Color32 {
+        rgb(self.rgb(palette))
+    }
+
+    /// Returns a light translucent wash suitable for active pills and soft badges.
+    pub(crate) fn soft_fill(self, palette: &UiThemePalette, dark_mode: bool) -> Color32 {
+        let base = self.rgb(palette);
+        if dark_mode {
+            blend(palette.card_bg, base, 0.24)
+        } else {
+            blend(palette.card_bg, base, 0.13)
+        }
+    }
+
+    /// Returns a soft border stroke tinted with this domain accent.
+    pub(crate) fn soft_border(self, palette: &UiThemePalette, dark_mode: bool) -> Color32 {
+        let base = self.rgb(palette);
+        if dark_mode {
+            blend(palette.card_bg, base, 0.58)
+        } else {
+            blend(palette.card_bg, base, 0.45)
+        }
+    }
+}
+
+/// Converts an opaque sRGB triple into [`Color32`].
+#[inline]
+pub(crate) const fn rgb(c: [u8; 3]) -> Color32 {
+    Color32::from_rgb(c[0], c[1], c[2])
+}
+
+/// Converts an unpremultiplied sRGBA quadruple into [`Color32`].
+#[inline]
+pub(crate) fn rgba(c: [u8; 4]) -> Color32 {
+    Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3])
+}
+
+/// Linearly blends two sRGB triples (`t = 0` yields `base`, `t = 1` yields `tint`).
+pub(crate) fn blend(base: [u8; 3], tint: [u8; 3], t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let mix =
+        |a: u8, b: u8| -> u8 { (f32::from(a) + (f32::from(b) - f32::from(a)) * t).round() as u8 };
+    Color32::from_rgb(
+        mix(base[0], tint[0]),
+        mix(base[1], tint[1]),
+        mix(base[2], tint[2]),
+    )
+}
+
+/// Returns the active [`UiThemePalette`] matching the current egui light/dark mode.
+pub(crate) fn palette_for_ctx(ctx: &egui::Context) -> &'static UiThemePalette {
+    if ctx.style().visuals.dark_mode {
+        &UI_THEME_DARK
+    } else {
+        &UI_THEME_LIGHT
+    }
+}
+
+/// Returns the active [`UiThemePalette`] for a given [`egui::Ui`].
+pub(crate) fn palette(ui: &Ui) -> &'static UiThemePalette {
+    if ui.visuals().dark_mode {
+        &UI_THEME_DARK
+    } else {
+        &UI_THEME_LIGHT
+    }
+}
+
+/// Installs both sunlit Light (default) and twilight Dark studio styles on `ctx`.
+pub(crate) fn install_studio_theme(ctx: &egui::Context) {
+    ctx.set_style_of(Theme::Light, build_style(&UI_THEME_LIGHT, false));
+    ctx.set_style_of(Theme::Dark, build_style(&UI_THEME_DARK, true));
+    ctx.set_theme(ThemePreference::Light);
+}
+
+fn build_style(p: &UiThemePalette, dark_mode: bool) -> Style {
+    let mut style = Style::default();
+    style.spacing.item_spacing = vec2(8.0, 7.0);
+    style.spacing.button_padding = vec2(10.0, 5.0);
+    style.spacing.window_margin = Margin::same(14);
+    style.spacing.menu_margin = Margin::same(8);
+    style.spacing.interact_size = vec2(36.0, 26.0);
+    style.spacing.slider_width = 132.0;
+    style.spacing.combo_width = 160.0;
+    style.spacing.scroll.bar_width = 7.0;
+    style.spacing.scroll.floating = true;
+
+    let mut visuals = if dark_mode {
+        Visuals::dark()
+    } else {
+        Visuals::light()
+    };
+    visuals.panel_fill = rgb(p.panel_bg);
+    visuals.window_fill = rgb(p.card_bg);
+    visuals.extreme_bg_color = rgb(p.card_bg);
+    visuals.faint_bg_color = rgb(p.card_tint_bg);
+    visuals.code_bg_color = rgb(p.card_tint_bg);
+    visuals.override_text_color = Some(rgb(p.ink_primary));
+    visuals.warn_fg_color = rgb(p.status_warn);
+    visuals.error_fg_color = rgb(p.status_error);
+    visuals.hyperlink_color = rgb(p.accent_primary);
+
+    visuals.window_corner_radius = CornerRadius::same(12);
+    visuals.window_stroke = Stroke::new(1.0_f32, rgb(p.border_strong));
+    visuals.window_shadow = Shadow {
+        offset: [0, 6],
+        blur: 18,
+        spread: 0,
+        color: if dark_mode {
+            Color32::from_rgba_unmultiplied(0, 6, 14, 110)
+        } else {
+            Color32::from_rgba_unmultiplied(24, 52, 86, 26)
+        },
+    };
+    visuals.menu_corner_radius = CornerRadius::same(10);
+    visuals.popup_shadow = Shadow {
+        offset: [0, 4],
+        blur: 14,
+        spread: 0,
+        color: if dark_mode {
+            Color32::from_rgba_unmultiplied(0, 6, 14, 100)
+        } else {
+            Color32::from_rgba_unmultiplied(24, 52, 86, 24)
+        },
+    };
+
+    visuals.selection.bg_fill = rgb(p.accent_primary_soft);
+    visuals.selection.stroke = Stroke::new(1.2_f32, rgb(p.accent_primary));
+
+    visuals.widgets.noninteractive.bg_fill = rgb(p.panel_bg);
+    visuals.widgets.noninteractive.weak_bg_fill = rgb(p.card_tint_bg);
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, rgb(p.border_subtle));
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, rgb(p.ink_secondary));
+    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(8);
+
+    visuals.widgets.inactive.bg_fill = rgb(p.widget_bg);
+    visuals.widgets.inactive.weak_bg_fill = rgb(p.widget_bg);
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, rgb(p.border_subtle));
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, rgb(p.ink_primary));
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(8);
+
+    visuals.widgets.hovered.bg_fill = rgb(p.widget_hover_bg);
+    visuals.widgets.hovered.weak_bg_fill = rgb(p.widget_hover_bg);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.2_f32, rgb(p.accent_primary));
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.2_f32, rgb(p.ink_primary));
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(8);
+    visuals.widgets.hovered.expansion = 0.0;
+
+    visuals.widgets.active.bg_fill = rgb(p.widget_active_bg);
+    visuals.widgets.active.weak_bg_fill = rgb(p.widget_active_bg);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.4_f32, rgb(p.accent_primary));
+    visuals.widgets.active.fg_stroke = Stroke::new(1.4_f32, rgb(p.ink_primary));
+    visuals.widgets.active.corner_radius = CornerRadius::same(8);
+    visuals.widgets.active.expansion = 0.0;
+
+    visuals.widgets.open.bg_fill = rgb(p.accent_primary_soft);
+    visuals.widgets.open.weak_bg_fill = rgb(p.accent_primary_soft);
+    visuals.widgets.open.bg_stroke = Stroke::new(1.2_f32, rgb(p.accent_primary));
+    visuals.widgets.open.fg_stroke = Stroke::new(1.2_f32, rgb(p.ink_primary));
+    visuals.widgets.open.corner_radius = CornerRadius::same(8);
+
+    visuals.striped = true;
+    style.visuals = visuals;
+    style
+}
+
+/// Frame for the top header bar.
+pub(crate) fn top_bar_frame(p: &UiThemePalette) -> Frame {
+    Frame::NONE
+        .fill(rgb(p.toolbar_bg))
+        .inner_margin(Margin::symmetric(14, 7))
+        .stroke(Stroke::new(1.0_f32, rgb(p.border_subtle)))
+}
+
+/// Frame for the slim bottom status strip.
+pub(crate) fn bottom_bar_frame(p: &UiThemePalette) -> Frame {
+    Frame::NONE
+        .fill(rgb(p.toolbar_bg))
+        .inner_margin(Margin::symmetric(14, 5))
+        .stroke(Stroke::new(1.0_f32, rgb(p.border_subtle)))
+}
+
+/// Frame for the left studio panel and right hover inspector panel.
+pub(crate) fn side_panel_frame(p: &UiThemePalette) -> Frame {
+    Frame::NONE
+        .fill(rgb(p.panel_bg))
+        .inner_margin(Margin::symmetric(10, 10))
+        .stroke(Stroke::new(1.0_f32, rgb(p.border_subtle)))
+}
+
+/// Frame for the central map workspace (zero inner margin for full-bleed canvas).
+pub(crate) fn central_workspace_frame(p: &UiThemePalette) -> Frame {
+    Frame::NONE
+        .fill(rgb(p.canvas_bg))
+        .inner_margin(Margin::ZERO)
+}
+
+/// Elevated white/surface card with crisp hairline border and optional domain-colored header.
+pub(crate) fn section_card<R>(
+    ui: &mut Ui,
+    accent: Option<DomainAccent>,
+    title: Option<&str>,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let p = palette(ui);
+    Frame::NONE
+        .fill(rgb(p.card_bg))
+        .stroke(Stroke::new(1.0_f32, rgb(p.border_subtle)))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(11, 9))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if let Some(title) = title {
+                ui.horizontal(|ui| {
+                    if let Some(accent) = accent {
+                        paint_dot(ui, accent.color(p), 4.0);
+                    }
+                    ui.label(
+                        RichText::new(title)
+                            .strong()
+                            .size(13.0)
+                            .color(rgb(p.ink_primary)),
+                    );
+                });
+                ui.add_space(4.0);
+            }
+            add_contents(ui)
+        })
+        .inner
+}
+
+/// Softly tinted card used for secondary status banners and grouped summaries.
+pub(crate) fn tinted_card<R>(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui) -> R) -> R {
+    let p = palette(ui);
+    Frame::NONE
+        .fill(rgb(p.card_tint_bg))
+        .stroke(Stroke::new(1.0_f32, rgb(p.border_subtle)))
+        .corner_radius(CornerRadius::same(9))
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add_contents(ui)
+        })
+        .inner
+}
+
+/// Paints a small crisp geometric indicator dot.
+pub(crate) fn paint_dot(ui: &mut Ui, color: Color32, radius: f32) {
+    let size = vec2(radius * 2.0 + 2.0, radius * 2.0 + 2.0);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    ui.painter().circle_filled(rect.center(), radius, color);
+}
+
+/// Paints a compact colorful geometric globe brand emblem in the header.
+pub(crate) fn paint_brand_mark(ui: &mut Ui) {
+    let p = palette(ui);
+    let (rect, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
+    let painter = ui.painter();
+    let center = rect.center();
+    let r = 9.5;
+    painter.circle_filled(center, r, DomainAccent::Hydro.color(p));
+    painter.circle_filled(
+        center + vec2(-2.6, -2.0),
+        4.2,
+        DomainAccent::Terrain.color(p),
+    );
+    painter.circle_filled(center + vec2(3.2, 2.2), 3.4, DomainAccent::Biome.color(p));
+    painter.circle_stroke(center, r, Stroke::new(1.4_f32, rgb(p.card_bg)));
+    painter.circle_stroke(
+        center,
+        r + 0.6,
+        Stroke::new(
+            1.0_f32,
+            DomainAccent::Primary.soft_border(p, ui.visuals().dark_mode),
+        ),
+    );
+}
+
+/// Renders a rounded semantic status pill with a leading colored dot.
+pub(crate) fn status_pill(ui: &mut Ui, text: &str, accent: DomainAccent) {
+    let p = palette(ui);
+    let dark = ui.visuals().dark_mode;
+    let fill = accent.soft_fill(p, dark);
+    let border = accent.soft_border(p, dark);
+    let fg = accent.color(p);
+    Frame::NONE
+        .fill(fill)
+        .stroke(Stroke::new(1.0_f32, border))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::symmetric(8, 3))
+        .show(ui, |ui| {
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                paint_dot(ui, fg, 3.0);
+                ui.label(RichText::new(text).size(11.5).strong().color(fg));
+            });
+        });
+}
+
+/// Vibrant filled primary CTA button (keeps standard egui Button semantics for AccessKit).
+pub(crate) fn primary_button(ui: &mut Ui, enabled: bool, label: &str) -> Response {
+    let p = palette(ui);
+    let fill = if enabled {
+        rgb(p.accent_primary)
+    } else {
+        rgb(p.widget_bg)
+    };
+    let text_color = if enabled {
+        rgb(p.ink_on_accent)
+    } else {
+        rgb(p.ink_muted)
+    };
+    let button = egui::Button::new(RichText::new(label).strong().color(text_color))
+        .fill(fill)
+        .stroke(Stroke::new(
+            1.0_f32,
+            if enabled {
+                rgb(p.accent_primary_hover)
+            } else {
+                rgb(p.border_subtle)
+            },
+        ))
+        .corner_radius(CornerRadius::same(8));
+    ui.add_enabled(enabled, button)
+}
+
+/// Clean bordered secondary action button.
+pub(crate) fn secondary_button(ui: &mut Ui, enabled: bool, label: &str) -> Response {
+    let p = palette(ui);
+    let button = egui::Button::new(RichText::new(label).color(if enabled {
+        rgb(p.ink_primary)
+    } else {
+        rgb(p.ink_muted)
+    }))
+    .fill(rgb(p.card_bg))
+    .stroke(Stroke::new(1.0_f32, rgb(p.border_strong)))
+    .corner_radius(CornerRadius::same(8));
+    ui.add_enabled(enabled, button)
+}
+
+/// Compact pill toggle chip with a painted semantic domain dot.
+pub(crate) fn domain_chip(
+    ui: &mut Ui,
+    selected: bool,
+    label: &str,
+    accent: DomainAccent,
+) -> Response {
+    let p = palette(ui);
+    let dark = ui.visuals().dark_mode;
+    let accent_color = accent.color(p);
+    let pad_x = 7.5;
+    let pad_y = 4.0;
+    let dot_space = 10.5;
+    let font = FontId::proportional(12.0);
+    let text_color = if selected {
+        if dark {
+            rgb(p.ink_primary)
+        } else {
+            blend(p.ink_primary, accent.rgb(p), 0.35)
+        }
+    } else {
+        rgb(p.ink_secondary)
+    };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font, text_color);
+    let desired = vec2(
+        galley.size().x + pad_x * 2.0 + dot_space,
+        (galley.size().y + pad_y * 2.0).max(24.0),
+    );
+    let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let fill = if selected {
+            accent.soft_fill(p, dark)
+        } else if response.hovered() {
+            rgb(p.widget_hover_bg)
+        } else {
+            rgb(p.card_bg)
+        };
+        let stroke = if selected {
+            Stroke::new(1.25_f32, accent.soft_border(p, dark))
+        } else if response.hovered() {
+            Stroke::new(1.0_f32, rgb(p.border_strong))
+        } else {
+            Stroke::new(1.0_f32, rgb(p.border_subtle))
+        };
+        let painter = ui.painter();
+        painter.rect_filled(rect, CornerRadius::same(13), fill);
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(13),
+            stroke,
+            egui::StrokeKind::Inside,
+        );
+
+        let dot_center = egui::pos2(rect.min.x + pad_x + 3.5, rect.center().y);
+        painter.circle_filled(
+            dot_center,
+            if selected { 3.8 } else { 3.0 },
+            if selected {
+                accent_color
+            } else {
+                blend(p.ink_muted, accent.rgb(p), 0.72)
+            },
+        );
+        let text_pos = egui::pos2(
+            rect.min.x + pad_x + dot_space,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        painter.galley(text_pos, galley, text_color);
+    }
+    response
+}
+
+/// Compact pill toggle without a leading dot (used for sub-modes and quick switches).
+pub(crate) fn soft_pill(
+    ui: &mut Ui,
+    selected: bool,
+    label: &str,
+    accent: DomainAccent,
+) -> Response {
+    let p = palette(ui);
+    let dark = ui.visuals().dark_mode;
+    let fill = if selected {
+        accent.soft_fill(p, dark)
+    } else {
+        Color32::TRANSPARENT
+    };
+    let stroke = if selected {
+        Stroke::new(1.1_f32, accent.soft_border(p, dark))
+    } else {
+        Stroke::new(1.0_f32, Color32::TRANSPARENT)
+    };
+    let text_color = if selected {
+        if dark {
+            rgb(p.ink_primary)
+        } else {
+            blend(p.ink_primary, accent.rgb(p), 0.35)
+        }
+    } else {
+        rgb(p.ink_secondary)
+    };
+    let text = if selected {
+        RichText::new(label).size(12.0).strong().color(text_color)
+    } else {
+        RichText::new(label).size(12.0).color(text_color)
+    };
+    ui.add(
+        egui::Button::new(text)
+            .fill(fill)
+            .stroke(stroke)
+            .corner_radius(CornerRadius::same(12)),
+    )
+}
+
+/// Segmented pill button used for 2D/3D switcher and left-panel studio tabs.
+pub(crate) fn segmented_tab(
+    ui: &mut Ui,
+    selected: bool,
+    label: &str,
+    accent: DomainAccent,
+    indicator: Option<DomainAccent>,
+) -> Response {
+    let p = palette(ui);
+    let font = FontId::proportional(12.5);
+    let text_color = if selected {
+        rgb(p.ink_on_accent)
+    } else {
+        rgb(p.ink_secondary)
+    };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font, text_color);
+    let galley_w = galley.size().x;
+    let galley_h = galley.size().y;
+    let dot_extra = if indicator.is_some() { 10.0 } else { 0.0 };
+    let desired = vec2(galley_w + 18.0 + dot_extra, (galley_h + 8.0).max(26.0));
+    let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let fill = if selected {
+            accent.color(p)
+        } else if response.hovered() {
+            rgb(p.widget_hover_bg)
+        } else {
+            Color32::TRANSPARENT
+        };
+        let painter = ui.painter();
+        painter.rect_filled(rect, CornerRadius::same(8), fill);
+        let content_w = galley_w + dot_extra;
+        let start_x = rect.center().x - content_w * 0.5;
+        painter.galley(
+            egui::pos2(start_x, rect.center().y - galley_h * 0.5),
+            galley,
+            text_color,
+        );
+        if let Some(dot_accent) = indicator {
+            let dot_color = if selected {
+                rgb(p.ink_on_accent)
+            } else {
+                dot_accent.color(p)
+            };
+            painter.circle_filled(
+                egui::pos2(start_x + galley_w + 6.0, rect.center().y),
+                3.0,
+                dot_color,
+            );
+        }
+    }
+    response
+}
+
+/// Renders a rounded badge container for a group of segmented tabs.
+pub(crate) fn segmented_group<R>(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui) -> R) -> R {
+    let p = palette(ui);
+    Frame::NONE
+        .fill(rgb(p.widget_bg))
+        .stroke(Stroke::new(1.0_f32, rgb(p.border_subtle)))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::same(3))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                add_contents(ui)
+            })
+            .inner
+        })
+        .inner
+}

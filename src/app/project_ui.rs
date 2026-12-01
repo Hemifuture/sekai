@@ -755,29 +755,41 @@ impl TemplateApp {
                 .resizable(false)
                 .open(&mut open)
                 .show(ctx, |ui| {
-                    ui.label("粘贴完整的绝对文件路径（支持中文与空格）");
+                    let p = crate::ui::theme::palette(ui);
+                    ui.label(
+                        egui::RichText::new("粘贴完整的绝对文件路径（支持中文与空格）")
+                            .color(crate::ui::theme::rgb(p.ink_secondary)),
+                    );
+                    ui.add_space(4.0);
                     ui.add(
                         egui::TextEdit::singleline(&mut self.project_ui.path_text)
                             .desired_width(430.0),
                     );
-                    ui.label(format!("目标：{}", self.project_ui.path_text));
+                    ui.label(
+                        egui::RichText::new(format!("目标：{}", self.project_ui.path_text))
+                            .size(11.5)
+                            .color(crate::ui::theme::rgb(p.ink_muted)),
+                    );
+                    ui.add_space(6.0);
                     let path = self.project_ui.entered_path();
-                    if ui
-                        .add_enabled(
+                    ui.horizontal(|ui| {
+                        if crate::ui::theme::primary_button(
+                            ui,
                             path.is_some(),
-                            egui::Button::new(match kind {
+                            match kind {
                                 PathDialog::Open => "打开",
                                 PathDialog::SaveAs => "保存",
-                            }),
+                            },
                         )
                         .clicked()
-                    {
-                        accepted = path;
-                    }
-                    if ui.button("取消").clicked() {
-                        self.project_ui.path_dialog = None;
-                        self.project_ui.after_save = None;
-                    }
+                        {
+                            accepted = path;
+                        }
+                        if crate::ui::theme::secondary_button(ui, true, "取消").clicked() {
+                            self.project_ui.path_dialog = None;
+                            self.project_ui.after_save = None;
+                        }
+                    });
                 });
             if !open {
                 self.project_ui.path_dialog = None;
@@ -881,32 +893,61 @@ impl TemplateApp {
 
     /// Displays recipe save identity and the published map source independently.
     pub(super) fn show_project_status(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let p = crate::ui::theme::palette(ui);
         ui.label(
-            self.project_ui
-                .path
-                .as_ref()
-                .map(|path| format!("项目：{}", path.display()))
-                .unwrap_or_else(|| "未命名项目".into()),
+            egui::RichText::new(
+                self.project_ui
+                    .path
+                    .as_ref()
+                    .map(|path| format!("项目：{}", path.display()))
+                    .unwrap_or_else(|| "未命名项目".into()),
+            )
+            .strong()
+            .size(12.5)
+            .color(crate::ui::theme::rgb(p.ink_primary)),
         );
-        ui.label(if self.input_edit.is_some() {
-            "参数文本尚未提交；配方尚未保存"
+        let (save_text, save_accent) = if self.input_edit.is_some() {
+            (
+                "参数文本尚未提交；配方尚未保存",
+                crate::ui::theme::DomainAccent::Warn,
+            )
         } else if self.authoring.is_dirty() {
-            "配方尚未保存"
+            ("配方尚未保存", crate::ui::theme::DomainAccent::Warn)
         } else {
-            "配方已保存；世界结果不保存在项目中"
+            (
+                "配方已保存；世界结果不保存在项目中",
+                crate::ui::theme::DomainAccent::Ok,
+            )
+        };
+        ui.horizontal(|ui| {
+            crate::ui::theme::paint_dot(ui, save_accent.color(p), 3.2);
+            ui.label(
+                egui::RichText::new(save_text)
+                    .size(12.0)
+                    .color(crate::ui::theme::rgb(p.ink_secondary)),
+            );
         });
         if let Some(token) = self.published_world_token {
             let stamp = self.authoring.capture_save();
-            ui.label(
-                if self.input_edit.is_some()
-                    || token.epoch != stamp.epoch
-                    || token.recipe_id != stamp.recipe_id
-                {
-                    "参数已修改，地图仍为上次有效结果"
-                } else {
-                    "地图对应当前已提交配方"
-                },
-            );
+            let (map_text, map_accent) = if self.input_edit.is_some()
+                || token.epoch != stamp.epoch
+                || token.recipe_id != stamp.recipe_id
+            {
+                (
+                    "参数已修改，地图仍为上次有效结果",
+                    crate::ui::theme::DomainAccent::Warn,
+                )
+            } else {
+                ("地图对应当前已提交配方", crate::ui::theme::DomainAccent::Ok)
+            };
+            ui.horizontal(|ui| {
+                crate::ui::theme::paint_dot(ui, map_accent.color(p), 3.2);
+                ui.label(
+                    egui::RichText::new(map_text)
+                        .size(12.0)
+                        .color(crate::ui::theme::rgb(p.ink_secondary)),
+                );
+            });
         }
         if self.pending_open_build.is_some() && self.world_build.is_some() {
             ui.label("项目已打开，正在等待旧构建退出后生成");
@@ -920,16 +961,26 @@ impl TemplateApp {
             ui.label("项目已打开，正在按已提交的配方生成");
         }
         if let Some(status) = &self.project_ui.status {
-            ui.label(status);
+            ui.label(
+                egui::RichText::new(status)
+                    .size(11.5)
+                    .color(crate::ui::theme::rgb(p.ink_muted)),
+            );
         }
         if let Some(path) = self.project_ui.conflict_path.clone() {
-            ui.label("磁盘文件已存在或已被修改；可以另存为，或检查后明确覆盖。");
-            if ui.button("另存为…").clicked() {
-                self.show_project_path_dialog(PathDialog::SaveAs);
-            }
-            if ui.button("检查磁盘版本以确认覆盖").clicked() {
-                self.start_project_io(path, None, IoTask::InspectOverwrite, ctx);
-            }
+            ui.colored_label(
+                crate::ui::theme::rgb(p.status_warn),
+                "磁盘文件已存在或已被修改；可以另存为，或检查后明确覆盖。",
+            );
+            ui.horizontal_wrapped(|ui| {
+                if crate::ui::theme::secondary_button(ui, true, "另存为…").clicked() {
+                    self.show_project_path_dialog(PathDialog::SaveAs);
+                }
+                if crate::ui::theme::secondary_button(ui, true, "检查磁盘版本以确认覆盖").clicked()
+                {
+                    self.start_project_io(path, None, IoTask::InspectOverwrite, ctx);
+                }
+            });
         }
     }
 }

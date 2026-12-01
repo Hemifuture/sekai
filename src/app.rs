@@ -791,6 +791,15 @@ struct RejectedAuthorInput {
     text: String,
 }
 
+/// Transient studio sidebar tab selection (never persisted in recipe or autosave).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum StudioSidebarTab {
+    #[default]
+    World,
+    Layers,
+    Inspect,
+}
+
 /// A committed authoring session and the current in-memory display resources.
 pub struct TemplateApp {
     world_origin: PersistedWorldOrigin,
@@ -800,6 +809,8 @@ pub struct TemplateApp {
     #[cfg(not(target_arch = "wasm32"))]
     project_ui: project_ui::ProjectUiState,
     spherical_canvas_state: crate::ui::spherical::SphericalCanvasState,
+    sidebar_tab: StudioSidebarTab,
+    show_left_panel: bool,
     /// Last real canvas dimensions; the initial request uses the actual viewport conservatively.
     build_canvas_size: [f64; 2],
     reduce_loading_motion: bool,
@@ -974,6 +985,8 @@ impl Default for TemplateApp {
             #[cfg(not(target_arch = "wasm32"))]
             project_ui: project_ui::ProjectUiState::default(),
             spherical_canvas_state: crate::ui::spherical::SphericalCanvasState::default(),
+            sidebar_tab: StudioSidebarTab::default(),
+            show_left_panel: true,
             build_canvas_size: [0.0; 2],
             reduce_loading_motion: false,
             amplified_mesh: None,
@@ -1039,6 +1052,7 @@ impl TemplateApp {
     /// Creates the application, registers the sole active map renderer, and builds the first slice.
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         Self::setup_fonts(&cc.egui_ctx);
+        crate::ui::theme::install_studio_theme(&cc.egui_ctx);
 
         let mut app = if let Some(storage) = cc.storage {
             let (mut app, persisted_state_error) = match eframe::Storage::get_string(
@@ -2023,34 +2037,54 @@ impl TemplateApp {
         }
         let mut cancel_rect = None;
         let mut cancel_requested = false;
-        ui.horizontal(|ui| {
-            ui.add(egui::Spinner::new());
-            ui.label(format!(
-                "{} · {}…已用 {:.0} 秒",
-                if pending.cancellation.is_cancelled() && self.pending_rebuild.is_some() {
-                    "正在等待旧构建退出后重建"
-                } else if pending.cancellation.is_cancelled() {
-                    "正在取消"
-                } else {
-                    "正在生成世界"
-                },
-                pending
-                    .phase
-                    .lock()
-                    .expect("phase lock is never held during work")
-                    .label(),
-                pending.started_at.elapsed().as_secs_f32()
-            ));
-            let cancel = ui.button("取消");
-            cancel_rect = Some(cancel.rect);
-            // `clicked()` only fires on the release pass, so a user pressing
-            // and holding 取消 while the worker's completion is staged in that
-            // same pass would be published over. Pointer-down cancels at once;
-            // `clicked()` keeps keyboard activation working.
-            if cancel.clicked() || cancel.is_pointer_button_down_on() {
-                cancel_requested = true;
-            }
-        });
+        let p = crate::ui::theme::palette(ui);
+        let dark = ui.visuals().dark_mode;
+        let accent = if pending.cancellation.is_cancelled() {
+            crate::ui::theme::DomainAccent::Warn
+        } else {
+            crate::ui::theme::DomainAccent::Primary
+        };
+        egui::Frame::NONE
+            .fill(accent.soft_fill(p, dark))
+            .stroke(egui::Stroke::new(1.0_f32, accent.soft_border(p, dark)))
+            .corner_radius(egui::CornerRadius::same(9))
+            .inner_margin(egui::Margin::symmetric(10, 7))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new().color(accent.color(p)));
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} · {}…已用 {:.0} 秒",
+                            if pending.cancellation.is_cancelled() && self.pending_rebuild.is_some()
+                            {
+                                "正在等待旧构建退出后重建"
+                            } else if pending.cancellation.is_cancelled() {
+                                "正在取消"
+                            } else {
+                                "正在生成世界"
+                            },
+                            pending
+                                .phase
+                                .lock()
+                                .expect("phase lock is never held during work")
+                                .label(),
+                            pending.started_at.elapsed().as_secs_f32()
+                        ))
+                        .size(12.0)
+                        .color(crate::ui::theme::rgb(p.ink_primary)),
+                    );
+                    let cancel = crate::ui::theme::secondary_button(ui, true, "取消");
+                    cancel_rect = Some(cancel.rect);
+                    // `clicked()` only fires on the release pass, so a user pressing
+                    // and holding 取消 while the worker's completion is staged in that
+                    // same pass would be published over. Pointer-down cancels at once;
+                    // `clicked()` keeps keyboard activation working.
+                    if cancel.clicked() || cancel.is_pointer_button_down_on() {
+                        cancel_requested = true;
+                    }
+                });
+            });
         if cancel_requested {
             #[cfg(not(target_arch = "wasm32"))]
             self.dispatch_project_action(project_ui::ProjectAction::CancelBuild, ui.ctx());
@@ -2744,14 +2778,16 @@ impl TemplateApp {
             }
         }
 
+        let p = crate::ui::theme::palette_for_ctx(ctx);
         if self.spherical_canvas_state.show_hover_panel()
             && self.spherical_presentation.read_resource(Option::is_some)
         {
             egui::SidePanel::right("spherical_hover_panel")
+                .frame(crate::ui::theme::side_panel_frame(p))
                 .resizable(true)
-                .default_width(276.0)
-                .min_width(225.0)
-                .max_width(400.0)
+                .default_width(288.0)
+                .min_width(235.0)
+                .max_width(420.0)
                 .show(ctx, |ui| {
                     self.spherical_presentation.read_resource(|current| {
                         if let Some(presentation) = current.as_ref() {
@@ -2765,82 +2801,91 @@ impl TemplateApp {
                 });
         }
 
-        egui::CentralPanel::default().show(ctx, |ui| {
-            let canvas_state = &mut self.spherical_canvas_state;
-            let output = self.spherical_presentation.read_resource(|current| {
-                current
-                    .as_ref()
-                    .map(|presentation| interact_spherical_canvas(ui, presentation, canvas_state))
-            });
-            let Some(output) = output else {
-                ui.centered_and_justified(|ui| {
-                    ui.label("球面世界尚未发布");
+        egui::CentralPanel::default()
+            .frame(crate::ui::theme::central_workspace_frame(p))
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                let canvas_state = &mut self.spherical_canvas_state;
+                let output = self.spherical_presentation.read_resource(|current| {
+                    current.as_ref().map(|presentation| {
+                        interact_spherical_canvas(ui, presentation, canvas_state)
+                    })
                 });
-                return;
-            };
-            let rect = output.response().rect;
-            self.build_canvas_size = [f64::from(rect.width()), f64::from(rect.height())];
-            for action in output.into_actions() {
-                self.apply_spherical_action(action);
-            }
-            self.sync_composite_overlay_if_needed();
-            self.schedule_amplified_detail(rect);
-            let queued = self.spherical_presentation.read_resource(|current| {
-                current.as_ref().is_some_and(|presentation| {
-                    queue_spherical_canvas_callback(
-                        ui,
-                        presentation,
-                        &self.spherical_canvas_state,
-                        rect,
-                    );
-                    paint_spherical_graticule(ui, &self.spherical_canvas_state, rect);
-                    paint_spherical_canvas_legend(
-                        ui,
-                        presentation,
-                        &self.spherical_canvas_state,
-                        rect,
-                    );
-                    true
-                })
-            });
-            if queued
-                && self.build_observation.as_ref().is_some_and(|o| {
-                    let metrics = o.metrics.lock().expect("timing lock");
-                    metrics.outcome == BuildOutcome::Published
-                        && Some(metrics.token) == self.published_world_token
-                })
-            {
-                let observation = self
-                    .build_observation
-                    .take()
-                    .expect("the published observation exists");
-                let start = observation
-                    .metrics
-                    .lock()
-                    .expect("timing lock")
-                    .spans
-                    .iter()
-                    .filter(|span| span.parent.is_none())
-                    .map(|span| span.start + span.duration)
-                    .max()
-                    .unwrap_or_default();
-                observation.metrics.lock().expect("timing lock").record(
-                    build_metrics::TimingSpan {
-                        phase: BuildPhase::FirstSubmittedFrame,
-                        start,
-                        duration: observation.started_at.elapsed().saturating_sub(start),
-                        parent: None,
-                    },
-                );
-                observation.emit(BuildOutcome::Published);
-            }
-            if !queued {
-                ui.centered_and_justified(|ui| {
-                    ui.label("球面世界尚未发布");
+                let Some(output) = output else {
+                    ui.centered_and_justified(|ui| {
+                        crate::ui::theme::tinted_card(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new("球面世界尚未发布")
+                                    .size(14.0)
+                                    .color(crate::ui::theme::rgb(p.ink_secondary)),
+                            );
+                        });
+                    });
+                    return;
+                };
+                let rect = output.response().rect;
+                self.build_canvas_size = [f64::from(rect.width()), f64::from(rect.height())];
+                for action in output.into_actions() {
+                    self.apply_spherical_action(action);
+                }
+                self.sync_composite_overlay_if_needed();
+                self.schedule_amplified_detail(rect);
+                let queued = self.spherical_presentation.read_resource(|current| {
+                    current.as_ref().is_some_and(|presentation| {
+                        queue_spherical_canvas_callback(
+                            ui,
+                            presentation,
+                            &self.spherical_canvas_state,
+                            rect,
+                        );
+                        paint_spherical_graticule(ui, &self.spherical_canvas_state, rect);
+                        paint_spherical_canvas_legend(
+                            ui,
+                            presentation,
+                            &self.spherical_canvas_state,
+                            rect,
+                        );
+                        true
+                    })
                 });
-            }
-            self.paint_site_footprint(ui, rect);
-        });
+                if queued
+                    && self.build_observation.as_ref().is_some_and(|o| {
+                        let metrics = o.metrics.lock().expect("timing lock");
+                        metrics.outcome == BuildOutcome::Published
+                            && Some(metrics.token) == self.published_world_token
+                    })
+                {
+                    let observation = self
+                        .build_observation
+                        .take()
+                        .expect("the published observation exists");
+                    let start = observation
+                        .metrics
+                        .lock()
+                        .expect("timing lock")
+                        .spans
+                        .iter()
+                        .filter(|span| span.parent.is_none())
+                        .map(|span| span.start + span.duration)
+                        .max()
+                        .unwrap_or_default();
+                    observation.metrics.lock().expect("timing lock").record(
+                        build_metrics::TimingSpan {
+                            phase: BuildPhase::FirstSubmittedFrame,
+                            start,
+                            duration: observation.started_at.elapsed().saturating_sub(start),
+                            parent: None,
+                        },
+                    );
+                    observation.emit(BuildOutcome::Published);
+                }
+                if !queued {
+                    ui.centered_and_justified(|ui| {
+                        ui.label("球面世界尚未发布");
+                    });
+                }
+                self.paint_site_footprint(ui, rect);
+            });
     }
 
     /// Outlines the site-climatology footprint over the canvas: the sampled
@@ -2965,500 +3010,849 @@ impl eframe::App for TemplateApp {
             ctx.request_repaint();
         }
 
-        egui::TopBottomPanel::top("top_panel").show(ctx, |ui| {
-            egui::menu::bar(ui, |ui| {
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    self.show_project_menus(ui, &mut project_actions);
-                    ui.add_space(16.0);
-                }
-                egui::widgets::global_theme_preference_buttons(ui);
-                if self.frame_sampler.is_enabled() {
-                    ui.separator();
-                    if let Some(stats) = self.frame_sampler.completed() {
-                        ui.label(format!(
-                            "10s updates: {:.1} FPS | 1% low {:.1} FPS | {} samples",
-                            stats.average_fps(),
-                            stats.one_percent_low_fps(),
-                            stats.sample_count()
-                        ));
-                    } else {
-                        ui.label("10s update sampling…");
-                    }
-                }
-            });
+        let p = crate::ui::theme::palette_for_ctx(ctx);
+        let has_published_world = self.spherical_presentation.read_resource(Option::is_some);
+        let published_cell_count = self.spherical_presentation.read_resource(|current| {
+            current
+                .as_ref()
+                .map(|presentation| presentation.globe().cell_count())
         });
+        let active_pipeline = self.authoring.draft().world_pipeline;
+        let (pipeline_badge, pipeline_accent) = match active_pipeline {
+            WorldPipeline::CivAtlas => ("Civ Atlas", crate::ui::theme::DomainAccent::Terrain),
+            WorldPipeline::Formation => ("P5 形成链", crate::ui::theme::DomainAccent::Climate),
+            WorldPipeline::LegacyFoundation => ("基础链", crate::ui::theme::DomainAccent::Hydro),
+        };
 
-        egui::TopBottomPanel::bottom("bottom_panel").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(match self.active_runtime_graph {
-                    Some(AppRuntimeGraph::CivAtlas) => {
-                        crate::ui::field::localization::ATLAS_SUMMARY_LABEL
-                    }
-                    Some(AppRuntimeGraph::SphericalFormation) => FORMATION_SLICE_STATUS_TEXT,
-                    Some(AppRuntimeGraph::SphericalNaturalFoundation) => CURRENT_SLICE_STATUS_TEXT,
-                    None => crate::ui::field::localization::UNPUBLISHED_WORLD_LABEL,
-                });
-                ui.separator();
-                ui.hyperlink_to("egui", "https://github.com/emilk/egui");
-                egui::warn_if_debug_build(ui);
-            });
-        });
-
-        let mut editing = self
-            .input_edit
-            .take()
-            .unwrap_or_else(|| self.authoring.draft().clone());
-        let cancel_input_edit = ctx.input(|input| input.key_pressed(egui::Key::Escape));
-        let mut author_input_focused = false;
         let mut spherical_actions = Vec::new();
+        let show_world_tab = self.show_left_panel && self.sidebar_tab == StudioSidebarTab::World;
+
+        egui::TopBottomPanel::top("top_panel")
+            .frame(crate::ui::theme::top_bar_frame(p))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    crate::ui::theme::paint_brand_mark(ui);
+                    ui.label(
+                        egui::RichText::new("Sekai")
+                            .strong()
+                            .size(16.0)
+                            .color(crate::ui::theme::rgb(p.ink_primary)),
+                    );
+                    crate::ui::theme::status_pill(ui, pipeline_badge, pipeline_accent);
+                    ui.separator();
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        self.show_project_menus(ui, &mut project_actions);
+                    }
+                    if !show_world_tab && self.world_build.is_some() {
+                        ui.separator();
+                        let _ = self.show_pending_world_build_status(ui);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        egui::widgets::global_theme_preference_buttons(ui);
+                        ui.separator();
+                        if has_published_world
+                            && crate::ui::theme::soft_pill(
+                                ui,
+                                self.spherical_canvas_state.show_hover_panel(),
+                                "右侧检视",
+                                crate::ui::theme::DomainAccent::Ok,
+                            )
+                            .clicked()
+                        {
+                            spherical_actions.push(SphericalCanvasAction::SetHoverPanelVisible(
+                                !self.spherical_canvas_state.show_hover_panel(),
+                            ));
+                        }
+                        if crate::ui::theme::soft_pill(
+                            ui,
+                            self.show_left_panel,
+                            "左侧工坊",
+                            crate::ui::theme::DomainAccent::Primary,
+                        )
+                        .clicked()
+                        {
+                            self.show_left_panel = !self.show_left_panel;
+                        }
+                        if self.frame_sampler.is_enabled() {
+                            ui.separator();
+                            if let Some(stats) = self.frame_sampler.completed() {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "10s: {:.1} FPS | 1% low {:.1} | {}",
+                                        stats.average_fps(),
+                                        stats.one_percent_low_fps(),
+                                        stats.sample_count()
+                                    ))
+                                    .monospace()
+                                    .size(11.5),
+                                );
+                            } else {
+                                ui.label("10s update sampling…");
+                            }
+                        }
+                    });
+                });
+            });
+
+        egui::TopBottomPanel::bottom("bottom_panel")
+            .frame(crate::ui::theme::bottom_bar_frame(p))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let dot_accent = if has_published_world {
+                        crate::ui::theme::DomainAccent::Ok
+                    } else {
+                        crate::ui::theme::DomainAccent::Warn
+                    };
+                    crate::ui::theme::paint_dot(ui, dot_accent.color(p), 3.5);
+                    ui.label(
+                        egui::RichText::new(match self.active_runtime_graph {
+                            Some(AppRuntimeGraph::CivAtlas) => {
+                                crate::ui::field::localization::ATLAS_SUMMARY_LABEL
+                            }
+                            Some(AppRuntimeGraph::SphericalFormation) => {
+                                FORMATION_SLICE_STATUS_TEXT
+                            }
+                            Some(AppRuntimeGraph::SphericalNaturalFoundation) => {
+                                CURRENT_SLICE_STATUS_TEXT
+                            }
+                            None => crate::ui::field::localization::UNPUBLISHED_WORLD_LABEL,
+                        })
+                        .size(11.5)
+                        .color(crate::ui::theme::rgb(p.ink_secondary)),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        egui::warn_if_debug_build(ui);
+                        if let Some(cells) = published_cell_count {
+                            let mode_text = match self.spherical_canvas_state.view_mode() {
+                                crate::view::SphericalViewMode::Map => "二维投影",
+                                crate::view::SphericalViewMode::Globe => "三维球体",
+                            };
+                            ui.label(
+                                egui::RichText::new(format!("{cells} 单元 · {mode_text}"))
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(crate::ui::theme::rgb(p.ink_muted)),
+                            );
+                        }
+                    });
+                });
+            });
+
+        let cancel_input_edit = ctx.input(|input| input.key_pressed(egui::Key::Escape));
         let mut rebuild = false;
-        let mut new_seed = false;
         let published_area_summary = self.spherical_presentation.read_resource(|current| {
             current
                 .as_ref()
                 .map(|presentation| presentation.document().area_summary())
         });
-        egui::SidePanel::left("control_panel")
-            .resizable(true)
-            .default_width(320.0)
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.heading("自然世界");
-                    egui::ComboBox::from_label(
-                        crate::ui::field::localization::TERRAIN_SOURCE_LABEL,
-                    )
-                    .selected_text(pipeline_label(editing.world_pipeline))
-                    .show_ui(ui, |ui| {
-                        for pipeline in [
-                            WorldPipeline::CivAtlas,
-                            WorldPipeline::Formation,
-                            WorldPipeline::LegacyFoundation,
-                        ] {
-                            ui.selectable_value(
-                                &mut editing.world_pipeline,
-                                pipeline,
-                                pipeline_label(pipeline),
-                            );
+        if self.show_left_panel {
+            let has_selection = self
+                .spherical_canvas_state
+                .field_state()
+                .selected_entity()
+                .is_some();
+            let has_overlays = !self.spherical_canvas_state.composite_layers().is_empty();
+            egui::SidePanel::left("control_panel")
+                .frame(crate::ui::theme::side_panel_frame(p))
+                .resizable(true)
+                .default_width(336.0)
+                .min_width(280.0)
+                .max_width(480.0)
+                .show(ctx, |ui| {
+                    // Studio sidebar segmented tab switcher.
+                    crate::ui::theme::segmented_group(ui, |ui| {
+                        if crate::ui::theme::segmented_tab(
+                            ui,
+                            self.sidebar_tab == StudioSidebarTab::World,
+                            "世界生成",
+                            crate::ui::theme::DomainAccent::Primary,
+                            None,
+                        )
+                        .clicked()
+                        {
+                            self.sidebar_tab = StudioSidebarTab::World;
                         }
-                    });
-                    if editing.world_pipeline != WorldPipeline::CivAtlas {
-                        ui.label(CURRENT_SLICE_SUBTITLE);
-                    }
-                    ui.separator();
-
-                    ui.horizontal(|ui| {
-                        ui.label("根种子");
-                        let rejected_text = std::cell::RefCell::new(None);
-                        let parsed_seed = std::cell::Cell::new(None);
-                        let exact_seed = editing.world_seed;
-                        let rejected_seed =
-                            rejected_authoring_text(&self.author_input_error, "根种子");
-                        let response = ui.add(
-                            egui::DragValue::new(&mut editing.world_seed)
-                                .range(0..=u64::MAX)
-                                .custom_formatter(move |_, _| {
-                                    rejected_seed
-                                        .clone()
-                                        .unwrap_or_else(|| exact_seed.to_string())
-                                })
-                                .custom_parser(|text| {
-                                    match normalized_authoring_number(text).parse::<u64>() {
-                                        Ok(seed) => {
-                                            parsed_seed.set(Some(seed));
-                                            Some(seed as f64)
-                                        }
-                                        Err(_) => {
-                                            rejected_text.replace(Some(text.to_owned()));
-                                            None
-                                        }
-                                    }
-                                })
-                                .update_while_editing(false),
-                        );
-                        // DragValue's f64 is only a UI bridge; commit the exact u64 text.
-                        if let Some(seed) = parsed_seed.get() {
-                            editing.world_seed = seed;
+                        if crate::ui::theme::segmented_tab(
+                            ui,
+                            self.sidebar_tab == StudioSidebarTab::Layers,
+                            "图层投影",
+                            crate::ui::theme::DomainAccent::Climate,
+                            has_overlays.then_some(crate::ui::theme::DomainAccent::Climate),
+                        )
+                        .clicked()
+                        {
+                            self.sidebar_tab = StudioSidebarTab::Layers;
                         }
-                        author_input_focused |= authoring_number_stays_pending(
-                            &response,
-                            rejected_text.into_inner(),
-                            &mut self.author_input_error,
-                            "根种子",
-                        );
+                        if crate::ui::theme::segmented_tab(
+                            ui,
+                            self.sidebar_tab == StudioSidebarTab::Inspect,
+                            "选中站点",
+                            crate::ui::theme::DomainAccent::Terrain,
+                            has_selection.then_some(crate::ui::theme::DomainAccent::Terrain),
+                        )
+                        .clicked()
+                        {
+                            self.sidebar_tab = StudioSidebarTab::Inspect;
+                        }
                     });
                     ui.add_space(8.0);
-                    if editing.world_pipeline == WorldPipeline::CivAtlas {
-                        author_input_focused |=
-                            atlas_display::show_author_controls(ui, &mut editing);
-                    } else {
-                        let previous_preset = editing.formation_spec.preset;
-                        egui::ComboBox::from_label("世界形态")
-                            .selected_text(formation_preset_label(editing.formation_spec.preset))
-                            .show_ui(ui, |ui| {
-                                for preset in [
-                                    WorldFormationPreset::Random,
-                                    WorldFormationPreset::Continents,
-                                    WorldFormationPreset::ProceduralContinents,
-                                    WorldFormationPreset::Archipelago,
-                                    WorldFormationPreset::Supercontinent,
-                                    WorldFormationPreset::GreatIsland,
-                                    WorldFormationPreset::VolcanicIslands,
-                                ] {
-                                    if procedural_coast_unsupported(
-                                        preset,
-                                        editing.world_pipeline,
-                                        editing.formation_quality_profile,
-                                    ) {
-                                        continue;
-                                    }
-                                    ui.selectable_value(
-                                        &mut editing.formation_spec.preset,
-                                        preset,
-                                        formation_preset_label(preset),
-                                    );
-                                }
-                            });
-                        if editing.formation_spec.preset != previous_preset {
-                            let selected = editing.formation_spec.preset;
-                            apply_formation_preset_selection(
-                                &mut editing.formation_spec,
-                                &mut editing.tectonic_spec,
-                                &mut editing.relief_spec,
-                                selected,
-                            );
-                        }
-                        ui.horizontal(|ui| {
-                            ui.label(INITIAL_PLATE_COUNT_LABEL);
-                            let rejected_plates = rejected_authoring_text(
-                                &self.author_input_error,
-                                INITIAL_PLATE_COUNT_LABEL,
-                            );
-                            let rejected_text = std::cell::RefCell::new(None);
-                            let response = ui.add(
-                                egui::DragValue::new(&mut editing.tectonic_spec.plate_count)
-                                    .range(MIN_PLATE_COUNT..=MAX_PLATE_COUNT)
-                                    .custom_formatter(move |value, _| {
-                                        rejected_plates
-                                            .clone()
-                                            .unwrap_or_else(|| (value as u16).to_string())
-                                    })
-                                    .custom_parser(|text| {
-                                        parse_authoring_plate_count(text, &rejected_text)
-                                    })
-                                    .update_while_editing(false),
-                            );
-                            author_input_focused |= authoring_number_stays_pending(
-                                &response,
-                                rejected_text.into_inner(),
-                                &mut self.author_input_error,
-                                "初始板块数",
-                            );
-                        });
-                        if editing.world_pipeline == WorldPipeline::Formation {
-                            ui.horizontal(|ui| {
-                                ui.label("驱动");
-                                ui.radio_value(
-                                    &mut editing.relief_spec.sea_level_policy,
-                                    SeaLevelPolicy::WaterInventory,
-                                    "陆壳比例",
-                                )
-                                .on_hover_text("物理解：海平面由表层水量与地形共同决定");
-                                ui.radio_value(
-                                    &mut editing.relief_spec.sea_level_policy,
-                                    SeaLevelPolicy::TargetLandFraction,
-                                    "陆地占比",
-                                )
-                                .on_hover_text("按目标陆地占比求解海平面，并推算所需海水量");
-                            });
-                        }
-                        let controls = formation_authoring_control_state(
-                            editing.world_pipeline,
-                            &editing.relief_spec,
-                            published_area_summary,
-                        );
-                        if controls.land_fraction_enabled {
-                            let current_fraction = editing.relief_spec.target_land_fraction;
-                            let rejected_fraction =
-                                rejected_authoring_text(&self.author_input_error, "陆地占比");
-                            let rejected_text = std::cell::RefCell::new(None);
-                            let response = ui.add(
-                                egui::Slider::new(
-                                    &mut editing.relief_spec.target_land_fraction,
-                                    crate::world::natural::MIN_TARGET_LAND_FRACTION
-                                        ..=crate::world::natural::MAX_TARGET_LAND_FRACTION,
-                                )
-                                .text("陆地占比")
-                                .custom_parser(|text| {
-                                    parse_authoring_percentage(
-                                        text,
-                                        current_fraction,
-                                        crate::world::natural::MIN_TARGET_LAND_FRACTION
-                                            ..=crate::world::natural::MAX_TARGET_LAND_FRACTION,
-                                        &rejected_text,
-                                    )
-                                })
-                                .custom_formatter(
-                                    move |value, _| {
-                                        rejected_fraction
-                                            .clone()
-                                            .unwrap_or_else(|| format_authoring_percentage(value))
-                                    },
-                                ),
-                            );
-                            author_input_focused |= authoring_number_stays_pending(
-                                &response,
-                                rejected_text.into_inner(),
-                                &mut self.author_input_error,
-                                "陆地占比",
-                            );
-                        } else {
-                            let mut measured_land_fraction = controls.displayed_land_fraction;
-                            ui.add_enabled(
-                                false,
-                                egui::Slider::new(&mut measured_land_fraction, 0.0..=1.0)
-                                    .text("陆地占比（上次构建实测）")
-                                    .custom_formatter(|value, _| format!("{:.1}%", value * 100.0)),
-                            )
-                            .on_disabled_hover_text("陆壳比例驱动时，陆地占比由物理水线推算");
-                        }
-                        ui.collapsing("高级", |ui| {
-                            let current_fraction = editing.tectonic_spec.continental_crust_fraction;
-                            let rejected_fraction = rejected_authoring_text(
-                                &self.author_input_error,
-                                "初始大陆地壳比例",
-                            );
-                            let rejected_text = std::cell::RefCell::new(None);
-                            let response = ui
-                                .add_enabled(
-                                    controls.continental_fraction_enabled,
-                                    egui::Slider::new(
-                                        &mut editing.tectonic_spec.continental_crust_fraction,
-                                        MIN_CONTINENTAL_CRUST_FRACTION
-                                            ..=MAX_CONTINENTAL_CRUST_FRACTION,
-                                    )
-                                    .text(if controls.continental_fraction_enabled {
-                                        "初始大陆地壳比例"
-                                    } else {
-                                        "初始大陆地壳比例（预设值）"
-                                    })
-                                    .custom_parser(|text| {
-                                        parse_authoring_percentage(
-                                            text,
-                                            current_fraction,
-                                            MIN_CONTINENTAL_CRUST_FRACTION
-                                                ..=MAX_CONTINENTAL_CRUST_FRACTION,
-                                            &rejected_text,
-                                        )
-                                    })
-                                    .custom_formatter(
-                                        move |value, _| {
-                                            rejected_fraction.clone().unwrap_or_else(|| {
-                                                format_authoring_percentage(value)
-                                            })
-                                        },
-                                    ),
-                                )
-                                .on_disabled_hover_text("陆地占比驱动时，陆壳比例锁定为当前作者值");
-                            author_input_focused |= authoring_number_stays_pending(
-                                &response,
-                                rejected_text.into_inner(),
-                                &mut self.author_input_error,
-                                "初始大陆地壳比例",
-                            );
-                        });
-                        egui::ComboBox::from_label("构造活动")
-                            .selected_text(activity_label(editing.tectonic_spec.activity))
-                            .show_ui(ui, |ui| {
-                                for activity in [
-                                    TectonicActivity::Quiet,
-                                    TectonicActivity::Moderate,
-                                    TectonicActivity::Active,
-                                ] {
-                                    ui.selectable_value(
-                                        &mut editing.tectonic_spec.activity,
-                                        activity,
-                                        activity_label(activity),
-                                    );
-                                }
-                            });
-                        if editing.world_pipeline == WorldPipeline::Formation {
-                            egui::ComboBox::from_label("质量档位")
-                                .selected_text(quality_tier_label(
-                                    editing.formation_quality_profile,
-                                ))
-                                .show_ui(ui, |ui| {
-                                    for profile in [
-                                        crate::world::natural::NaturalQualityProfile::Draft,
-                                        crate::world::natural::NaturalQualityProfile::Standard,
-                                        crate::world::natural::NaturalQualityProfile::High,
-                                    ] {
-                                        ui.selectable_value(
-                                            &mut editing.formation_quality_profile,
-                                            profile,
-                                            quality_tier_label(profile),
-                                        );
-                                    }
-                                })
-                                .response
-                                .on_hover_text(
-                                    "草稿与标准共用气候工作尺度；标准档提供更细的地形与地图。",
-                                );
-                        }
-                    }
-                    ui.checkbox(&mut self.reduce_loading_motion, "减少加载位移动效");
-                    // Both actions must see this pass's edited preset and quality profile.
-                    let rebuild_blocked = procedural_coast_unsupported(
-                        editing.formation_spec.preset,
-                        editing.world_pipeline,
-                        editing.formation_quality_profile,
-                    );
-                    if ui
-                        .add_enabled(!rebuild_blocked, egui::Button::new("新种子并重建"))
-                        .on_disabled_hover_text(PROCEDURAL_COAST_DRAFT_ONLY_TEXT)
-                        .clicked()
-                    {
-                        new_seed = true;
-                    }
-                    if ui
-                        .add_enabled(!rebuild_blocked, egui::Button::new("按当前参数重建"))
-                        .on_disabled_hover_text(PROCEDURAL_COAST_DRAFT_ONLY_TEXT)
-                        .clicked()
-                    {
-                        rebuild = true;
-                    }
-                    if rebuild_blocked {
-                        ui.colored_label(
-                            egui::Color32::LIGHT_RED,
-                            PROCEDURAL_COAST_DRAFT_ONLY_TEXT,
-                        );
-                    }
-                    let _ = self.show_pending_world_build_status(ui);
-                    if new_seed {
-                        editing.world_seed = if editing.world_pipeline == WorldPipeline::CivAtlas {
-                            u64::from(rand::random::<u32>())
-                        } else {
-                            rand::random()
-                        };
-                        rebuild = true;
-                    }
-                    // Settle this frame's edit before drawing its save/map status.
-                    self.finish_author_input(
-                        editing,
-                        author_input_focused,
-                        ctx.input(|input| input.pointer.any_down()),
-                        cancel_input_edit,
-                    );
-                    if let Some(error) = &self.author_input_error {
-                        ui.colored_label(
-                            egui::Color32::LIGHT_RED,
-                            format!(
-                                "无效{} {}：请按控件单位输入范围内的数值",
-                                error.field, error.text
-                            ),
-                        );
-                    }
-                    // Variable status rows follow the numeric editors so their
-                    // auto IDs and pending text survive status changes.
-                    #[cfg(not(target_arch = "wasm32"))]
-                    self.show_project_status(ui, ctx);
-                    if let Some(status) = self.spherical_runtime_error.as_deref() {
-                        ui.colored_label(egui::Color32::LIGHT_RED, status);
-                    }
 
-                    self.spherical_presentation.read_resource(|current| {
-                        let Some(presentation) = current.as_ref() else {
-                            return;
-                        };
-                        ui.separator();
-                        ui.label(match presentation.document().quality_profile() {
-                            Some(profile) => format!(
-                                "{} 个球面单元｜{}｜单位球呈现",
-                                presentation.globe().cell_count(),
-                                if let Some(atlas) = presentation.document().atlas() {
-                                    crate::ui::field::localization::atlas_climate_quality_label(
-                                        profile,
-                                        atlas.climate_face_resolution(),
-                                    )
-                                } else {
-                                    quality_tier_short_label(profile).to_owned()
-                                },
-                            ),
-                            None => format!(
-                                "{} 个球面单元｜单位球呈现",
-                                presentation.globe().cell_count()
-                            ),
-                        });
-                        show_spherical_area_summary(ui, presentation.document());
-                        match show_spherical_controls(
-                            ui,
-                            presentation,
-                            &self.spherical_canvas_state,
-                        ) {
-                            Ok(actions) => spherical_actions.extend(actions),
-                            Err(error) => {
-                                ui.colored_label(egui::Color32::LIGHT_RED, error.to_string());
-                            }
-                        }
-                        match self.spherical_inspector_cache.model(
-                            presentation,
-                            self.spherical_canvas_state.field_state(),
-                            self.spherical_canvas_state.view_mode(),
-                        ) {
-                            Ok(model) => {
-                                show_spherical_inspector(ui, model);
-                                if let Some(pick) = derived_pick(
-                                    &self.spherical_canvas_state,
-                                    self.amplified_context.as_deref(),
-                                    self.amplified_pick_batches.as_deref(),
-                                    presentation,
-                                ) {
-                                    match derived_pick_rows(presentation, &pick) {
-                                        Ok(rows) => {
-                                            if presentation.state().fill_field()
-                                                == Some(&crate::world::natural::potential_biome_field_id())
-                                            {
-                                                if let Some(direction) = self.spherical_canvas_state.picked_direction() {
-                                                    crate::ui::spherical::reveal_biome_pick(ui, direction);
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            match self.sidebar_tab {
+                                StudioSidebarTab::World => {
+                                    let mut editing = self
+                                        .input_edit
+                                        .take()
+                                        .unwrap_or_else(|| self.authoring.draft().clone());
+                                    let mut author_input_focused = false;
+                                    let mut new_seed = false;
+
+                                    crate::ui::theme::section_card(
+                                        ui,
+                                        Some(crate::ui::theme::DomainAccent::Primary),
+                                        Some("生成引擎与参数"),
+                                        |ui| {
+                                            egui::ComboBox::from_label(
+                                                crate::ui::field::localization::TERRAIN_SOURCE_LABEL,
+                                            )
+                                            .selected_text(pipeline_label(editing.world_pipeline))
+                                            .show_ui(ui, |ui| {
+                                                for pipeline in [
+                                                    WorldPipeline::CivAtlas,
+                                                    WorldPipeline::Formation,
+                                                    WorldPipeline::LegacyFoundation,
+                                                ] {
+                                                    ui.selectable_value(
+                                                        &mut editing.world_pipeline,
+                                                        pipeline,
+                                                        pipeline_label(pipeline),
+                                                    );
+                                                }
+                                            });
+                                            if editing.world_pipeline != WorldPipeline::CivAtlas {
+                                                ui.label(
+                                                    egui::RichText::new(CURRENT_SLICE_SUBTITLE)
+                                                        .size(11.5)
+                                                        .color(crate::ui::theme::rgb(
+                                                            p.ink_secondary,
+                                                        )),
+                                                );
+                                            }
+                                            ui.add_space(4.0);
+                                            ui.horizontal(|ui| {
+                                                ui.label("根种子");
+                                                let rejected_text = std::cell::RefCell::new(None);
+                                                let parsed_seed = std::cell::Cell::new(None);
+                                                let exact_seed = editing.world_seed;
+                                                let rejected_seed = rejected_authoring_text(
+                                                    &self.author_input_error,
+                                                    "根种子",
+                                                );
+                                                let response = ui.add(
+                                                    egui::DragValue::new(&mut editing.world_seed)
+                                                        .range(0..=u64::MAX)
+                                                        .custom_formatter(move |_, _| {
+                                                            rejected_seed.clone().unwrap_or_else(
+                                                                || exact_seed.to_string(),
+                                                            )
+                                                        })
+                                                        .custom_parser(|text| {
+                                                            match normalized_authoring_number(text)
+                                                                .parse::<u64>()
+                                                            {
+                                                                Ok(seed) => {
+                                                                    parsed_seed.set(Some(seed));
+                                                                    Some(seed as f64)
+                                                                }
+                                                                Err(_) => {
+                                                                    rejected_text.replace(Some(
+                                                                        text.to_owned(),
+                                                                    ));
+                                                                    None
+                                                                }
+                                                            }
+                                                        })
+                                                        .update_while_editing(false),
+                                                );
+                                                // DragValue's f64 is only a UI bridge; commit the exact u64 text.
+                                                if let Some(seed) = parsed_seed.get() {
+                                                    editing.world_seed = seed;
+                                                }
+                                                author_input_focused |=
+                                                    authoring_number_stays_pending(
+                                                        &response,
+                                                        rejected_text.into_inner(),
+                                                        &mut self.author_input_error,
+                                                        "根种子",
+                                                    );
+                                            });
+                                            ui.add_space(6.0);
+                                            if editing.world_pipeline == WorldPipeline::CivAtlas {
+                                                author_input_focused |=
+                                                    atlas_display::show_author_controls(
+                                                        ui,
+                                                        &mut editing,
+                                                    );
+                                            } else {
+                                                let previous_preset =
+                                                    editing.formation_spec.preset;
+                                                egui::ComboBox::from_label("世界形态")
+                                                    .selected_text(formation_preset_label(
+                                                        editing.formation_spec.preset,
+                                                    ))
+                                                    .show_ui(ui, |ui| {
+                                                        for preset in [
+                                                            WorldFormationPreset::Random,
+                                                            WorldFormationPreset::Continents,
+                                                            WorldFormationPreset::ProceduralContinents,
+                                                            WorldFormationPreset::Archipelago,
+                                                            WorldFormationPreset::Supercontinent,
+                                                            WorldFormationPreset::GreatIsland,
+                                                            WorldFormationPreset::VolcanicIslands,
+                                                        ] {
+                                                            if procedural_coast_unsupported(
+                                                                preset,
+                                                                editing.world_pipeline,
+                                                                editing.formation_quality_profile,
+                                                            ) {
+                                                                continue;
+                                                            }
+                                                            ui.selectable_value(
+                                                                &mut editing.formation_spec.preset,
+                                                                preset,
+                                                                formation_preset_label(preset),
+                                                            );
+                                                        }
+                                                    });
+                                                if editing.formation_spec.preset != previous_preset
+                                                {
+                                                    let selected = editing.formation_spec.preset;
+                                                    apply_formation_preset_selection(
+                                                        &mut editing.formation_spec,
+                                                        &mut editing.tectonic_spec,
+                                                        &mut editing.relief_spec,
+                                                        selected,
+                                                    );
+                                                }
+                                                ui.horizontal(|ui| {
+                                                    ui.label(INITIAL_PLATE_COUNT_LABEL);
+                                                    let rejected_plates = rejected_authoring_text(
+                                                        &self.author_input_error,
+                                                        INITIAL_PLATE_COUNT_LABEL,
+                                                    );
+                                                    let rejected_text =
+                                                        std::cell::RefCell::new(None);
+                                                    let response = ui.add(
+                                                        egui::DragValue::new(
+                                                            &mut editing.tectonic_spec.plate_count,
+                                                        )
+                                                        .range(MIN_PLATE_COUNT..=MAX_PLATE_COUNT)
+                                                        .custom_formatter(move |value, _| {
+                                                            rejected_plates
+                                                                .clone()
+                                                                .unwrap_or_else(|| {
+                                                                    (value as u16).to_string()
+                                                                })
+                                                        })
+                                                        .custom_parser(|text| {
+                                                            parse_authoring_plate_count(
+                                                                text,
+                                                                &rejected_text,
+                                                            )
+                                                        })
+                                                        .update_while_editing(false),
+                                                    );
+                                                    author_input_focused |=
+                                                        authoring_number_stays_pending(
+                                                            &response,
+                                                            rejected_text.into_inner(),
+                                                            &mut self.author_input_error,
+                                                            "初始板块数",
+                                                        );
+                                                });
+                                                if editing.world_pipeline
+                                                    == WorldPipeline::Formation
+                                                {
+                                                    ui.horizontal(|ui| {
+                                                        ui.label("驱动");
+                                                        ui.radio_value(
+                                                            &mut editing
+                                                                .relief_spec
+                                                                .sea_level_policy,
+                                                            SeaLevelPolicy::WaterInventory,
+                                                            "陆壳比例",
+                                                        )
+                                                        .on_hover_text(
+                                                            "物理解：海平面由表层水量与地形共同决定",
+                                                        );
+                                                        ui.radio_value(
+                                                            &mut editing
+                                                                .relief_spec
+                                                                .sea_level_policy,
+                                                            SeaLevelPolicy::TargetLandFraction,
+                                                            "陆地占比",
+                                                        )
+                                                        .on_hover_text(
+                                                            "按目标陆地占比求解海平面，并推算所需海水量",
+                                                        );
+                                                    });
+                                                }
+                                                let controls = formation_authoring_control_state(
+                                                    editing.world_pipeline,
+                                                    &editing.relief_spec,
+                                                    published_area_summary,
+                                                );
+                                                if controls.land_fraction_enabled {
+                                                    let current_fraction =
+                                                        editing.relief_spec.target_land_fraction;
+                                                    let rejected_fraction =
+                                                        rejected_authoring_text(
+                                                            &self.author_input_error,
+                                                            "陆地占比",
+                                                        );
+                                                    let rejected_text =
+                                                        std::cell::RefCell::new(None);
+                                                    let response = ui.add(
+                                                        egui::Slider::new(
+                                                            &mut editing
+                                                                .relief_spec
+                                                                .target_land_fraction,
+                                                            crate::world::natural::MIN_TARGET_LAND_FRACTION
+                                                                ..=crate::world::natural::MAX_TARGET_LAND_FRACTION,
+                                                        )
+                                                        .text("陆地占比")
+                                                        .custom_parser(|text| {
+                                                            parse_authoring_percentage(
+                                                                text,
+                                                                current_fraction,
+                                                                crate::world::natural::MIN_TARGET_LAND_FRACTION
+                                                                    ..=crate::world::natural::MAX_TARGET_LAND_FRACTION,
+                                                                &rejected_text,
+                                                            )
+                                                        })
+                                                        .custom_formatter(move |value, _| {
+                                                            rejected_fraction
+                                                                .clone()
+                                                                .unwrap_or_else(|| {
+                                                                    format_authoring_percentage(
+                                                                        value,
+                                                                    )
+                                                                })
+                                                        }),
+                                                    );
+                                                    author_input_focused |=
+                                                        authoring_number_stays_pending(
+                                                            &response,
+                                                            rejected_text.into_inner(),
+                                                            &mut self.author_input_error,
+                                                            "陆地占比",
+                                                        );
+                                                } else {
+                                                    let mut measured_land_fraction =
+                                                        controls.displayed_land_fraction;
+                                                    ui.add_enabled(
+                                                        false,
+                                                        egui::Slider::new(
+                                                            &mut measured_land_fraction,
+                                                            0.0..=1.0,
+                                                        )
+                                                        .text("陆地占比（上次构建实测）")
+                                                        .custom_formatter(|value, _| {
+                                                            format!("{:.1}%", value * 100.0)
+                                                        }),
+                                                    )
+                                                    .on_disabled_hover_text(
+                                                        "陆壳比例驱动时，陆地占比由物理水线推算",
+                                                    );
+                                                }
+                                                ui.collapsing("高级", |ui| {
+                                                    let current_fraction = editing
+                                                        .tectonic_spec
+                                                        .continental_crust_fraction;
+                                                    let rejected_fraction =
+                                                        rejected_authoring_text(
+                                                            &self.author_input_error,
+                                                            "初始大陆地壳比例",
+                                                        );
+                                                    let rejected_text =
+                                                        std::cell::RefCell::new(None);
+                                                    let response = ui
+                                                        .add_enabled(
+                                                            controls.continental_fraction_enabled,
+                                                            egui::Slider::new(
+                                                                &mut editing
+                                                                    .tectonic_spec
+                                                                    .continental_crust_fraction,
+                                                                MIN_CONTINENTAL_CRUST_FRACTION
+                                                                    ..=MAX_CONTINENTAL_CRUST_FRACTION,
+                                                            )
+                                                            .text(
+                                                                if controls
+                                                                    .continental_fraction_enabled
+                                                                {
+                                                                    "初始大陆地壳比例"
+                                                                } else {
+                                                                    "初始大陆地壳比例（预设值）"
+                                                                },
+                                                            )
+                                                            .custom_parser(|text| {
+                                                                parse_authoring_percentage(
+                                                                    text,
+                                                                    current_fraction,
+                                                                    MIN_CONTINENTAL_CRUST_FRACTION
+                                                                        ..=MAX_CONTINENTAL_CRUST_FRACTION,
+                                                                    &rejected_text,
+                                                                )
+                                                            })
+                                                            .custom_formatter(move |value, _| {
+                                                                rejected_fraction
+                                                                    .clone()
+                                                                    .unwrap_or_else(|| {
+                                                                        format_authoring_percentage(
+                                                                            value,
+                                                                        )
+                                                                    })
+                                                            }),
+                                                        )
+                                                        .on_disabled_hover_text(
+                                                            "陆地占比驱动时，陆壳比例锁定为当前作者值",
+                                                        );
+                                                    author_input_focused |=
+                                                        authoring_number_stays_pending(
+                                                            &response,
+                                                            rejected_text.into_inner(),
+                                                            &mut self.author_input_error,
+                                                            "初始大陆地壳比例",
+                                                        );
+                                                });
+                                                egui::ComboBox::from_label("构造活动")
+                                                    .selected_text(activity_label(
+                                                        editing.tectonic_spec.activity,
+                                                    ))
+                                                    .show_ui(ui, |ui| {
+                                                        for activity in [
+                                                            TectonicActivity::Quiet,
+                                                            TectonicActivity::Moderate,
+                                                            TectonicActivity::Active,
+                                                        ] {
+                                                            ui.selectable_value(
+                                                                &mut editing
+                                                                    .tectonic_spec
+                                                                    .activity,
+                                                                activity,
+                                                                activity_label(activity),
+                                                            );
+                                                        }
+                                                    });
+                                                if editing.world_pipeline
+                                                    == WorldPipeline::Formation
+                                                {
+                                                    egui::ComboBox::from_label("质量档位")
+                                                        .selected_text(quality_tier_label(
+                                                            editing.formation_quality_profile,
+                                                        ))
+                                                        .show_ui(ui, |ui| {
+                                                            for profile in [
+                                                                crate::world::natural::NaturalQualityProfile::Draft,
+                                                                crate::world::natural::NaturalQualityProfile::Standard,
+                                                                crate::world::natural::NaturalQualityProfile::High,
+                                                            ] {
+                                                                ui.selectable_value(
+                                                                    &mut editing
+                                                                        .formation_quality_profile,
+                                                                    profile,
+                                                                    quality_tier_label(profile),
+                                                                );
+                                                            }
+                                                        })
+                                                        .response
+                                                        .on_hover_text(
+                                                            "草稿与标准共用气候工作尺度；标准档提供更细的地形与地图。",
+                                                        );
                                                 }
                                             }
-                                            show_spherical_derived_pick(ui, &rows)
-                                        },
-                                        Err(error) => {
-                                            ui.colored_label(
-                                                egui::Color32::LIGHT_RED,
-                                                error.to_string(),
+                                            ui.add_space(6.0);
+                                            // Both actions must see this pass's edited preset and quality profile.
+                                            let rebuild_blocked = procedural_coast_unsupported(
+                                                editing.formation_spec.preset,
+                                                editing.world_pipeline,
+                                                editing.formation_quality_profile,
                                             );
-                                        }
+                                            ui.horizontal_wrapped(|ui| {
+                                                if crate::ui::theme::primary_button(
+                                                    ui,
+                                                    !rebuild_blocked,
+                                                    "新种子并重建",
+                                                )
+                                                .on_disabled_hover_text(
+                                                    PROCEDURAL_COAST_DRAFT_ONLY_TEXT,
+                                                )
+                                                .clicked()
+                                                {
+                                                    new_seed = true;
+                                                }
+                                                if crate::ui::theme::secondary_button(
+                                                    ui,
+                                                    !rebuild_blocked,
+                                                    "按当前参数重建",
+                                                )
+                                                .on_disabled_hover_text(
+                                                    PROCEDURAL_COAST_DRAFT_ONLY_TEXT,
+                                                )
+                                                .clicked()
+                                                {
+                                                    rebuild = true;
+                                                }
+                                            });
+                                            if rebuild_blocked {
+                                                ui.colored_label(
+                                                    crate::ui::theme::rgb(p.status_error),
+                                                    PROCEDURAL_COAST_DRAFT_ONLY_TEXT,
+                                                );
+                                            }
+                                        },
+                                    );
+
+                                    if self.world_build.is_some() {
+                                        ui.add_space(6.0);
+                                        let _ = self.show_pending_world_build_status(ui);
                                     }
+
+                                    if new_seed {
+                                        editing.world_seed = if editing.world_pipeline
+                                            == WorldPipeline::CivAtlas
+                                        {
+                                            u64::from(rand::random::<u32>())
+                                        } else {
+                                            rand::random()
+                                        };
+                                        rebuild = true;
+                                    }
+                                    // Settle this frame's edit before drawing its save/map status.
+                                    self.finish_author_input(
+                                        editing,
+                                        author_input_focused,
+                                        ctx.input(|input| input.pointer.any_down()),
+                                        cancel_input_edit,
+                                    );
+                                    if let Some(error) = &self.author_input_error {
+                                        ui.add_space(6.0);
+                                        ui.colored_label(
+                                            crate::ui::theme::rgb(p.status_error),
+                                            format!(
+                                                "无效{} {}：请按控件单位输入范围内的数值",
+                                                error.field, error.text
+                                            ),
+                                        );
+                                    }
+                                    if let Some(status) = self.spherical_runtime_error.as_deref() {
+                                        ui.add_space(6.0);
+                                        ui.colored_label(
+                                            crate::ui::theme::rgb(p.status_error),
+                                            status,
+                                        );
+                                    }
+
+                                    // Variable status rows follow the numeric editors so their
+                                    // auto IDs and pending text survive status changes.
+                                    ui.add_space(8.0);
+                                    crate::ui::theme::section_card(
+                                        ui,
+                                        Some(crate::ui::theme::DomainAccent::Hydro),
+                                        Some("项目与偏好"),
+                                        |ui| {
+                                            #[cfg(not(target_arch = "wasm32"))]
+                                            self.show_project_status(ui, ctx);
+                                            ui.add_space(4.0);
+                                            ui.checkbox(
+                                                &mut self.reduce_loading_motion,
+                                                "减少加载位移动效",
+                                            );
+                                        },
+                                    );
+
+                                    self.spherical_presentation.read_resource(|current| {
+                                        let Some(presentation) = current.as_ref() else {
+                                            return;
+                                        };
+                                        ui.add_space(8.0);
+                                        crate::ui::theme::section_card(
+                                            ui,
+                                            Some(crate::ui::theme::DomainAccent::Terrain),
+                                            Some("已发布世界概览"),
+                                            |ui| {
+                                                ui.label(
+                                                    egui::RichText::new(
+                                                        match presentation
+                                                            .document()
+                                                            .quality_profile()
+                                                        {
+                                                            Some(profile) => format!(
+                                                                "{} 个球面单元｜{}｜单位球呈现",
+                                                                presentation.globe().cell_count(),
+                                                                if let Some(atlas) =
+                                                                    presentation.document().atlas()
+                                                                {
+                                                                    crate::ui::field::localization::atlas_climate_quality_label(
+                                                                        profile,
+                                                                        atlas.climate_face_resolution(),
+                                                                    )
+                                                                } else {
+                                                                    quality_tier_short_label(
+                                                                        profile,
+                                                                    )
+                                                                    .to_owned()
+                                                                },
+                                                            ),
+                                                            None => format!(
+                                                                "{} 个球面单元｜单位球呈现",
+                                                                presentation.globe().cell_count()
+                                                            ),
+                                                        },
+                                                    )
+                                                    .size(12.0)
+                                                    .color(crate::ui::theme::rgb(p.ink_secondary)),
+                                                );
+                                                ui.add_space(4.0);
+                                                show_spherical_area_summary(
+                                                    ui,
+                                                    presentation.document(),
+                                                );
+                                            },
+                                        );
+                                    });
+                                }
+                                StudioSidebarTab::Layers => {
+                                    self.spherical_presentation.read_resource(|current| {
+                                        let Some(presentation) = current.as_ref() else {
+                                            crate::ui::theme::tinted_card(ui, |ui| {
+                                                ui.label("请先生成或打开一个世界以配置图层与投影。");
+                                            });
+                                            return;
+                                        };
+                                        match show_spherical_controls(
+                                            ui,
+                                            presentation,
+                                            &self.spherical_canvas_state,
+                                        ) {
+                                            Ok(actions) => spherical_actions.extend(actions),
+                                            Err(error) => {
+                                                ui.colored_label(
+                                                    crate::ui::theme::rgb(p.status_error),
+                                                    error.to_string(),
+                                                );
+                                            }
+                                        }
+                                        ui.add_space(8.0);
+                                        crate::ui::theme::section_card(
+                                            ui,
+                                            Some(crate::ui::theme::DomainAccent::Climate),
+                                            Some("多选半透明叠加"),
+                                            |ui| {
+                                                crate::ui::spherical::show_composite_overlay_picker(
+                                                    ui,
+                                                    presentation,
+                                                    &self.spherical_canvas_state,
+                                                    &mut spherical_actions,
+                                                );
+                                            },
+                                        );
+                                    });
+                                }
+                                StudioSidebarTab::Inspect => {
+                                    self.spherical_presentation.read_resource(|current| {
+                                        let Some(presentation) = current.as_ref() else {
+                                            crate::ui::theme::tinted_card(ui, |ui| {
+                                                ui.label("请先生成世界，然后在地图或球体上点击任意区域。");
+                                            });
+                                            return;
+                                        };
+                                        match self.spherical_inspector_cache.model(
+                                            presentation,
+                                            self.spherical_canvas_state.field_state(),
+                                            self.spherical_canvas_state.view_mode(),
+                                        ) {
+                                            Ok(model) => {
+                                                show_spherical_inspector(ui, model);
+                                                if let Some(pick) = derived_pick(
+                                                    &self.spherical_canvas_state,
+                                                    self.amplified_context.as_deref(),
+                                                    self.amplified_pick_batches.as_deref(),
+                                                    presentation,
+                                                ) {
+                                                    match derived_pick_rows(presentation, &pick) {
+                                                        Ok(rows) => {
+                                                            if presentation.state().fill_field()
+                                                                == Some(
+                                                                    &crate::world::natural::potential_biome_field_id(),
+                                                                )
+                                                            {
+                                                                if let Some(direction) =
+                                                                    self.spherical_canvas_state
+                                                                        .picked_direction()
+                                                                {
+                                                                    crate::ui::spherical::reveal_biome_pick(
+                                                                        ui, direction,
+                                                                    );
+                                                                }
+                                                            }
+                                                            show_spherical_derived_pick(ui, &rows);
+                                                        }
+                                                        Err(error) => {
+                                                            ui.colored_label(
+                                                                crate::ui::theme::rgb(
+                                                                    p.status_error,
+                                                                ),
+                                                                error.to_string(),
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            Err(error) => {
+                                                ui.colored_label(
+                                                    crate::ui::theme::rgb(p.status_error),
+                                                    error.to_string(),
+                                                );
+                                            }
+                                        }
+                                        ui.add_space(8.0);
+                                        self.site_climatology.show(
+                                            ui,
+                                            presentation.document(),
+                                            self.spherical_canvas_state
+                                                .field_state()
+                                                .selected_entity(),
+                                        );
+                                    });
                                 }
                             }
-                            Err(error) => {
-                                ui.colored_label(egui::Color32::LIGHT_RED, error.to_string());
+                            // A pending detail rebuild is visible state, not a
+                            // mystery: under heavy load (a world rebuild solving on
+                            // this process's cores, or another program saturating
+                            // the machine) a rebuild can take seconds, and the
+                            // stale mesh on screen looks like giant primitives at
+                            // deep zoom until the swap lands.
+                            if self
+                                .amplified_detail
+                                .as_ref()
+                                .is_some_and(|engine| engine.sent_serial != engine.answered_serial)
+                            {
+                                ui.add_space(6.0);
+                                crate::ui::theme::status_pill(
+                                    ui,
+                                    "细节重建中…",
+                                    crate::ui::theme::DomainAccent::Primary,
+                                );
                             }
-                        }
-                        self.site_climatology.show(
-                            ui,
-                            presentation.document(),
-                            self.spherical_canvas_state.field_state().selected_entity(),
-                        );
-                    });
-                    // A pending detail rebuild is visible state, not a
-                    // mystery: under heavy load (a world rebuild solving on
-                    // this process's cores, or another program saturating
-                    // the machine) a rebuild can take seconds, and the
-                    // stale mesh on screen looks like giant primitives at
-                    // deep zoom until the swap lands.
-                    if self
-                        .amplified_detail
-                        .as_ref()
-                        .is_some_and(|engine| engine.sent_serial != engine.answered_serial)
-                    {
-                        ui.separator();
-                        ui.weak("细节重建中…");
-                    }
+                        });
                 });
-            });
+        }
 
         // The control panel above drew the pending build's status row, so this
         // pass's 取消 input is already observed: a staged completion may settle
@@ -3691,7 +4085,7 @@ fn show_spherical_area_summary(ui: &mut egui::Ui, document: &SphericalWorldField
 }
 
 fn show_natural_area_summary(ui: &mut egui::Ui, summary: SphericalNaturalAreaSummary) {
-    ui.group(|ui| {
+    crate::ui::theme::tinted_card(ui, |ui| {
         ui.strong("面积依从性");
         ui.label(format!(
             "初始大陆地壳面积：作者 {:.1}%｜演化后 {:.1}%",
@@ -3713,7 +4107,7 @@ fn show_formation_area_summary(
     summary: crate::app::FormationAreaSummary,
     registry: &crate::world::fields::FieldRegistry,
 ) {
-    ui.group(|ui| {
+    crate::ui::theme::tinted_card(ui, |ui| {
         ui.strong("面积依从性（P5 形成链）");
         ui.label(format!(
             "大陆地壳面积：作者 {:.1}%｜演化后 {:.1}%（材料守恒）",
@@ -3759,8 +4153,9 @@ fn show_formation_area_summary(
         }
         ui.label(format!("海平面：{:.1} m", summary.sea_level_m()));
     });
+    ui.add_space(6.0);
     let budget = summary.p4_water_energy();
-    ui.group(|ui| {
+    crate::ui::theme::tinted_card(ui, |ui| {
         ui.strong(P4_WATER_ENERGY_BUDGET_LABEL);
         let precipitation = localized_field_label(
             registry
