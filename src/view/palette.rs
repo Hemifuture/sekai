@@ -11,29 +11,63 @@ use crate::world::CellId;
 pub(crate) struct WorldLoadingPalette {
     pub(crate) background: [u8; 3],
     pub(crate) surface: [u8; 3],
+    pub(crate) graticule: [u8; 3],
     pub(crate) outline: [u8; 3],
+    pub(crate) seam: [u8; 3],
     pub(crate) ink: [u8; 3],
     pub(crate) muted: [u8; 3],
     pub(crate) accent: [u8; 3],
+    pub(crate) glow_warm: [u8; 3],
+    pub(crate) pill_bg: [u8; 3],
+    pub(crate) pill_border: [u8; 3],
     pub(crate) tones: [[u8; 3]; 7],
 }
 
-/// Approved world-build transition palette from the frozen design prototype.
-pub(crate) const WORLD_LOADING_PALETTE: WorldLoadingPalette = WorldLoadingPalette {
-    background: [4, 10, 16],
-    surface: [5, 16, 24],
-    outline: [194, 220, 210],
-    ink: [233, 241, 236],
-    muted: [99, 119, 112],
-    accent: [184, 217, 196],
+/// Sunlit cartographic studio palette for the world-build loading view (Light default, R5).
+pub(crate) const WORLD_LOADING_PALETTE_LIGHT: WorldLoadingPalette = WorldLoadingPalette {
+    background: [236, 243, 250],
+    surface: [218, 235, 249],
+    graticule: [122, 168, 206],
+    outline: [76, 128, 172],
+    seam: [246, 250, 254],
+    ink: [24, 38, 54],
+    muted: [88, 110, 134],
+    accent: [18, 122, 226],
+    glow_warm: [30, 174, 152],
+    pill_bg: [255, 255, 255],
+    pill_border: [204, 220, 236],
     tones: [
-        [66, 110, 125],
-        [118, 160, 145],
-        [190, 196, 149],
-        [243, 230, 190],
-        [140, 170, 148],
-        [86, 127, 133],
-        [105, 150, 138],
+        [56, 148, 214],
+        [40, 174, 166],
+        [66, 184, 132],
+        [140, 200, 122],
+        [236, 202, 124],
+        [232, 152, 108],
+        [108, 166, 226],
+    ],
+};
+
+/// Twilight cartographic studio palette for the world-build loading view (Dark mode, R5).
+pub(crate) const WORLD_LOADING_PALETTE_DARK: WorldLoadingPalette = WorldLoadingPalette {
+    background: [13, 21, 34],
+    surface: [21, 35, 54],
+    graticule: [96, 144, 186],
+    outline: [148, 198, 230],
+    seam: [14, 24, 38],
+    ink: [236, 242, 250],
+    muted: [140, 162, 186],
+    accent: [88, 178, 255],
+    glow_warm: [56, 196, 168],
+    pill_bg: [22, 34, 52],
+    pill_border: [48, 68, 94],
+    tones: [
+        [50, 132, 194],
+        [42, 162, 156],
+        [62, 170, 124],
+        [132, 186, 118],
+        [218, 186, 114],
+        [216, 138, 100],
+        [88, 148, 208],
     ],
 };
 

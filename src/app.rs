@@ -2766,14 +2766,16 @@ impl TemplateApp {
             let elapsed = pending.started_at.elapsed();
             let cancelling = pending.cancellation.is_cancelled();
             if self.spherical_presentation.read_resource(Option::is_none) {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    crate::ui::world_loading::show_world_loading(
-                        ui,
-                        elapsed,
-                        self.reduce_loading_motion,
-                        cancelling,
-                    );
-                });
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        crate::ui::world_loading::show_world_loading(
+                            ui,
+                            elapsed,
+                            self.reduce_loading_motion,
+                            cancelling,
+                        );
+                    });
                 return;
             }
         }

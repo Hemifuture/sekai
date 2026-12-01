@@ -50,7 +50,9 @@ pub use palette::{
 };
 pub(crate) use palette::{terrain_water_color, SITE_FOOTPRINT_SRGB, SITE_REQUESTED_FOOTPRINT_SRGB};
 pub(crate) use palette::{UiThemePalette, UI_THEME_DARK, UI_THEME_LIGHT};
-pub(crate) use palette::{WorldLoadingPalette, WORLD_LOADING_PALETTE};
+pub(crate) use palette::{
+    WorldLoadingPalette, WORLD_LOADING_PALETTE_DARK, WORLD_LOADING_PALETTE_LIGHT,
+};
 pub use prepared::{DisplayRevision, DisplayRevisionClock};
 pub use resident::ResidentBytesError;
 pub(crate) use river_selection::select_river_reaches;

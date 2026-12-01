@@ -1,20 +1,34 @@
+//! Theme-adaptive Equal Earth world-formation loading view.
+//!
+//! Renders a sunlit (Light) or twilight (Dark) cartographic Equal Earth mosaic
+//! that assembles from center outward over a live Equal Earth graticule while
+//! a spherical world build is pending. All color tokens live in
+//! [`crate::view::palette`] as the single source of truth.
+
 use std::f64::consts::{FRAC_PI_2, PI};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use egui::{
-    pos2, vec2, Align, Color32, FontId, Layout, Pos2, Rect, RichText, Sense, Shape, Stroke, Ui,
-    UiBuilder,
+    pos2, vec2, Align, Color32, CornerRadius, FontId, Label, Layout, Pos2, Rect, RichText, Sense,
+    Shape, Stroke, StrokeKind, TextStyle, TextWrapMode, Ui, UiBuilder, WidgetText,
 };
 
 use crate::view::{
-    SphericalProjection, SphericalProjectionKind, WorldLoadingPalette, WORLD_LOADING_PALETTE,
+    SphericalProjection, SphericalProjectionKind, WorldLoadingPalette, WORLD_LOADING_PALETTE_DARK,
+    WORLD_LOADING_PALETTE_LIGHT,
 };
 
 const WORLD_LOADING_PIECE_COUNT: usize = 20;
 const WORLD_LOADING_OUTLINE_LATITUDE_STEPS: usize = 24;
-const WORLD_LOADING_TRANSITION_SECONDS: f64 = 0.3;
-const WORLD_LOADING_STAGGER_WINDOW_SECONDS: f64 = 0.6;
-const WORLD_LOADING_HOLD_SECONDS: f64 = 0.3;
+const GRATICULE_SAMPLE_STEPS: usize = 28;
+const GRATICULE_PARALLELS_DEG: [f64; 5] = [-60.0, -30.0, 0.0, 30.0, 60.0];
+const GRATICULE_MERIDIANS_DEG: [f64; 5] = [-120.0, -60.0, 0.0, 60.0, 120.0];
+
+// Calm 3.00 s cycle aligned with Material 3 medium-3 / Fluent Motion pacing.
+const WORLD_LOADING_TRANSITION_SECONDS: f64 = 0.36;
+const WORLD_LOADING_STAGGER_WINDOW_SECONDS: f64 = 0.76;
+const WORLD_LOADING_HOLD_SECONDS: f64 = 0.76;
 const WORLD_LOADING_ASSEMBLY_END_SECONDS: f64 =
     WORLD_LOADING_STAGGER_WINDOW_SECONDS + WORLD_LOADING_TRANSITION_SECONDS;
 const WORLD_LOADING_EXIT_START_SECONDS: f64 =
@@ -22,42 +36,72 @@ const WORLD_LOADING_EXIT_START_SECONDS: f64 =
 const WORLD_LOADING_CYCLE_SECONDS: f64 = WORLD_LOADING_EXIT_START_SECONDS
     + WORLD_LOADING_STAGGER_WINDOW_SECONDS
     + WORLD_LOADING_TRANSITION_SECONDS;
-const WORLD_LOADING_TRAVEL_VIEWBOX_UNITS: f32 = 18.0;
+
+const WORLD_LOADING_TRAVEL_VIEWBOX_UNITS: f32 = 16.0;
+const WORLD_LOADING_SCALE_INSET: f32 = 0.07;
 const WORLD_LOADING_PROJECTION_HEIGHT_FRACTION: f64 = 0.8;
 const WORLD_LOADING_VIEWBOX_WIDTH: f32 = 1_000.0;
 const WORLD_LOADING_VIEWBOX_HEIGHT: f32 = 500.0;
 const CLIP_CROSS_EPSILON: f32 =
     f32::EPSILON * WORLD_LOADING_VIEWBOX_WIDTH * WORLD_LOADING_VIEWBOX_HEIGHT;
-const MAP_WIDTH_FRACTION: f32 = 0.78;
-const MAP_MAX_WIDTH_POINTS: f32 = 900.0;
-const STAGE_PADDING_HEIGHT_FRACTION: f32 = 0.04;
-const STAGE_PADDING_MIN_POINTS: f32 = 26.0;
-const STAGE_PADDING_MAX_POINTS: f32 = 54.0;
-const COMPACT_VIEWPORT_HEIGHT_POINTS: f32 = 680.0;
-const COMPACT_STAGE_PADDING_POINTS: f32 = 12.0;
-const COPY_OVERLAP_WIDTH_FRACTION: f32 = -0.016;
-const COPY_OVERLAP_MIN_POINTS: f32 = -16.0;
-const COPY_OVERLAP_MAX_POINTS: f32 = -7.0;
-const EYEBROW_FONT_SIZE: f32 = 9.0;
-const EYEBROW_BOTTOM_GAP_POINTS: f32 = 11.0;
-const TITLE_VIEWPORT_WIDTH_FRACTION: f32 = 0.032;
-const TITLE_MIN_FONT_SIZE: f32 = 28.0;
-const TITLE_MAX_FONT_SIZE: f32 = 44.0;
-const CLOCK_TOP_GAP_POINTS: f32 = 13.0;
-const CLOCK_FONT_SIZE: f32 = 15.0;
-const PROCESS_TOP_GAP_POINTS: f32 = 15.0;
-const PROCESS_FONT_SIZE: f32 = 11.0;
-const MAP_SURFACE_ALPHA: f32 = 0.72;
-const MAP_OUTLINE_ALPHA: f32 = 0.20;
-const MAP_OUTLINE_WIDTH_POINTS: f32 = 1.25;
-const MAP_PIECE_SEAM_ALPHA: f32 = 0.50;
-const MAP_PIECE_SEAM_WIDTH_POINTS: f32 = 2.0;
+
+const OUTER_FRAME_SCALE_X: f32 = 1.018;
+const OUTER_FRAME_SCALE_Y: f32 = 1.036;
+const CARDINAL_TICK_VIEWBOX_UNITS: f32 = 14.0;
+const CARDINAL_DOT_RADIUS_POINTS: f32 = 2.4;
+
+const MAP_WIDTH_FRACTION: f32 = 0.76;
+const MAP_MAX_WIDTH_POINTS: f32 = 860.0;
+const STAGE_PADDING_HEIGHT_FRACTION: f32 = 0.045;
+const STAGE_PADDING_MIN_POINTS: f32 = 22.0;
+const STAGE_PADDING_MAX_POINTS: f32 = 48.0;
+const COMPACT_VIEWPORT_HEIGHT_POINTS: f32 = 640.0;
+const COMPACT_STAGE_PADDING_POINTS: f32 = 14.0;
+const COPY_GAP_HEIGHT_FRACTION: f32 = 0.024;
+const COPY_GAP_MIN_POINTS: f32 = 12.0;
+const COPY_GAP_MAX_POINTS: f32 = 22.0;
+const COMPACT_COPY_GAP_POINTS: f32 = 8.0;
+
+const EYEBROW_FONT_SIZE: f32 = 10.0;
+const EYEBROW_PILL_PAD_Y: f32 = 4.0;
+const EYEBROW_BOTTOM_GAP_POINTS: f32 = 10.0;
+const TITLE_VIEWPORT_WIDTH_FRACTION: f32 = 0.026;
+const TITLE_MIN_FONT_SIZE: f32 = 24.0;
+const TITLE_MAX_FONT_SIZE: f32 = 34.0;
+const TRACK_TOP_GAP_POINTS: f32 = 12.0;
+const TRACK_WIDTH_POINTS: f32 = 168.0;
+const TRACK_HEIGHT_POINTS: f32 = 3.5;
+const TRACK_BAR_FRACTION: f32 = 0.30;
+const CLOCK_TOP_GAP_POINTS: f32 = 12.0;
+const CLOCK_FONT_SIZE: f32 = 12.5;
+const CLOCK_PILL_PAD_Y: f32 = 4.0;
+const PROCESS_TOP_GAP_POINTS: f32 = 9.0;
+const PROCESS_FONT_SIZE: f32 = 11.5;
+
+const MAP_SURFACE_ALPHA_LIGHT: f32 = 0.92;
+const MAP_SURFACE_ALPHA_DARK: f32 = 0.86;
+const GRATICULE_UNDER_MINOR_ALPHA: f32 = 0.28;
+const GRATICULE_UNDER_MAJOR_ALPHA: f32 = 0.44;
+const GRATICULE_OVER_MINOR_ALPHA: f32 = 0.08;
+const GRATICULE_OVER_MAJOR_ALPHA: f32 = 0.14;
+const GRATICULE_MINOR_WIDTH_POINTS: f32 = 0.85;
+const GRATICULE_MAJOR_WIDTH_POINTS: f32 = 1.1;
+const MAP_OUTLINE_ALPHA: f32 = 0.62;
+const MAP_OUTLINE_WIDTH_POINTS: f32 = 1.5;
+const OUTER_FRAME_ALPHA: f32 = 0.22;
+const OUTER_FRAME_WIDTH_POINTS: f32 = 0.9;
+const CARDINAL_TICK_ALPHA: f32 = 0.45;
+const MAP_PIECE_SEAM_ALPHA: f32 = 0.90;
+const MAP_PIECE_SEAM_WIDTH_POINTS: f32 = 1.75;
+const SHIMMER_START_SECONDS: f64 = 0.55;
+const SHIMMER_DURATION_SECONDS: f64 = 1.75;
+const SHIMMER_BAND_WIDTH_VIEWBOX: f32 = 150.0;
+const SHIMMER_MAX_LIFT: f32 = 0.14;
+
 const REPAINT_INTERVAL: Duration = Duration::from_millis(16);
-const AMBIENT_HORIZONTAL_INSET_FRACTION: f32 = 0.12;
-const AMBIENT_VERTICAL_INSET_FRACTION: f32 = 0.18;
-const AMBIENT_BLUR_POINTS: f32 = 56.0;
-const AMBIENT_ALPHA: f32 = 0.17;
-const AMBIENT_GLOW_LAYER_COUNT: usize = 4;
+const AMBIENT_GLOW_LAYER_COUNT: usize = 18;
+const AMBIENT_TOTAL_ALPHA_LIGHT: f32 = 0.09;
+const AMBIENT_TOTAL_ALPHA_DARK: f32 = 0.13;
 
 const EYEBROW: &str = "WORLD FORMATION ENGINE";
 const ACTIVE_TITLE: &str = "世界正在成形";
@@ -74,7 +118,19 @@ struct LoadingPiece {
 struct LoadingPieceFrame {
     opacity: f32,
     travel: f32,
+    scale: f32,
 }
+
+struct LoadingProjectionGeometry {
+    outline: Vec<[f32; 2]>,
+    outer_frame: Vec<[f32; 2]>,
+    parallels: Vec<(bool, Vec<[f32; 2]>)>,
+    meridians: Vec<(bool, Vec<[f32; 2]>)>,
+    cardinal_ticks: [([f32; 2], [f32; 2]); 4],
+    equator_anchors: [[f32; 2]; 2],
+}
+
+static PROJECTION_GEOMETRY: OnceLock<LoadingProjectionGeometry> = OnceLock::new();
 
 const WORLD_LOADING_VERTICES: [[f32; 2]; 42] = [
     [0.0, 0.0],
@@ -206,6 +262,7 @@ const WORLD_LOADING_PIECES: [LoadingPiece; WORLD_LOADING_PIECE_COUNT] = [
     },
 ];
 
+/// Renders the theme-adaptive Equal Earth world-formation loading screen.
 pub(crate) fn show_world_loading(
     ui: &mut Ui,
     elapsed: Duration,
@@ -214,32 +271,46 @@ pub(crate) fn show_world_loading(
 ) {
     ui.ctx().request_repaint_after(REPAINT_INTERVAL);
 
+    let dark_mode = ui.visuals().dark_mode;
+    let palette = if dark_mode {
+        &WORLD_LOADING_PALETTE_DARK
+    } else {
+        &WORLD_LOADING_PALETTE_LIGHT
+    };
+
     let available = ui.available_size();
     let (viewport, _) = ui.allocate_exact_size(available, Sense::hover());
     let painter = ui.painter_at(viewport);
-    painter.rect_filled(viewport, 0.0, opaque(WORLD_LOADING_PALETTE.background));
+    painter.rect_filled(viewport, 0.0, opaque(palette.background));
 
     let title_size = (viewport.width() * TITLE_VIEWPORT_WIDTH_FRACTION)
         .clamp(TITLE_MIN_FONT_SIZE, TITLE_MAX_FONT_SIZE);
     let status_height = ui.fonts(|fonts| {
-        fonts.row_height(&FontId::proportional(EYEBROW_FONT_SIZE))
+        (fonts.row_height(&FontId::proportional(EYEBROW_FONT_SIZE)) + 2.0 * EYEBROW_PILL_PAD_Y)
             + EYEBROW_BOTTOM_GAP_POINTS
             + fonts.row_height(&FontId::proportional(title_size))
+            + TRACK_TOP_GAP_POINTS
+            + TRACK_HEIGHT_POINTS
             + CLOCK_TOP_GAP_POINTS
-            + fonts.row_height(&FontId::monospace(CLOCK_FONT_SIZE))
+            + (fonts.row_height(&FontId::monospace(CLOCK_FONT_SIZE)) + 2.0 * CLOCK_PILL_PAD_Y)
             + PROCESS_TOP_GAP_POINTS
             + fonts.row_height(&FontId::proportional(PROCESS_FONT_SIZE))
     });
-    let stage_padding = if viewport.height() <= COMPACT_VIEWPORT_HEIGHT_POINTS {
+    let compact = viewport.height() <= COMPACT_VIEWPORT_HEIGHT_POINTS;
+    let stage_padding = if compact {
         COMPACT_STAGE_PADDING_POINTS
     } else {
         (viewport.height() * STAGE_PADDING_HEIGHT_FRACTION)
             .clamp(STAGE_PADDING_MIN_POINTS, STAGE_PADDING_MAX_POINTS)
     };
-    let copy_overlap = (viewport.width() * COPY_OVERLAP_WIDTH_FRACTION)
-        .clamp(COPY_OVERLAP_MIN_POINTS, COPY_OVERLAP_MAX_POINTS);
+    let copy_gap = if compact {
+        COMPACT_COPY_GAP_POINTS
+    } else {
+        (viewport.height() * COPY_GAP_HEIGHT_FRACTION)
+            .clamp(COPY_GAP_MIN_POINTS, COPY_GAP_MAX_POINTS)
+    };
     let map_height_limit =
-        (viewport.height() - 2.0 * stage_padding - status_height - copy_overlap).max(1.0);
+        (viewport.height() - 2.0 * stage_padding - status_height - copy_gap).max(1.0);
     let map_width = (viewport.width() * MAP_WIDTH_FRACTION)
         .min(MAP_MAX_WIDTH_POINTS)
         .min(map_height_limit * (WORLD_LOADING_VIEWBOX_WIDTH / WORLD_LOADING_VIEWBOX_HEIGHT))
@@ -248,23 +319,25 @@ pub(crate) fn show_world_loading(
         map_width,
         map_width * WORLD_LOADING_VIEWBOX_HEIGHT / WORLD_LOADING_VIEWBOX_WIDTH,
     );
-    let group_height = map_size.y + copy_overlap + status_height;
-    let group_top = viewport.center().y - group_height * 0.5;
+    let group_height = map_size.y + copy_gap + status_height;
+    let group_top = (viewport.center().y - group_height * 0.5).max(viewport.top() + stage_padding);
     let map_rect = Rect::from_min_size(
         pos2(viewport.center().x - map_size.x * 0.5, group_top),
         map_size,
     );
 
+    let elapsed_seconds = elapsed.as_secs_f64();
     paint_loading_map(
         &painter,
         map_rect,
-        elapsed.as_secs_f64(),
+        elapsed_seconds,
         reduce_motion,
-        &WORLD_LOADING_PALETTE,
+        dark_mode,
+        palette,
     );
 
     let status_rect = Rect::from_min_max(
-        pos2(viewport.left(), map_rect.bottom() + copy_overlap),
+        pos2(viewport.left(), map_rect.bottom() + copy_gap),
         pos2(viewport.right(), viewport.bottom()),
     );
     let mut status_ui = ui.new_child(
@@ -274,13 +347,10 @@ pub(crate) fn show_world_loading(
             .layout(Layout::top_down(Align::Center)),
     );
     status_ui.spacing_mut().item_spacing.y = 0.0;
-    status_ui.label(
-        RichText::new(EYEBROW)
-            .size(EYEBROW_FONT_SIZE)
-            .strong()
-            .color(opaque(WORLD_LOADING_PALETTE.accent)),
-    );
+
+    paint_eyebrow_pill(&mut status_ui, elapsed_seconds, reduce_motion, palette);
     status_ui.add_space(EYEBROW_BOTTOM_GAP_POINTS);
+
     status_ui.label(
         RichText::new(if cancelling {
             CANCELLING_TITLE
@@ -288,21 +358,140 @@ pub(crate) fn show_world_loading(
             ACTIVE_TITLE
         })
         .size(title_size)
-        .color(opaque(WORLD_LOADING_PALETTE.ink)),
+        .strong()
+        .color(opaque(palette.ink)),
     );
+    status_ui.add_space(TRACK_TOP_GAP_POINTS);
+
+    paint_kinetic_track(&mut status_ui, elapsed_seconds, reduce_motion, palette);
     status_ui.add_space(CLOCK_TOP_GAP_POINTS);
-    status_ui.label(
-        RichText::new(format!("{} · ELAPSED", format_elapsed(elapsed)))
-            .size(CLOCK_FONT_SIZE)
-            .monospace()
-            .color(opaque(WORLD_LOADING_PALETTE.outline)),
-    );
+
+    paint_elapsed_pill(&mut status_ui, elapsed, palette);
     status_ui.add_space(PROCESS_TOP_GAP_POINTS);
+
     status_ui.label(
         RichText::new(PROCESS_COPY)
             .size(PROCESS_FONT_SIZE)
-            .color(opaque(WORLD_LOADING_PALETTE.muted)),
+            .color(opaque(palette.muted)),
     );
+}
+
+fn paint_eyebrow_pill(
+    ui: &mut Ui,
+    elapsed_seconds: f64,
+    reduce_motion: bool,
+    palette: &WorldLoadingPalette,
+) {
+    let pulse = if reduce_motion {
+        1.0
+    } else {
+        let phase = (elapsed_seconds.rem_euclid(WORLD_LOADING_CYCLE_SECONDS)
+            / WORLD_LOADING_CYCLE_SECONDS) as f32;
+        0.55 + 0.45 * (phase * std::f32::consts::TAU).sin().mul_add(0.5, 0.5)
+    };
+    let text = RichText::new(EYEBROW)
+        .size(EYEBROW_FONT_SIZE)
+        .strong()
+        .color(opaque(palette.accent));
+    let galley = WidgetText::from(text.clone()).into_galley(
+        ui,
+        Some(TextWrapMode::Extend),
+        f32::INFINITY,
+        TextStyle::Body,
+    );
+    let pad_x = 12.0_f32;
+    let dot_diameter = 6.0_f32;
+    let dot_gap = 7.0_f32;
+    let pill_size = vec2(
+        pad_x + dot_diameter + dot_gap + galley.size().x + pad_x,
+        galley.size().y + 2.0 * EYEBROW_PILL_PAD_Y,
+    );
+    let (pill_rect, _) = ui.allocate_exact_size(pill_size, Sense::hover());
+    let painter = ui.painter();
+    painter.rect(
+        pill_rect,
+        CornerRadius::same(255),
+        opaque(palette.pill_bg),
+        Stroke::new(1.0_f32, opaque(palette.pill_border)),
+        StrokeKind::Inside,
+    );
+    let dot_center = pos2(
+        pill_rect.left() + pad_x + dot_diameter * 0.5,
+        pill_rect.center().y,
+    );
+    painter.circle_filled(
+        dot_center,
+        dot_diameter * 0.5,
+        translucent(palette.accent, pulse),
+    );
+    let text_rect = Rect::from_min_max(
+        pos2(
+            pill_rect.left() + pad_x + dot_diameter + dot_gap,
+            pill_rect.top(),
+        ),
+        pos2(pill_rect.right() - pad_x + 2.0, pill_rect.bottom()),
+    );
+    ui.put(text_rect, Label::new(text).selectable(false));
+}
+
+fn paint_kinetic_track(
+    ui: &mut Ui,
+    elapsed_seconds: f64,
+    reduce_motion: bool,
+    palette: &WorldLoadingPalette,
+) {
+    let width = TRACK_WIDTH_POINTS.min((ui.available_width() - 32.0).max(60.0));
+    let (track_rect, _) = ui.allocate_exact_size(vec2(width, TRACK_HEIGHT_POINTS), Sense::hover());
+    let rounding = CornerRadius::same(255);
+    let painter = ui.painter();
+    painter.rect_filled(track_rect, rounding, translucent(palette.outline, 0.22));
+
+    let bar_width = width * TRACK_BAR_FRACTION;
+    let bar_left = if reduce_motion {
+        track_rect.center().x - bar_width * 0.5
+    } else {
+        let phase =
+            elapsed_seconds.rem_euclid(WORLD_LOADING_CYCLE_SECONDS) / WORLD_LOADING_CYCLE_SECONDS;
+        // Smooth ping-pong glide synced to the assembly/dissolve heartbeat.
+        let travel = if phase < 0.5 {
+            smoothstep(phase * 2.0)
+        } else {
+            1.0 - smoothstep((phase - 0.5) * 2.0)
+        };
+        track_rect.left() + travel * (width - bar_width)
+    };
+    let bar_rect = Rect::from_min_size(
+        pos2(bar_left, track_rect.top()),
+        vec2(bar_width, TRACK_HEIGHT_POINTS),
+    );
+    painter.rect_filled(bar_rect, rounding, translucent(palette.accent, 0.88));
+}
+
+fn paint_elapsed_pill(ui: &mut Ui, elapsed: Duration, palette: &WorldLoadingPalette) {
+    let text = RichText::new(format!("{} · ELAPSED", format_elapsed(elapsed)))
+        .size(CLOCK_FONT_SIZE)
+        .monospace()
+        .color(opaque(palette.ink));
+    let galley = WidgetText::from(text.clone()).into_galley(
+        ui,
+        Some(TextWrapMode::Extend),
+        f32::INFINITY,
+        TextStyle::Monospace,
+    );
+    let pad_x = 14.0_f32;
+    let pill_size = vec2(
+        galley.size().x + 2.0 * pad_x,
+        galley.size().y + 2.0 * CLOCK_PILL_PAD_Y,
+    );
+    let (pill_rect, _) = ui.allocate_exact_size(pill_size, Sense::hover());
+    ui.painter().rect(
+        pill_rect,
+        CornerRadius::same(255),
+        opaque(palette.pill_bg),
+        Stroke::new(1.0_f32, opaque(palette.pill_border)),
+        StrokeKind::Inside,
+    );
+    ui.put(pill_rect, Label::new(text).selectable(false));
 }
 
 fn paint_loading_map(
@@ -310,55 +499,103 @@ fn paint_loading_map(
     map_rect: Rect,
     elapsed_seconds: f64,
     reduce_motion: bool,
+    dark_mode: bool,
     palette: &WorldLoadingPalette,
 ) {
-    let core_radius = vec2(
-        map_rect.width() * (0.5 - AMBIENT_HORIZONTAL_INSET_FRACTION),
-        map_rect.height() * (0.5 - AMBIENT_VERTICAL_INSET_FRACTION),
+    let total_glow_alpha = if dark_mode {
+        AMBIENT_TOTAL_ALPHA_DARK
+    } else {
+        AMBIENT_TOTAL_ALPHA_LIGHT
+    };
+    let bloom_radius = vec2(map_rect.width() * 0.44, map_rect.height() * 0.62);
+    paint_soft_bloom(
+        painter,
+        map_rect.center() + vec2(-map_rect.width() * 0.14, -map_rect.height() * 0.08),
+        bloom_radius,
+        palette.accent,
+        total_glow_alpha,
     );
-    for layer in 0..AMBIENT_GLOW_LAYER_COUNT {
-        let blur_fraction =
-            (AMBIENT_GLOW_LAYER_COUNT - layer) as f32 / AMBIENT_GLOW_LAYER_COUNT as f32;
-        painter.add(Shape::ellipse_filled(
-            map_rect.center(),
-            core_radius + vec2(AMBIENT_BLUR_POINTS, AMBIENT_BLUR_POINTS) * blur_fraction,
-            translucent(
-                palette.accent,
-                AMBIENT_ALPHA / AMBIENT_GLOW_LAYER_COUNT as f32,
-            ),
-        ));
-    }
+    paint_soft_bloom(
+        painter,
+        map_rect.center() + vec2(map_rect.width() * 0.14, map_rect.height() * 0.10),
+        bloom_radius,
+        palette.glow_warm,
+        total_glow_alpha * 0.9,
+    );
 
-    let outline = equal_earth_outline();
-    let screen_outline = to_screen_points(&outline, map_rect);
+    let geometry = projection_geometry();
+    let screen_outline = to_screen_points(&geometry.outline, map_rect);
+    let surface_alpha = if dark_mode {
+        MAP_SURFACE_ALPHA_DARK
+    } else {
+        MAP_SURFACE_ALPHA_LIGHT
+    };
     painter.add(Shape::convex_polygon(
         screen_outline.clone(),
-        translucent(palette.surface, MAP_SURFACE_ALPHA),
+        translucent(palette.surface, surface_alpha),
         Stroke::NONE,
     ));
+
+    paint_graticule(
+        painter,
+        geometry,
+        map_rect,
+        palette.graticule,
+        GRATICULE_UNDER_MINOR_ALPHA,
+        GRATICULE_UNDER_MAJOR_ALPHA,
+    );
+
+    let loop_seconds = elapsed_seconds.rem_euclid(WORLD_LOADING_CYCLE_SECONDS);
+    let wave_x = if reduce_motion {
+        None
+    } else {
+        let wave_progress =
+            smoothstep((loop_seconds - SHIMMER_START_SECONDS) / SHIMMER_DURATION_SECONDS);
+        Some(-180.0 + wave_progress * (WORLD_LOADING_VIEWBOX_WIDTH + 360.0))
+    };
 
     let frame = loading_frame(elapsed_seconds, reduce_motion);
     for (index, piece_frame) in frame.into_iter().enumerate() {
         if piece_frame.opacity <= f32::EPSILON {
             continue;
         }
-        let points = clipped_piece_to_outline(index, piece_frame.travel, &outline);
+        let points = clipped_piece_to_outline(
+            index,
+            piece_frame.travel,
+            piece_frame.scale,
+            &geometry.outline,
+        );
         if points.len() < 3 {
             continue;
         }
         let piece = WORLD_LOADING_PIECES[index];
+        let mut fill_rgb = palette.tones[piece.tone];
+        if let Some(wave_front) = wave_x {
+            let centroid = piece_centroid(piece.vertices);
+            let distance =
+                ((centroid[0] + centroid[1] * 0.35) - wave_front) / SHIMMER_BAND_WIDTH_VIEWBOX;
+            let settled = 1.0 - piece_frame.travel.clamp(0.0, 1.0);
+            let lift = (-distance * distance).exp() * SHIMMER_MAX_LIFT * settled;
+            fill_rgb = lift_toward_white(fill_rgb, lift);
+        }
         painter.add(Shape::convex_polygon(
             to_screen_points(&points, map_rect),
-            translucent(palette.tones[piece.tone], piece_frame.opacity),
+            translucent(fill_rgb, piece_frame.opacity),
             Stroke::new(
                 MAP_PIECE_SEAM_WIDTH_POINTS,
-                translucent(
-                    palette.background,
-                    MAP_PIECE_SEAM_ALPHA * piece_frame.opacity,
-                ),
+                translucent(palette.seam, MAP_PIECE_SEAM_ALPHA * piece_frame.opacity),
             ),
         ));
     }
+
+    paint_graticule(
+        painter,
+        geometry,
+        map_rect,
+        palette.graticule,
+        GRATICULE_OVER_MINOR_ALPHA,
+        GRATICULE_OVER_MAJOR_ALPHA,
+    );
 
     painter.add(Shape::closed_line(
         screen_outline,
@@ -367,6 +604,79 @@ fn paint_loading_map(
             translucent(palette.outline, MAP_OUTLINE_ALPHA),
         ),
     ));
+    painter.add(Shape::closed_line(
+        to_screen_points(&geometry.outer_frame, map_rect),
+        Stroke::new(
+            OUTER_FRAME_WIDTH_POINTS,
+            translucent(palette.outline, OUTER_FRAME_ALPHA),
+        ),
+    ));
+
+    let tick_stroke = Stroke::new(1.1_f32, translucent(palette.outline, CARDINAL_TICK_ALPHA));
+    for (start, end) in geometry.cardinal_ticks {
+        painter.line_segment(
+            [
+                to_screen_point(start, map_rect),
+                to_screen_point(end, map_rect),
+            ],
+            tick_stroke,
+        );
+    }
+    let anchor_fill = translucent(palette.accent, 0.72);
+    for anchor in geometry.equator_anchors {
+        painter.circle_filled(
+            to_screen_point(anchor, map_rect),
+            CARDINAL_DOT_RADIUS_POINTS,
+            anchor_fill,
+        );
+    }
+}
+
+fn paint_soft_bloom(
+    painter: &egui::Painter,
+    center: Pos2,
+    max_radius: egui::Vec2,
+    rgb: [u8; 3],
+    total_alpha: f32,
+) {
+    let layer_alpha = total_alpha / AMBIENT_GLOW_LAYER_COUNT as f32;
+    let fill = translucent(rgb, layer_alpha);
+    for layer in 0..AMBIENT_GLOW_LAYER_COUNT {
+        let t = (AMBIENT_GLOW_LAYER_COUNT - layer) as f32 / AMBIENT_GLOW_LAYER_COUNT as f32;
+        // Quadratic spacing keeps radius density smoother near the bright core.
+        let radius_scale = 0.24 + 0.76 * t * t;
+        painter.add(Shape::ellipse_filled(
+            center,
+            max_radius * radius_scale,
+            fill,
+        ));
+    }
+}
+
+fn paint_graticule(
+    painter: &egui::Painter,
+    geometry: &LoadingProjectionGeometry,
+    map_rect: Rect,
+    color: [u8; 3],
+    minor_alpha: f32,
+    major_alpha: f32,
+) {
+    let minor_stroke = Stroke::new(
+        GRATICULE_MINOR_WIDTH_POINTS,
+        translucent(color, minor_alpha),
+    );
+    let major_stroke = Stroke::new(
+        GRATICULE_MAJOR_WIDTH_POINTS,
+        translucent(color, major_alpha),
+    );
+    for (is_major, line) in geometry.parallels.iter().chain(geometry.meridians.iter()) {
+        let stroke = if *is_major {
+            major_stroke
+        } else {
+            minor_stroke
+        };
+        painter.add(Shape::line(to_screen_points(line, map_rect), stroke));
+    }
 }
 
 fn loading_frame(
@@ -378,20 +688,33 @@ fn loading_frame(
         WORLD_LOADING_STAGGER_WINDOW_SECONDS / (WORLD_LOADING_PIECE_COUNT - 1) as f64;
     std::array::from_fn(|index| {
         let delay = index as f64 * stagger_seconds;
-        let enter = smoothstep((loop_seconds - delay) / WORLD_LOADING_TRANSITION_SECONDS);
+        let enter = ease_out_cubic((loop_seconds - delay) / WORLD_LOADING_TRANSITION_SECONDS);
         let exit = smoothstep(
             (loop_seconds - WORLD_LOADING_EXIT_START_SECONDS - delay)
                 / WORLD_LOADING_TRANSITION_SECONDS,
         );
+        let travel = if reduce_motion {
+            0.0
+        } else {
+            (1.0 - enter) + exit
+        };
+        let scale = if reduce_motion {
+            1.0
+        } else {
+            1.0 - WORLD_LOADING_SCALE_INSET * travel.clamp(0.0, 1.0)
+        };
         LoadingPieceFrame {
             opacity: enter * (1.0 - exit),
-            travel: if reduce_motion {
-                0.0
-            } else {
-                1.0 - enter + exit
-            },
+            travel,
+            scale,
         }
     })
+}
+
+fn ease_out_cubic(value: f64) -> f32 {
+    let t = value.clamp(0.0, 1.0);
+    let inv = 1.0 - t;
+    (1.0 - inv * inv * inv) as f32
 }
 
 fn smoothstep(value: f64) -> f32 {
@@ -399,7 +722,11 @@ fn smoothstep(value: f64) -> f32 {
     (t * t * (3.0 - 2.0 * t)) as f32
 }
 
-fn equal_earth_outline() -> Vec<[f32; 2]> {
+fn projection_geometry() -> &'static LoadingProjectionGeometry {
+    PROJECTION_GEOMETRY.get_or_init(build_projection_geometry)
+}
+
+fn build_projection_geometry() -> LoadingProjectionGeometry {
     let projection = SphericalProjection::new(SphericalProjectionKind::EqualEarth, 0.0)
         .expect("fixed Equal Earth projection must be valid");
     let bounds = projection.bounds();
@@ -412,34 +739,106 @@ fn equal_earth_outline() -> Vec<[f32; 2]> {
     let center_x = (bounds.min_x() + bounds.max_x()) * 0.5;
     let center_y = (bounds.min_y() + bounds.max_y()) * 0.5;
 
+    let project = |latitude: f64, longitude: f64| -> [f32; 2] {
+        project_outline_point(
+            projection,
+            latitude,
+            longitude,
+            center_x,
+            center_y,
+            projection_width,
+            projection_height,
+            projection_width_fraction,
+        )
+    };
+
     let mut outline = Vec::with_capacity(2 * (WORLD_LOADING_OUTLINE_LATITUDE_STEPS + 1));
     for index in 0..=WORLD_LOADING_OUTLINE_LATITUDE_STEPS {
         let latitude = FRAC_PI_2 - PI * index as f64 / WORLD_LOADING_OUTLINE_LATITUDE_STEPS as f64;
-        outline.push(project_outline_point(
-            projection,
-            latitude,
-            PI,
-            center_x,
-            center_y,
-            projection_width,
-            projection_height,
-            projection_width_fraction,
-        ));
+        outline.push(project(latitude, PI));
     }
     for index in 0..=WORLD_LOADING_OUTLINE_LATITUDE_STEPS {
         let latitude = -FRAC_PI_2 + PI * index as f64 / WORLD_LOADING_OUTLINE_LATITUDE_STEPS as f64;
-        outline.push(project_outline_point(
-            projection,
-            latitude,
-            -PI,
-            center_x,
-            center_y,
-            projection_width,
-            projection_height,
-            projection_width_fraction,
-        ));
+        outline.push(project(latitude, -PI));
     }
-    outline
+
+    let cx = WORLD_LOADING_VIEWBOX_WIDTH * 0.5;
+    let cy = WORLD_LOADING_VIEWBOX_HEIGHT * 0.5;
+    let outer_frame: Vec<[f32; 2]> = outline
+        .iter()
+        .map(|&[x, y]| {
+            [
+                cx + (x - cx) * OUTER_FRAME_SCALE_X,
+                cy + (y - cy) * OUTER_FRAME_SCALE_Y,
+            ]
+        })
+        .collect();
+
+    let parallels = GRATICULE_PARALLELS_DEG
+        .iter()
+        .map(|&lat_deg| {
+            let lat = lat_deg.to_radians();
+            let points = (0..=GRATICULE_SAMPLE_STEPS)
+                .map(|step| {
+                    let lon = -PI + 2.0 * PI * step as f64 / GRATICULE_SAMPLE_STEPS as f64;
+                    project(lat, lon)
+                })
+                .collect();
+            (lat_deg == 0.0, points)
+        })
+        .collect();
+
+    let meridians = GRATICULE_MERIDIANS_DEG
+        .iter()
+        .map(|&lon_deg| {
+            let lon = lon_deg.to_radians();
+            let points = (0..=GRATICULE_SAMPLE_STEPS)
+                .map(|step| {
+                    let lat = -FRAC_PI_2 + PI * step as f64 / GRATICULE_SAMPLE_STEPS as f64;
+                    project(lat, lon)
+                })
+                .collect();
+            (lon_deg == 0.0, points)
+        })
+        .collect();
+
+    let north = project(FRAC_PI_2, 0.0);
+    let south = project(-FRAC_PI_2, 0.0);
+    let west = project(0.0, -PI);
+    let east = project(0.0, PI);
+    let north_outer = [cx, cy + (north[1] - cy) * OUTER_FRAME_SCALE_Y];
+    let south_outer = [cx, cy + (south[1] - cy) * OUTER_FRAME_SCALE_Y];
+    let west_outer = [cx + (west[0] - cx) * OUTER_FRAME_SCALE_X, cy];
+    let east_outer = [cx + (east[0] - cx) * OUTER_FRAME_SCALE_X, cy];
+
+    let cardinal_ticks = [
+        (
+            north_outer,
+            [north_outer[0], north_outer[1] - CARDINAL_TICK_VIEWBOX_UNITS],
+        ),
+        (
+            south_outer,
+            [south_outer[0], south_outer[1] + CARDINAL_TICK_VIEWBOX_UNITS],
+        ),
+        (
+            west_outer,
+            [west_outer[0] - CARDINAL_TICK_VIEWBOX_UNITS, west_outer[1]],
+        ),
+        (
+            east_outer,
+            [east_outer[0] + CARDINAL_TICK_VIEWBOX_UNITS, east_outer[1]],
+        ),
+    ];
+    let equator_anchors = [west_outer, east_outer];
+
+    LoadingProjectionGeometry {
+        outline,
+        outer_frame,
+        parallels,
+        meridians,
+        cardinal_ticks,
+        equator_anchors,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -466,34 +865,47 @@ fn project_outline_point(
     ]
 }
 
-fn clipped_piece_to_outline(
-    piece_index: usize,
-    travel: f32,
-    outline: &[[f32; 2]],
-) -> Vec<[f32; 2]> {
-    let piece = WORLD_LOADING_PIECES[piece_index];
-    let (centroid_x, centroid_y) = piece.vertices.iter().fold((0.0, 0.0), |sum, &index| {
+fn piece_centroid(vertices: &[usize]) -> [f32; 2] {
+    let (sum_x, sum_y) = vertices.iter().fold((0.0_f32, 0.0_f32), |sum, &index| {
         let point = WORLD_LOADING_VERTICES[index];
         (sum.0 + point[0], sum.1 + point[1])
     });
-    let vertex_count = piece.vertices.len() as f32;
-    let direction_x = centroid_x / vertex_count - WORLD_LOADING_VIEWBOX_WIDTH * 0.5;
-    let direction_y = centroid_y / vertex_count - WORLD_LOADING_VIEWBOX_HEIGHT * 0.5;
+    let count = vertices.len() as f32;
+    [sum_x / count, sum_y / count]
+}
+
+fn clipped_piece_to_outline(
+    piece_index: usize,
+    travel: f32,
+    scale: f32,
+    outline: &[[f32; 2]],
+) -> Vec<[f32; 2]> {
+    let piece = WORLD_LOADING_PIECES[piece_index];
+    let centroid = piece_centroid(piece.vertices);
+    let direction_x = centroid[0] - WORLD_LOADING_VIEWBOX_WIDTH * 0.5;
+    let direction_y = centroid[1] - WORLD_LOADING_VIEWBOX_HEIGHT * 0.5;
     let direction_length = direction_x.hypot(direction_y);
     let offset = WORLD_LOADING_TRAVEL_VIEWBOX_UNITS * travel;
-    let translation = [
-        direction_x / direction_length * offset,
-        direction_y / direction_length * offset,
-    ];
-    let translated: Vec<_> = piece
+    let translation = if direction_length > f32::EPSILON {
+        [
+            direction_x / direction_length * offset,
+            direction_y / direction_length * offset,
+        ]
+    } else {
+        [0.0, 0.0]
+    };
+    let transformed: Vec<_> = piece
         .vertices
         .iter()
         .map(|&index| {
             let point = WORLD_LOADING_VERTICES[index];
-            [point[0] + translation[0], point[1] + translation[1]]
+            [
+                centroid[0] + (point[0] - centroid[0]) * scale + translation[0],
+                centroid[1] + (point[1] - centroid[1]) * scale + translation[1],
+            ]
         })
         .collect();
-    let clipped = clip_convex_polygon(&translated, outline);
+    let clipped = clip_convex_polygon(&transformed, outline);
     debug_assert!(clipped
         .iter()
         .all(|&point| point_is_inside_convex_polygon(point, outline)));
@@ -602,16 +1014,26 @@ fn polygon_area(points: &[[f32; 2]]) -> f32 {
         * 0.5
 }
 
+fn to_screen_point(point: [f32; 2], map_rect: Rect) -> Pos2 {
+    pos2(
+        map_rect.left() + point[0] / WORLD_LOADING_VIEWBOX_WIDTH * map_rect.width(),
+        map_rect.top() + point[1] / WORLD_LOADING_VIEWBOX_HEIGHT * map_rect.height(),
+    )
+}
+
 fn to_screen_points(points: &[[f32; 2]], map_rect: Rect) -> Vec<Pos2> {
     points
         .iter()
-        .map(|point| {
-            pos2(
-                map_rect.left() + point[0] / WORLD_LOADING_VIEWBOX_WIDTH * map_rect.width(),
-                map_rect.top() + point[1] / WORLD_LOADING_VIEWBOX_HEIGHT * map_rect.height(),
-            )
-        })
+        .map(|&point| to_screen_point(point, map_rect))
         .collect()
+}
+
+fn lift_toward_white(rgb: [u8; 3], amount: f32) -> [u8; 3] {
+    let t = amount.clamp(0.0, 1.0);
+    let lift = |channel: u8| -> u8 {
+        (f32::from(channel) + (255.0 - f32::from(channel)) * t).round() as u8
+    };
+    [lift(rgb[0]), lift(rgb[1]), lift(rgb[2])]
 }
 
 fn format_elapsed(elapsed: Duration) -> String {
@@ -655,7 +1077,8 @@ mod tests {
             assert!(is_convex(piece.vertices));
             used_tones.insert(piece.tone);
         }
-        assert_eq!(used_tones.len(), WORLD_LOADING_PALETTE.tones.len());
+        assert_eq!(used_tones.len(), WORLD_LOADING_PALETTE_LIGHT.tones.len());
+        assert_eq!(used_tones.len(), WORLD_LOADING_PALETTE_DARK.tones.len());
 
         for (left, left_piece) in WORLD_LOADING_PIECES.iter().enumerate() {
             for (right, right_piece) in WORLD_LOADING_PIECES.iter().enumerate().skip(left + 1) {
@@ -671,7 +1094,7 @@ mod tests {
 
     #[test]
     fn canonical_equal_earth_outline_has_expected_projection_proportions() {
-        let outline = equal_earth_outline();
+        let outline = &projection_geometry().outline;
         let min_x = outline
             .iter()
             .map(|point| point[0])
@@ -700,12 +1123,25 @@ mod tests {
     }
 
     #[test]
+    fn graticule_samples_lie_inside_equal_earth_outline() {
+        let geometry = projection_geometry();
+        assert_eq!(geometry.parallels.len(), GRATICULE_PARALLELS_DEG.len());
+        assert_eq!(geometry.meridians.len(), GRATICULE_MERIDIANS_DEG.len());
+        for (_, line) in geometry.parallels.iter().chain(geometry.meridians.iter()) {
+            assert_eq!(line.len(), GRATICULE_SAMPLE_STEPS + 1);
+            assert!(line
+                .iter()
+                .all(|&point| point_is_inside_convex_polygon(point, &geometry.outline)));
+        }
+    }
+
+    #[test]
     fn resting_pieces_clip_to_exactly_one_projection_surface() {
-        let outline = equal_earth_outline();
+        let outline = &projection_geometry().outline;
         let pieces_area: f32 = (0..WORLD_LOADING_PIECES.len())
-            .map(|index| polygon_area(&clipped_piece_to_outline(index, 0.0, &outline)).abs())
+            .map(|index| polygon_area(&clipped_piece_to_outline(index, 0.0, 1.0, outline)).abs())
             .sum();
-        let outline_area = polygon_area(&outline).abs();
+        let outline_area = polygon_area(outline).abs();
         let accumulated_area_tolerance =
             outline_area * f32::EPSILON * WORLD_LOADING_PIECE_COUNT as f32;
 
@@ -715,11 +1151,12 @@ mod tests {
             pieces_area - outline_area
         );
         for index in 0..WORLD_LOADING_PIECES.len() {
-            let clipped = clipped_piece_to_outline(index, 1.0, &outline);
+            let clipped =
+                clipped_piece_to_outline(index, 1.0, 1.0 - WORLD_LOADING_SCALE_INSET, outline);
             assert!(!clipped.is_empty());
             assert!(clipped
                 .iter()
-                .all(|point| point_is_inside_convex_polygon(*point, &outline)));
+                .all(|point| point_is_inside_convex_polygon(*point, outline)));
         }
     }
 
@@ -730,27 +1167,41 @@ mod tests {
         assert!(entering[1].opacity > entering[2].opacity);
         assert!(entering[0].travel < entering[1].travel);
         assert!(entering[1].travel < entering[2].travel);
+        assert!(entering[0].scale > entering[1].scale);
+        assert!(entering[1].scale > entering[2].scale);
 
-        let exiting = loading_frame(1.35, false);
+        let holding = loading_frame(1.40, false);
+        for piece in holding {
+            assert_eq!(piece.opacity, 1.0);
+            assert_eq!(piece.travel, 0.0);
+            assert_eq!(piece.scale, 1.0);
+        }
+
+        let exiting = loading_frame(WORLD_LOADING_EXIT_START_SECONDS + 0.18, false);
         assert!((exiting[0].opacity - 0.5).abs() < EPSILON);
         assert!(exiting[1].opacity > exiting[0].opacity);
         assert!(exiting[2].opacity > exiting[1].opacity);
         assert!(exiting[2].opacity < 1.0);
-        assert_eq!(exiting[5].opacity, 1.0);
+        assert_eq!(exiting[8].opacity, 1.0);
         assert!(exiting[0].travel > exiting[1].travel);
         assert!(exiting[1].travel > exiting[2].travel);
-        assert_eq!(exiting[5].travel, 0.0);
+        assert_eq!(exiting[8].travel, 0.0);
+        assert_eq!(exiting[8].scale, 1.0);
     }
 
     #[test]
     fn choreography_loops_without_drift_and_reduced_motion_only_removes_travel() {
         let first = loading_frame(0.25, false);
-        assert_eq!(first, loading_frame(2.35, false));
+        assert_eq!(
+            first,
+            loading_frame(0.25 + WORLD_LOADING_CYCLE_SECONDS, false)
+        );
 
         let reduced = loading_frame(0.25, true);
         for (full, reduced) in first.into_iter().zip(reduced) {
             assert_eq!(full.opacity, reduced.opacity);
             assert_eq!(reduced.travel, 0.0);
+            assert_eq!(reduced.scale, 1.0);
         }
     }
 
@@ -762,33 +1213,42 @@ mod tests {
     }
 
     #[test]
-    fn loading_view_draws_all_pieces_and_semantic_status_text() {
-        let context = egui::Context::default();
-        let output = context.run(
-            egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(800.0, 600.0),
-                )),
-                ..Default::default()
-            },
-            |context| {
-                egui::CentralPanel::default().show(context, |ui| {
-                    show_world_loading(ui, Duration::from_millis(900), false, false);
-                });
-            },
-        );
+    fn loading_view_draws_all_pieces_and_semantic_status_text_in_light_and_dark() {
+        for dark_mode in [false, true] {
+            let context = egui::Context::default();
+            context.set_visuals(if dark_mode {
+                egui::Visuals::dark()
+            } else {
+                egui::Visuals::light()
+            });
+            let output = context.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(960.0, 640.0),
+                    )),
+                    ..Default::default()
+                },
+                |context| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(context, |ui| {
+                            show_world_loading(ui, Duration::from_millis(1_300), false, false);
+                        });
+                },
+            );
 
-        let mut texts = Vec::new();
-        let mut filled_paths = 0;
-        for shape in &output.shapes {
-            collect_rendered_content(&shape.shape, &mut texts, &mut filled_paths);
+            let mut texts = Vec::new();
+            let mut filled_paths = 0;
+            for shape in &output.shapes {
+                collect_rendered_content(&shape.shape, &mut texts, &mut filled_paths);
+            }
+            assert!(texts.iter().any(|text| text == ACTIVE_TITLE));
+            assert!(texts.iter().any(|text| text == EYEBROW));
+            assert!(texts.iter().any(|text| text.contains("00:01")));
+            assert!(texts.iter().any(|text| text == PROCESS_COPY));
+            assert!(filled_paths > WORLD_LOADING_PIECE_COUNT);
         }
-        assert!(texts.iter().any(|text| text == ACTIVE_TITLE));
-        assert!(texts.iter().any(|text| text == EYEBROW));
-        assert!(texts.iter().any(|text| text.contains("00:00")));
-        assert!(texts.iter().any(|text| text == PROCESS_COPY));
-        assert!(filled_paths > WORLD_LOADING_PIECE_COUNT);
     }
 
     fn is_convex(indices: &[usize]) -> bool {
