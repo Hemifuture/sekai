@@ -304,6 +304,8 @@ pub enum FieldPaletteHint {
     LandOcean,
     /// Ricklefs potential vegetation categories, ordered by their chart regions.
     Biome,
+    /// Peel et al. (2007) Köppen–Geiger climate classification colors.
+    Koppen,
     /// A two-state palette.
     Boolean,
     /// A vector-oriented display.
@@ -561,7 +563,7 @@ fn validate_schema(schema: &FieldSchema) -> Result<(), FieldSchemaError> {
             FieldPaletteHint::Categorical
         ) | (
             FieldValueType::CategoryU32,
-            FieldPaletteHint::LandOcean | FieldPaletteHint::Biome
+            FieldPaletteHint::LandOcean | FieldPaletteHint::Biome | FieldPaletteHint::Koppen
         ) | (FieldValueType::Boolean, FieldPaletteHint::Boolean)
             | (FieldValueType::Vector2F32, FieldPaletteHint::Vector)
     );

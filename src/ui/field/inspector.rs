@@ -132,6 +132,7 @@ fn palette_for_hint(hint: FieldPaletteHint) -> PaletteId {
         FieldPaletteHint::Categorical => PaletteId::Categorical,
         FieldPaletteHint::LandOcean => PaletteId::LandOcean,
         FieldPaletteHint::Biome => PaletteId::Biome,
+        FieldPaletteHint::Koppen => PaletteId::Koppen,
         FieldPaletteHint::Sequential | FieldPaletteHint::Boolean => PaletteId::Sequential,
     }
 }

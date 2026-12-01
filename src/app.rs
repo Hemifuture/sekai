@@ -63,10 +63,10 @@ use crate::{
         },
         spherical::{
             apply_spherical_canvas_action, derived_pick_rows, interact_spherical_canvas,
-            paint_spherical_canvas_legend, queue_spherical_canvas_callback,
-            show_spherical_controls, show_spherical_derived_pick, show_spherical_inspector,
-            SphericalCanvasAction, SphericalCanvasState, SphericalDerivedPick,
-            SphericalInspectorCache,
+            paint_spherical_canvas_legend, paint_spherical_graticule,
+            queue_spherical_canvas_callback, show_spherical_controls, show_spherical_derived_pick,
+            show_spherical_inspector, SphericalCanvasAction, SphericalCanvasState,
+            SphericalDerivedPick, SphericalInspectorCache,
         },
     },
     view::{DisplayRevisionClock, VectorGlyphLod},
@@ -2646,6 +2646,7 @@ impl TemplateApp {
                         &self.spherical_canvas_state,
                         rect,
                     );
+                    paint_spherical_graticule(ui, &self.spherical_canvas_state, rect);
                     paint_spherical_canvas_legend(
                         ui,
                         presentation,

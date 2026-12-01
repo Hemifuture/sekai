@@ -1056,7 +1056,7 @@ mod tests {
         assert_eq!(layers.overlay_kind(), Some(PreparedOverlayKind::CellVector));
         assert_eq!(
             layers.overlay_palette().unwrap(),
-            built_in_palette(PaletteId::Sequential)
+            built_in_palette(PaletteId::VectorFlow)
         );
 
         state.select_overlay(Some(boundary_kind_field_id()));

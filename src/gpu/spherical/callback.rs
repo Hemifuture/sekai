@@ -18,6 +18,8 @@ pub struct SphericalPaintCallback {
     canvas_size: [f64; 2],
     vector_animation: VectorAnimationUniform,
     layer_visibility: SphericalLayerVisibility,
+    coastlines_visible: bool,
+    rivers_visible: Option<bool>,
     prepared_generation: AtomicU64,
 }
 
@@ -40,6 +42,8 @@ impl SphericalPaintCallback {
             canvas_size,
             vector_animation: VectorAnimationUniform::default(),
             layer_visibility: SphericalLayerVisibility::default(),
+            coastlines_visible: true,
+            rivers_visible: None,
             prepared_generation: AtomicU64::new(0),
         }
     }
@@ -53,6 +57,18 @@ impl SphericalPaintCallback {
     /// Replaces the independently persisted fill/overlay visibility captured for this paint.
     pub fn with_layer_visibility(mut self, visibility: SphericalLayerVisibility) -> Self {
         self.layer_visibility = visibility;
+        self
+    }
+
+    /// Toggles crisp coastline overlay over non-amplified scalar/climate fills.
+    pub fn with_coastlines_visible(mut self, visible: bool) -> Self {
+        self.coastlines_visible = visible;
+        self
+    }
+
+    /// Overrides river polyline visibility across both terrain and climate views.
+    pub fn with_rivers_visible(mut self, visible: bool) -> Self {
+        self.rivers_visible = Some(visible);
         self
     }
 }
@@ -99,6 +115,11 @@ impl egui_wgpu::CallbackTrait for SphericalPaintCallback {
                 )
             }
         };
+        renderer.set_auxiliary_visibility(
+            self.coastlines_visible,
+            self.rivers_visible
+                .unwrap_or(self.layer_visibility.amplified),
+        );
         let result = uniform.and_then(|uniform| renderer.prepare_frame(queue, self.mode, &uniform));
         match result {
             Ok(generation) => self

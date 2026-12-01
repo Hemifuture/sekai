@@ -946,6 +946,66 @@ pub fn circulation_sea_surface_height_anomaly_m_field_id() -> FieldId {
     field_id("circulation_sea_surface_height_anomaly_m")
 }
 
+/// Returns the stable Peel et al. (2007) Köppen–Geiger climate classification field ID.
+pub fn circulation_koppen_climate_field_id() -> FieldId {
+    field_id("circulation_koppen_climate")
+}
+
+/// Returns the stable annual-mean relative humidity (%) field ID.
+pub fn circulation_mean_relative_humidity_pct_field_id() -> FieldId {
+    field_id("circulation_mean_relative_humidity_pct")
+}
+
+/// Returns the stable annual moisture balance (`P - E`, mm/yr) field ID.
+pub fn circulation_water_balance_mm_field_id() -> FieldId {
+    field_id("circulation_water_balance_mm")
+}
+
+/// Returns the stable UNEP aridity/wetness index (`P / PET`) field ID.
+pub fn circulation_aridity_index_field_id() -> FieldId {
+    field_id("circulation_aridity_index")
+}
+
+/// Returns the stable Budyko–Fu local land runoff depth (mm/yr) field ID.
+pub fn circulation_budyko_runoff_mm_field_id() -> FieldId {
+    field_id("circulation_budyko_runoff_mm")
+}
+
+/// Returns the stable January lower-atmosphere geopotential/pressure height anomaly (m) field ID.
+pub fn circulation_january_pressure_height_m_field_id() -> FieldId {
+    field_id("circulation_january_pressure_height_m")
+}
+
+/// Returns the stable July lower-atmosphere geopotential/pressure height anomaly (m) field ID.
+pub fn circulation_july_pressure_height_m_field_id() -> FieldId {
+    field_id("circulation_july_pressure_height_m")
+}
+
+/// Returns the stable storm-track baroclinic activity (peak winter Eady growth rate, /day) field ID.
+pub fn circulation_eady_storm_activity_per_day_field_id() -> FieldId {
+    field_id("circulation_eady_storm_activity_per_day")
+}
+
+/// Returns the stable annual-mean upper-level steering wind / jet stream vector field ID.
+pub fn circulation_upper_wind_m_s_field_id() -> FieldId {
+    field_id("circulation_upper_wind_m_s")
+}
+
+/// Returns the stable January surface ocean current vector field ID.
+pub fn circulation_january_ocean_current_m_s_field_id() -> FieldId {
+    field_id("circulation_january_ocean_current_m_s")
+}
+
+/// Returns the stable July surface ocean current vector field ID.
+pub fn circulation_july_ocean_current_m_s_field_id() -> FieldId {
+    field_id("circulation_july_ocean_current_m_s")
+}
+
+/// Returns the stable surface terrain slope (°) field ID.
+pub fn surface_terrain_slope_deg_field_id() -> FieldId {
+    field_id("surface_terrain_slope_deg")
+}
+
 /// Builds the V1 formation-product field registry with sphere-area-safe limits.
 ///
 /// The registry covers the P2v5→P5 product surface: evolved crust identity,
@@ -1512,6 +1572,96 @@ fn current_surface_schemas() -> Result<Vec<FieldSchema>, FieldSchemaError> {
             circulation_surface_ocean_current_m_s_field_id(),
             custom_unit("meter-per-second", "m/s"),
             vec![land_ocean.clone()],
+        )?,
+        vector_schema(
+            circulation_january_ocean_current_m_s_field_id(),
+            custom_unit("meter-per-second", "m/s"),
+            vec![land_ocean.clone()],
+        )?,
+        vector_schema(
+            circulation_july_ocean_current_m_s_field_id(),
+            custom_unit("meter-per-second", "m/s"),
+            vec![land_ocean.clone()],
+        )?,
+        vector_schema(
+            circulation_upper_wind_m_s_field_id(),
+            custom_unit("meter-per-second", "m/s"),
+            Vec::new(),
+        )?,
+        category_schema_with_palette(
+            circulation_koppen_climate_field_id(),
+            FieldDomain::Cells,
+            super::biome::koppen_category_labels(),
+            vec![land_ocean.clone(), annual_precipitation.clone()],
+            FieldPaletteHint::Koppen,
+        )?,
+        scalar_schema(
+            circulation_mean_relative_humidity_pct_field_id(),
+            FieldDomain::Cells,
+            custom_unit("percent", "%"),
+            0.0,
+            100.0,
+            FieldPaletteHint::Precipitation,
+            0,
+            Vec::new(),
+        )?,
+        unbounded_scalar_schema(
+            circulation_water_balance_mm_field_id(),
+            FieldDomain::Cells,
+            custom_unit("millimeter-per-year", "mm/year"),
+            FieldPaletteHint::Anomaly,
+            0,
+            Vec::new(),
+        )?,
+        unbounded_scalar_schema(
+            circulation_aridity_index_field_id(),
+            FieldDomain::Cells,
+            FieldUnit::Unitless,
+            FieldPaletteHint::Precipitation,
+            2,
+            Vec::new(),
+        )?,
+        unbounded_scalar_schema(
+            circulation_budyko_runoff_mm_field_id(),
+            FieldDomain::Cells,
+            custom_unit("millimeter-per-year", "mm/year"),
+            FieldPaletteHint::Precipitation,
+            0,
+            vec![land_ocean.clone()],
+        )?,
+        unbounded_scalar_schema(
+            circulation_january_pressure_height_m_field_id(),
+            FieldDomain::Cells,
+            custom_unit("meter", "m"),
+            FieldPaletteHint::Anomaly,
+            0,
+            Vec::new(),
+        )?,
+        unbounded_scalar_schema(
+            circulation_july_pressure_height_m_field_id(),
+            FieldDomain::Cells,
+            custom_unit("meter", "m"),
+            FieldPaletteHint::Anomaly,
+            0,
+            Vec::new(),
+        )?,
+        unbounded_scalar_schema(
+            circulation_eady_storm_activity_per_day_field_id(),
+            FieldDomain::Cells,
+            custom_unit("per-day", "/day"),
+            FieldPaletteHint::Sequential,
+            2,
+            Vec::new(),
+        )?,
+        scalar_schema(
+            surface_terrain_slope_deg_field_id(),
+            FieldDomain::Cells,
+            custom_unit("degree", "°"),
+            0.0,
+            90.0,
+            FieldPaletteHint::Sequential,
+            2,
+            vec![surface_elevation.clone()],
         )?,
         scalar_schema(
             surface_albedo,

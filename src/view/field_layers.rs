@@ -2065,6 +2065,7 @@ fn fill_palette_for(
         FieldPaletteHint::Categorical => PaletteId::Categorical,
         FieldPaletteHint::LandOcean => PaletteId::LandOcean,
         FieldPaletteHint::Biome => PaletteId::Biome,
+        FieldPaletteHint::Koppen => PaletteId::Koppen,
         FieldPaletteHint::Boolean => {
             return Err(DisplayPrepareError::UnsupportedSphericalChannel {
                 field: field.schema().id.clone(),
@@ -2086,6 +2087,7 @@ fn overlay_palette_for(field: &FieldView<'_>) -> Result<PaletteId, DisplayPrepar
         FieldPaletteHint::Categorical => Ok(PaletteId::Categorical),
         FieldPaletteHint::LandOcean => Ok(PaletteId::LandOcean),
         FieldPaletteHint::Biome => Ok(PaletteId::Biome),
+        FieldPaletteHint::Koppen => Ok(PaletteId::Koppen),
         FieldPaletteHint::Boolean => Err(DisplayPrepareError::UnsupportedSphericalChannel {
             field: field.schema().id.clone(),
         }),
@@ -2198,6 +2200,7 @@ fn palette_matches_hint(palette: PaletteId, hint: FieldPaletteHint) -> bool {
             | (PaletteId::Categorical, FieldPaletteHint::Categorical)
             | (PaletteId::LandOcean, FieldPaletteHint::LandOcean)
             | (PaletteId::Biome, FieldPaletteHint::Biome)
+            | (PaletteId::Koppen, FieldPaletteHint::Koppen)
     )
 }
 

@@ -65,6 +65,12 @@ pub enum SphericalCanvasAction {
     SetOverlayVisible(bool),
     /// Shows or hides diagnostics.
     SetDiagnosticsEnabled(bool),
+    /// Shows or hides the latitude/longitude graticule (equator, tropics, polar circles).
+    SetGraticuleVisible(bool),
+    /// Shows or hides the crisp coastline overlay on climate/data views.
+    SetCoastlinesVisible(bool),
+    /// Shows or hides river polylines across terrain and climate views.
+    SetRiversVisible(bool),
     /// Selects one authoritative surface entity.
     SelectEntity(Option<SelectedSurfaceEntity>),
     /// Records the picked direction behind the selection, so the inspector
@@ -167,6 +173,9 @@ pub struct SphericalCanvasState {
     field_state: SphericalFieldDisplayState,
     vector_animation: VectorAnimationUniform,
     picked_direction: Option<UnitVector3>,
+    show_graticule: bool,
+    show_coastlines: bool,
+    show_rivers: bool,
 }
 
 impl Default for SphericalCanvasState {
@@ -180,6 +189,9 @@ impl Default for SphericalCanvasState {
             field_state: SphericalFieldDisplayState::default(),
             vector_animation: VectorAnimationUniform::default(),
             picked_direction: None,
+            show_graticule: true,
+            show_coastlines: true,
+            show_rivers: true,
         }
     }
 }
@@ -290,6 +302,18 @@ impl SphericalCanvasState {
             SphericalCanvasAction::SetDiagnosticsEnabled(enabled) => {
                 self.field_state.set_diagnostics_enabled(enabled);
                 Ok(SphericalCanvasInvalidation::FIELD_LAYERS)
+            }
+            SphericalCanvasAction::SetGraticuleVisible(visible) => {
+                self.show_graticule = visible;
+                Ok(SphericalCanvasInvalidation::NONE)
+            }
+            SphericalCanvasAction::SetCoastlinesVisible(visible) => {
+                self.show_coastlines = visible;
+                Ok(SphericalCanvasInvalidation::ACTIVE_PRESENTER_UNIFORM)
+            }
+            SphericalCanvasAction::SetRiversVisible(visible) => {
+                self.show_rivers = visible;
+                Ok(SphericalCanvasInvalidation::ACTIVE_PRESENTER_UNIFORM)
             }
             SphericalCanvasAction::SelectEntity(entity) => {
                 let previous = self.field_state.selected_entity();
@@ -659,6 +683,9 @@ impl SphericalCanvasStateWire {
             field_state: self.field_state.try_into_state()?,
             vector_animation: VectorAnimationUniform::new(self.vector_phase),
             picked_direction: None,
+            show_graticule: true,
+            show_coastlines: true,
+            show_rivers: true,
         })
     }
 }
@@ -942,6 +969,9 @@ impl SphericalCanvasPreferencesWire {
             field_state,
             vector_animation: VectorAnimationUniform::default(),
             picked_direction: None,
+            show_graticule: true,
+            show_coastlines: true,
+            show_rivers: true,
         })
     }
 }
@@ -1321,7 +1351,9 @@ pub fn queue_spherical_canvas_callback(
         [f64::from(rect.width()), f64::from(rect.height())],
     )
     .with_vector_animation(state.vector_animation())
-    .with_layer_visibility(state.field_state().layer_visibility());
+    .with_layer_visibility(state.field_state().layer_visibility())
+    .with_coastlines_visible(state.show_coastlines)
+    .with_rivers_visible(state.show_rivers);
     ui.painter()
         .add(eframe::egui_wgpu::Callback::new_paint_callback(
             rect, callback,
@@ -1351,6 +1383,9 @@ fn show_quick_overlay_bar(
     };
     let has = |id: &FieldId| catalog.get(id).and_then(|e| e.view()).is_some();
     let elev_id = surface_elevation_m_field_id();
+    let slope_id = surface_terrain_slope_deg_field_id();
+    let water_id = surface_water_kind_field_id();
+    let koppen_id = circulation_koppen_climate_field_id();
     let biome_id = potential_biome_field_id();
     let temp_mean = circulation_mean_air_temperature_c_field_id();
     let temp_jan = circulation_january_air_temperature_c_field_id();
@@ -1360,25 +1395,41 @@ fn show_quick_overlay_bar(
     let rain_jan = circulation_january_precipitation_mm_field_id();
     let rain_jul = circulation_july_precipitation_mm_field_id();
     let rain_oro = circulation_annual_orographic_precipitation_mm_field_id();
+    let aridity_id = circulation_aridity_index_field_id();
+    let rh_id = circulation_mean_relative_humidity_pct_field_id();
+    let wb_id = circulation_water_balance_mm_field_id();
+    let runoff_id = circulation_budyko_runoff_mm_field_id();
     let monsoon_id = circulation_monsoon_reversal_m_s_field_id();
+    let pres_jan = circulation_january_pressure_height_m_field_id();
+    let pres_jul = circulation_july_pressure_height_m_field_id();
+    let eady_id = circulation_eady_storm_activity_per_day_field_id();
     let wind_jul = circulation_july_wind_m_s_field_id();
     let sst_anom = circulation_sst_zonal_anomaly_c_field_id();
     let ssh_anom = circulation_sea_surface_height_anomaly_m_field_id();
     let ocean_curr = circulation_surface_ocean_current_m_s_field_id();
+    let albedo_id = circulation_surface_albedo_field_id();
+    let asr_id = circulation_mean_absorbed_shortwave_w_m2_field_id();
+    let olr_id = circulation_mean_outgoing_longwave_w_m2_field_id();
 
     let cur_fill = state.field_state().fill_field();
+    let is_terrain =
+        matches!(cur_fill, Some(f) if *f == elev_id || *f == slope_id || *f == water_id);
     let is_temp = matches!(cur_fill, Some(f) if *f == temp_mean || *f == temp_jan || *f == temp_jul || *f == temp_amp);
-    let is_rain = matches!(cur_fill, Some(f) if *f == rain_ann || *f == rain_jan || *f == rain_jul || *f == rain_oro);
-    let is_monsoon = cur_fill == Some(&monsoon_id);
+    let is_rain = matches!(cur_fill, Some(f) if *f == rain_ann || *f == rain_jan || *f == rain_jul || *f == rain_oro || *f == aridity_id || *f == rh_id || *f == wb_id || *f == runoff_id);
+    let is_wind = matches!(cur_fill, Some(f) if *f == monsoon_id || *f == pres_jan || *f == pres_jul || *f == eady_id);
     let is_ocean = matches!(cur_fill, Some(f) if *f == sst_anom || *f == ssh_anom);
+    let is_rad = matches!(cur_fill, Some(f) if *f == albedo_id || *f == asr_id || *f == olr_id);
 
     ui.separator();
-    if has(&elev_id)
+    if has(&elev_id) && ui.selectable_label(is_terrain, "高程地形").clicked() && !is_terrain {
+        push_quick_view(actions, elev_id, None);
+    }
+    if has(&koppen_id)
         && ui
-            .selectable_label(cur_fill == Some(&elev_id), "高程地形")
+            .selectable_label(cur_fill == Some(&koppen_id), "柯本气候")
             .clicked()
     {
-        push_quick_view(actions, elev_id, None);
+        push_quick_view(actions, koppen_id, None);
     }
     if has(&biome_id)
         && ui
@@ -1390,13 +1441,13 @@ fn show_quick_overlay_bar(
     if has(&temp_mean) && ui.selectable_label(is_temp, "气温").clicked() && !is_temp {
         push_quick_view(actions, temp_mean, None);
     }
-    if has(&rain_ann) && ui.selectable_label(is_rain, "降水").clicked() && !is_rain {
+    if has(&rain_ann) && ui.selectable_label(is_rain, "降水与水文").clicked() && !is_rain {
         push_quick_view(actions, rain_ann, None);
     }
     if has(&monsoon_id)
         && has(&wind_jul)
-        && ui.selectable_label(is_monsoon, "季风与风场").clicked()
-        && !is_monsoon
+        && ui.selectable_label(is_wind, "气压与风场").clicked()
+        && !is_wind
     {
         push_quick_view(actions, monsoon_id, Some(wind_jul));
     }
@@ -1406,6 +1457,23 @@ fn show_quick_overlay_bar(
         && !is_ocean
     {
         push_quick_view(actions, sst_anom, Some(ocean_curr));
+    }
+    if has(&albedo_id) && ui.selectable_label(is_rad, "冰雪与辐射").clicked() && !is_rad {
+        push_quick_view(actions, albedo_id, None);
+    }
+
+    ui.separator();
+    let mut coast = state.show_coastlines;
+    if ui.checkbox(&mut coast, "海岸线").changed() {
+        actions.push(SphericalCanvasAction::SetCoastlinesVisible(coast));
+    }
+    let mut rivers = state.show_rivers;
+    if ui.checkbox(&mut rivers, "河流").changed() {
+        actions.push(SphericalCanvasAction::SetRiversVisible(rivers));
+    }
+    let mut grat = state.show_graticule;
+    if ui.checkbox(&mut grat, "经纬网").changed() {
+        actions.push(SphericalCanvasAction::SetGraticuleVisible(grat));
     }
 }
 
@@ -1423,6 +1491,9 @@ fn show_quick_submode_bar(
     let cur_fill = state.field_state().fill_field();
     let cur_overlay = state.field_state().overlay_field();
 
+    let elev_id = surface_elevation_m_field_id();
+    let slope_id = surface_terrain_slope_deg_field_id();
+    let water_id = surface_water_kind_field_id();
     let temp_mean = circulation_mean_air_temperature_c_field_id();
     let temp_jan = circulation_january_air_temperature_c_field_id();
     let temp_jul = circulation_july_air_temperature_c_field_id();
@@ -1431,25 +1502,56 @@ fn show_quick_submode_bar(
     let rain_jan = circulation_january_precipitation_mm_field_id();
     let rain_jul = circulation_july_precipitation_mm_field_id();
     let rain_oro = circulation_annual_orographic_precipitation_mm_field_id();
+    let aridity_id = circulation_aridity_index_field_id();
+    let rh_id = circulation_mean_relative_humidity_pct_field_id();
+    let wb_id = circulation_water_balance_mm_field_id();
+    let runoff_id = circulation_budyko_runoff_mm_field_id();
     let monsoon_id = circulation_monsoon_reversal_m_s_field_id();
+    let pres_jan = circulation_january_pressure_height_m_field_id();
+    let pres_jul = circulation_july_pressure_height_m_field_id();
+    let eady_id = circulation_eady_storm_activity_per_day_field_id();
     let wind_ann = circulation_prevailing_wind_m_s_field_id();
     let wind_jan = circulation_january_wind_m_s_field_id();
     let wind_jul = circulation_july_wind_m_s_field_id();
+    let wind_upper = circulation_upper_wind_m_s_field_id();
     let sst_anom = circulation_sst_zonal_anomaly_c_field_id();
     let ssh_anom = circulation_sea_surface_height_anomaly_m_field_id();
     let ocean_curr = circulation_surface_ocean_current_m_s_field_id();
+    let ocean_jan = circulation_january_ocean_current_m_s_field_id();
+    let ocean_jul = circulation_july_ocean_current_m_s_field_id();
+    let albedo_id = circulation_surface_albedo_field_id();
+    let asr_id = circulation_mean_absorbed_shortwave_w_m2_field_id();
+    let olr_id = circulation_mean_outgoing_longwave_w_m2_field_id();
 
+    let is_terrain =
+        matches!(cur_fill, Some(f) if *f == elev_id || *f == slope_id || *f == water_id);
     let is_temp = matches!(cur_fill, Some(f) if *f == temp_mean || *f == temp_jan || *f == temp_jul || *f == temp_amp);
-    let is_rain = matches!(cur_fill, Some(f) if *f == rain_ann || *f == rain_jan || *f == rain_jul || *f == rain_oro);
-    let is_monsoon = cur_fill == Some(&monsoon_id);
+    let is_rain = matches!(cur_fill, Some(f) if *f == rain_ann || *f == rain_jan || *f == rain_jul || *f == rain_oro || *f == aridity_id || *f == rh_id || *f == wb_id || *f == runoff_id);
+    let is_wind = matches!(cur_fill, Some(f) if *f == monsoon_id || *f == pres_jan || *f == pres_jul || *f == eady_id);
     let is_ocean = matches!(cur_fill, Some(f) if *f == sst_anom || *f == ssh_anom);
+    let is_rad = matches!(cur_fill, Some(f) if *f == albedo_id || *f == asr_id || *f == olr_id);
 
-    if !(is_temp || is_rain || is_monsoon || is_ocean) {
+    if !(is_terrain || is_temp || is_rain || is_wind || is_ocean || is_rad) {
         return;
     }
     ui.horizontal_wrapped(|ui| {
-        if is_temp {
-            ui.weak("气温视图:");
+        if is_terrain {
+            ui.weak("地形:");
+            for (field, label) in [
+                (&elev_id, "地表高程"),
+                (&slope_id, "地形坡度"),
+                (&water_id, "海陆湖泊"),
+            ] {
+                if has(field)
+                    && ui
+                        .selectable_label(cur_fill == Some(field), label)
+                        .clicked()
+                {
+                    actions.push(SphericalCanvasAction::SelectFill(field.clone()));
+                }
+            }
+        } else if is_temp {
+            ui.weak("气温:");
             for (field, label) in [
                 (&temp_mean, "年均"),
                 (&temp_jan, "1月（北冬）"),
@@ -1498,12 +1600,16 @@ fn show_quick_submode_bar(
                 }
             }
         } else if is_rain {
-            ui.weak("降水视图:");
+            ui.weak("水文:");
             for (field, label) in [
-                (&rain_ann, "年总"),
-                (&rain_jan, "1月（北冬）"),
-                (&rain_jul, "7月（北夏）"),
-                (&rain_oro, "年地形雨"),
+                (&rain_ann, "年总降水"),
+                (&rain_jan, "1月"),
+                (&rain_jul, "7月"),
+                (&rain_oro, "地形雨"),
+                (&aridity_id, "干燥度 P/PET"),
+                (&rh_id, "相对湿度"),
+                (&wb_id, "水分平衡 P−E"),
+                (&runoff_id, "陆地产流"),
             ] {
                 if has(field)
                     && ui
@@ -1546,16 +1652,48 @@ fn show_quick_submode_bar(
                     actions.push(SphericalCanvasAction::SetOverlayVisible(true));
                 }
             }
-        } else if is_monsoon {
-            ui.weak("风矢季节:");
+        } else if is_wind {
+            ui.weak("底色:");
             for (field, label) in [
-                (&wind_ann, "年均盛行风"),
-                (&wind_jan, "1月（北冬）"),
-                (&wind_jul, "7月（北夏）"),
+                (&monsoon_id, "季风反转"),
+                (&pres_jan, "1月气压（北冬）"),
+                (&pres_jul, "7月气压（北夏）"),
+                (&eady_id, "风暴轴 Eady"),
             ] {
                 if has(field)
                     && ui
-                        .selectable_label(cur_overlay == Some(field), label)
+                        .selectable_label(cur_fill == Some(field), label)
+                        .clicked()
+                {
+                    actions.push(SphericalCanvasAction::SelectFill(field.clone()));
+                    if *field == pres_jan && has(&wind_jan) {
+                        actions.push(SphericalCanvasAction::SelectOverlay(Some(wind_jan.clone())));
+                        actions.push(SphericalCanvasAction::SetOverlayVisible(true));
+                    } else if *field == pres_jul && has(&wind_jul) {
+                        actions.push(SphericalCanvasAction::SelectOverlay(Some(wind_jul.clone())));
+                        actions.push(SphericalCanvasAction::SetOverlayVisible(true));
+                    } else if *field == eady_id && has(&wind_upper) {
+                        actions.push(SphericalCanvasAction::SelectOverlay(Some(
+                            wind_upper.clone(),
+                        )));
+                        actions.push(SphericalCanvasAction::SetOverlayVisible(true));
+                    }
+                }
+            }
+            ui.separator();
+            ui.weak("风矢:");
+            for (field, label) in [
+                (&wind_ann, "年均风"),
+                (&wind_jan, "1月风"),
+                (&wind_jul, "7月风"),
+                (&wind_upper, "高空急流"),
+            ] {
+                if has(field)
+                    && ui
+                        .selectable_label(
+                            cur_overlay == Some(field) && state.field_state().overlay_visible(),
+                            label,
+                        )
                         .clicked()
                 {
                     actions.push(SphericalCanvasAction::SelectOverlay(Some(field.clone())));
@@ -1565,8 +1703,8 @@ fn show_quick_submode_bar(
         } else if is_ocean {
             ui.weak("海洋底色:");
             for (field, label) in [
-                (&sst_anom, "暖／寒流（海温纬向异常）"),
-                (&ssh_anom, "海面高度异常（SSH）"),
+                (&sst_anom, "暖／寒流（海温异常）"),
+                (&ssh_anom, "海面高度（SSH）"),
             ] {
                 if has(field)
                     && ui
@@ -1577,19 +1715,175 @@ fn show_quick_submode_bar(
                 }
             }
             ui.separator();
-            let curr_on = cur_overlay == Some(&ocean_curr) && state.field_state().overlay_visible();
-            if has(&ocean_curr) && ui.selectable_label(curr_on, "洋流箭头").clicked() {
-                if curr_on {
-                    actions.push(SphericalCanvasAction::SetOverlayVisible(false));
-                } else {
-                    actions.push(SphericalCanvasAction::SelectOverlay(Some(
-                        ocean_curr.clone(),
-                    )));
+            ui.weak("洋流箭头:");
+            for (field, label) in [
+                (&ocean_curr, "年均流"),
+                (&ocean_jan, "1月流"),
+                (&ocean_jul, "7月流"),
+            ] {
+                if has(field)
+                    && ui
+                        .selectable_label(
+                            cur_overlay == Some(field) && state.field_state().overlay_visible(),
+                            label,
+                        )
+                        .clicked()
+                {
+                    actions.push(SphericalCanvasAction::SelectOverlay(Some(field.clone())));
                     actions.push(SphericalCanvasAction::SetOverlayVisible(true));
+                }
+            }
+        } else if is_rad {
+            ui.weak("辐射与冰雪:");
+            for (field, label) in [
+                (&albedo_id, "表面反照率（冰雪）"),
+                (&asr_id, "吸收短波 ASR"),
+                (&olr_id, "出射长波 OLR"),
+            ] {
+                if has(field)
+                    && ui
+                        .selectable_label(cur_fill == Some(field), label)
+                        .clicked()
+                {
+                    actions.push(SphericalCanvasAction::SelectFill(field.clone()));
                 }
             }
         }
     });
+}
+
+/// Paints a subtle geographic graticule (30° grid, equator, tropics ±23.5°,
+/// and polar circles ±66.5°) over both 2D map projections and the 3D globe.
+pub fn paint_spherical_graticule(ui: &egui::Ui, state: &SphericalCanvasState, rect: egui::Rect) {
+    if !state.show_graticule || rect.width() < 200.0 || rect.height() < 120.0 {
+        return;
+    }
+    let painter = ui.painter_at(rect);
+    let canvas_size = [f64::from(rect.width()), f64::from(rect.height())];
+    let to_pos = |p: [f64; 2]| rect.min + egui::vec2(p[0] as f32, p[1] as f32);
+
+    let grid_stroke = egui::Stroke::new(
+        0.8_f32,
+        egui::Color32::from_rgba_unmultiplied(235, 245, 255, 55),
+    );
+    let eq_stroke = egui::Stroke::new(
+        1.2_f32,
+        egui::Color32::from_rgba_unmultiplied(255, 244, 195, 130),
+    );
+    let tropic_stroke = egui::Stroke::new(
+        0.9_f32,
+        egui::Color32::from_rgba_unmultiplied(255, 218, 135, 90),
+    );
+    let polar_stroke = egui::Stroke::new(
+        0.9_f32,
+        egui::Color32::from_rgba_unmultiplied(165, 224, 255, 95),
+    );
+
+    let map_transform = match state.view_mode() {
+        SphericalViewMode::Map => crate::view::MapScreenTransform::new(
+            state.projection(),
+            state.map_camera(),
+            canvas_size,
+        ),
+        SphericalViewMode::Globe => None,
+    };
+    let jump_limit = f64::from(rect.width()) * 0.42;
+
+    let draw_arc = |a: [f64; 3], b: [f64; 3], stroke: egui::Stroke| match state.view_mode() {
+        SphericalViewMode::Map => {
+            let Some(transform) = map_transform else {
+                return;
+            };
+            let (Some(pa), Some(pb)) = (
+                crate::view::project_unit_direction(state.projection(), a),
+                crate::view::project_unit_direction(state.projection(), b),
+            ) else {
+                return;
+            };
+            let sa = transform.to_screen(crate::view::ProjectionPoint::new(pa[0], pa[1]));
+            let sb = transform.to_screen(crate::view::ProjectionPoint::new(pb[0], pb[1]));
+            if (sa[0] - sb[0]).abs() <= jump_limit {
+                painter.line_segment([to_pos(sa), to_pos(sb)], stroke);
+            }
+        }
+        SphericalViewMode::Globe => {
+            if let Some([sa, sb]) = state.globe_camera().project_visible_segment_to_screen(
+                a.map(|v| v as f32),
+                b.map(|v| v as f32),
+                canvas_size,
+            ) {
+                painter.line_segment([to_pos(sa), to_pos(sb)], stroke);
+            }
+        }
+    };
+
+    let unit_from_lat_lon = |lat_deg: f64, lon_deg: f64| -> [f64; 3] {
+        let (slat, clat) = lat_deg.to_radians().sin_cos();
+        let (slon, clon) = lon_deg.to_radians().sin_cos();
+        [clat * clon, clat * slon, slat]
+    };
+
+    // Parallels: standard 30° grid + equator + tropics + polar circles.
+    let parallels: [(f64, egui::Stroke, Option<&str>, bool); 9] = [
+        (0.0, eq_stroke, Some("0° 赤道"), false),
+        (23.5, tropic_stroke, Some("23.5°N"), true),
+        (-23.5, tropic_stroke, Some("23.5°S"), true),
+        (30.0, grid_stroke, Some("30°N"), false),
+        (-30.0, grid_stroke, Some("30°S"), false),
+        (60.0, grid_stroke, Some("60°N"), false),
+        (-60.0, grid_stroke, Some("60°S"), false),
+        (66.5, polar_stroke, Some("66.5°N"), true),
+        (-66.5, polar_stroke, Some("66.5°S"), true),
+    ];
+    let lon_steps = 72usize;
+    for (lat_deg, stroke, label, dashed) in parallels {
+        for step in 0..lon_steps {
+            if dashed && step % 2 == 1 {
+                continue;
+            }
+            let lon0 = -180.0 + 360.0 * (step as f64) / (lon_steps as f64);
+            let lon1 = -180.0 + 360.0 * ((step + 1) as f64) / (lon_steps as f64);
+            draw_arc(
+                unit_from_lat_lon(lat_deg, lon0),
+                unit_from_lat_lon(lat_deg, lon1),
+                stroke,
+            );
+        }
+        if let (Some(text), Some(transform)) = (label, map_transform) {
+            let edge_lon = state.projection().central_meridian().to_degrees() - 178.0;
+            if let Some(p) = crate::view::project_unit_direction(
+                state.projection(),
+                unit_from_lat_lon(lat_deg, edge_lon),
+            ) {
+                let s = transform.to_screen(crate::view::ProjectionPoint::new(p[0], p[1]));
+                let pos = to_pos(s) + egui::vec2(4.0, -2.0);
+                if rect.contains(pos) {
+                    painter.text(
+                        pos,
+                        egui::Align2::LEFT_BOTTOM,
+                        text,
+                        egui::FontId::proportional(10.0),
+                        stroke.color,
+                    );
+                }
+            }
+        }
+    }
+
+    // 30° meridians.
+    let lat_steps = 36usize;
+    for meridian in (-150..=180).step_by(30) {
+        let lon = meridian as f64;
+        for step in 0..lat_steps {
+            let lat0 = -85.0 + 170.0 * (step as f64) / (lat_steps as f64);
+            let lat1 = -85.0 + 170.0 * ((step + 1) as f64) / (lat_steps as f64);
+            draw_arc(
+                unit_from_lat_lon(lat0, lon),
+                unit_from_lat_lon(lat1, lon),
+                grid_stroke,
+            );
+        }
+    }
 }
 
 /// Paints a compact, SSOT-driven floating legend/colorbar on the bottom-left
@@ -1784,9 +2078,15 @@ pub fn paint_spherical_canvas_legend(
             if entries.is_empty() {
                 return;
             }
-            let cols = if entries.len() > 4 { 2 } else { 1 };
+            let cols = if entries.len() > 10 {
+                3
+            } else if entries.len() > 4 {
+                2
+            } else {
+                1
+            };
             let rows = entries.len().div_ceil(cols);
-            let col_w = 148.0_f32;
+            let col_w = if cols == 3 { 126.0_f32 } else { 148.0_f32 };
             let row_h = 16.0_f32;
             let box_w = cols as f32 * col_w + 2.0 * pad;
             let box_h = pad + 18.0 + rows as f32 * row_h + overlay_extra_h + pad;

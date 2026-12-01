@@ -110,6 +110,8 @@ pub enum PaletteId {
     LandOcean,
     /// Digitized Ricklefs chart colors in chart polygon order.
     Biome,
+    /// Peel et al. (2007) Köppen–Geiger climate classification colors.
+    Koppen,
 }
 
 /// How a scalar display range is selected.
@@ -452,6 +454,21 @@ pub const SSH_ANOMALY_DISPLAY_RADIUS_M: f32 = 1.5;
 pub const MONSOON_REVERSAL_DISPLAY_MAX_M_S: f32 = 16.0;
 /// Fixed upper bound (°C) for annual temperature range `T_max - T_min` (continentality).
 pub const TEMPERATURE_SEASONALITY_DISPLAY_MAX_C: f32 = 45.0;
+/// Fixed symmetric half-range (mm/yr) for moisture balance `P - E`.
+pub const WATER_BALANCE_DISPLAY_RADIUS_MM_YR: f32 = 2_500.0;
+/// Fixed upper bound for UNEP aridity/wetness index `P / PET`.
+pub const ARIDITY_INDEX_DISPLAY_MAX: f32 = 2.5;
+/// Fixed upper bound (mm/yr) for Budyko–Fu local land runoff depth.
+pub const BUDYKO_RUNOFF_DISPLAY_MAX_MM_YR: f32 = 2_500.0;
+/// Fixed symmetric half-range (m) for lower-atmosphere geopotential/pressure height anomaly.
+pub const PRESSURE_HEIGHT_DISPLAY_RADIUS_M: f32 = 120.0;
+/// Fixed upper bound (/day) for storm-track Eady growth rate.
+pub const EADY_STORM_DISPLAY_MAX_PER_DAY: f32 = 1.0;
+/// Fixed upper bound (°) for cell-to-neighbor terrain slope display.
+pub const TERRAIN_SLOPE_DISPLAY_MAX_DEG: f32 = 6.0;
+/// Fixed range for surface albedo (snow/ice vs ocean/land contrast).
+pub const ALBEDO_DISPLAY_MIN: f32 = 0.05;
+pub const ALBEDO_DISPLAY_MAX: f32 = 0.65;
 
 const TEMPERATURE_ENTRIES: usize = 71;
 const TEMPERATURE_STOPS: [(f32, LinearRgba); 9] = [
@@ -539,6 +556,26 @@ const fn build_piecewise_ramp<const N: usize>(
     }
     table
 }
+
+// Peel, Finlayson & McMahon (2007, HESS 11, Fig. 1) Köppen–Geiger colors in linear light.
+// Index 0 is muted ocean slate-blue; indices 1..=14 correspond to Af..EF.
+const KOPPEN: [LinearRgba; 15] = [
+    LinearRgba::new(0.014, 0.042, 0.095, 1.0), // 0: Ocean
+    LinearRgba::new(0.010, 0.055, 0.720, 1.0), // 1: Af Tropical Rainforest
+    LinearRgba::new(0.008, 0.190, 0.850, 1.0), // 2: Am Tropical Monsoon
+    LinearRgba::new(0.062, 0.402, 0.947, 1.0), // 3: Aw Tropical Savanna
+    LinearRgba::new(0.810, 0.026, 0.018, 1.0), // 4: BWh Hot Desert
+    LinearRgba::new(0.900, 0.315, 0.315, 1.0), // 5: BWk Cold Desert
+    LinearRgba::new(0.913, 0.376, 0.010, 1.0), // 6: BS Steppe / Semi-arid
+    LinearRgba::new(0.820, 0.800, 0.025, 1.0), // 7: Cs Mediterranean
+    LinearRgba::new(0.125, 0.715, 0.130, 1.0), // 8: Cw Subtropical Monsoon
+    LinearRgba::new(0.305, 0.645, 0.065, 1.0), // 9: Cf Temperate Humid / Oceanic
+    LinearRgba::new(0.578, 0.032, 0.578, 1.0), // 10: Ds Dry-summer Continental
+    LinearRgba::new(0.188, 0.262, 0.791, 1.0), // 11: Dw Continental Monsoon
+    LinearRgba::new(0.008, 0.350, 0.455, 1.0), // 12: Df Subarctic / Continental Humid
+    LinearRgba::new(0.390, 0.435, 0.390, 1.0), // 13: ET Polar Tundra
+    LinearRgba::new(0.716, 0.810, 0.895, 1.0), // 14: EF Polar Ice Cap
+];
 
 // plotbiomes Ricklefs_colors.rda converted from sRGB to linear light.
 const BIOME: [LinearRgba; 9] = [
@@ -667,6 +704,7 @@ pub const fn built_in_palette(id: PaletteId) -> &'static [LinearRgba] {
         PaletteId::Hypsometric => &HYPSOMETRIC,
         PaletteId::LandOcean => &LAND_OCEAN,
         PaletteId::Biome => &BIOME,
+        PaletteId::Koppen => &KOPPEN,
     }
 }
 

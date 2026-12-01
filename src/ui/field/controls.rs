@@ -35,6 +35,7 @@ pub fn compatible_palettes(hint: FieldPaletteHint) -> &'static [PaletteId] {
         FieldPaletteHint::Categorical => &[PaletteId::Categorical],
         FieldPaletteHint::LandOcean => &[PaletteId::LandOcean],
         FieldPaletteHint::Biome => &[PaletteId::Biome],
+        FieldPaletteHint::Koppen => &[PaletteId::Koppen],
         FieldPaletteHint::Boolean | FieldPaletteHint::Vector => &[],
     }
 }

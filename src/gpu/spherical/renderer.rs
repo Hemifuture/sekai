@@ -982,6 +982,8 @@ pub struct SphericalFieldRenderer {
     amplified_globe_index_buffer: Option<wgpu::Buffer>,
     amplified_globe_index_count: u32,
     amplified_visible: bool,
+    coastlines_visible: bool,
+    rivers_visible: bool,
     /// The map-plane rebase anchor shared by the amplified map mesh and
     /// the map river instances (set with the mesh, reused by rivers).
     amplified_map_origin: [f64; 2],
@@ -1199,6 +1201,8 @@ impl SphericalFieldRenderer {
             amplified_globe_index_buffer: None,
             amplified_globe_index_count: 0,
             amplified_visible: false,
+            coastlines_visible: true,
+            rivers_visible: false,
             amplified_map_origin: [0.0; 2],
             amplified_globe_anchor: [0.0; 3],
             river_map_pipeline,
@@ -1895,6 +1899,11 @@ impl SphericalFieldRenderer {
         (self.amplified_map_origin, self.amplified_globe_anchor)
     }
 
+    pub(super) fn set_auxiliary_visibility(&mut self, coastlines: bool, rivers: bool) {
+        self.coastlines_visible = coastlines;
+        self.rivers_visible = rivers;
+    }
+
     pub(super) fn prepare_frame(
         &mut self,
         queue: &wgpu::Queue,
@@ -1951,22 +1960,24 @@ impl SphericalFieldRenderer {
                     pass.draw_indexed(0..self.map_index_count, 0, 0..1);
                 }
                 if let (true, Some(instances)) = (
-                    self.amplified_visible && self.river_map_instance_count > 0,
-                    &self.river_map_buffer,
-                ) {
-                    pass.set_pipeline(&self.river_map_pipeline);
-                    pass.set_bind_group(0, &self.map_bind_group, &[]);
-                    pass.set_vertex_buffer(0, instances.slice(..));
-                    pass.draw(0..9, 0..self.river_map_instance_count);
-                }
-                if let (true, Some(instances)) = (
-                    !self.amplified_visible && self.coastline_map_instance_count > 0,
+                    !self.amplified_visible
+                        && self.coastlines_visible
+                        && self.coastline_map_instance_count > 0,
                     &self.coastline_map_buffer,
                 ) {
                     pass.set_pipeline(&self.map_overlay_pipeline);
                     pass.set_bind_group(0, &self.map_bind_group, &[]);
                     pass.set_vertex_buffer(0, instances.slice(..));
                     pass.draw(0..6, 0..self.coastline_map_instance_count);
+                }
+                if let (true, Some(instances)) = (
+                    self.rivers_visible && self.river_map_instance_count > 0,
+                    &self.river_map_buffer,
+                ) {
+                    pass.set_pipeline(&self.river_map_pipeline);
+                    pass.set_bind_group(0, &self.map_bind_group, &[]);
+                    pass.set_vertex_buffer(0, instances.slice(..));
+                    pass.draw(0..9, 0..self.river_map_instance_count);
                 }
                 if self.map_overlay_instance_count > 0 {
                     pass.set_pipeline(&self.map_overlay_pipeline);
@@ -2003,22 +2014,24 @@ impl SphericalFieldRenderer {
                     pass.draw_indexed(0..self.globe_index_count, 0, 0..1);
                 }
                 if let (true, Some(instances)) = (
-                    self.amplified_visible && self.river_globe_instance_count > 0,
-                    &self.river_globe_buffer,
-                ) {
-                    pass.set_pipeline(&self.river_globe_pipeline);
-                    pass.set_bind_group(0, &self.globe_bind_group, &[]);
-                    pass.set_vertex_buffer(0, instances.slice(..));
-                    pass.draw(0..9, 0..self.river_globe_instance_count);
-                }
-                if let (true, Some(instances)) = (
-                    !self.amplified_visible && self.coastline_globe_instance_count > 0,
+                    !self.amplified_visible
+                        && self.coastlines_visible
+                        && self.coastline_globe_instance_count > 0,
                     &self.coastline_globe_buffer,
                 ) {
                     pass.set_pipeline(&self.globe_overlay_pipeline);
                     pass.set_bind_group(0, &self.globe_bind_group, &[]);
                     pass.set_vertex_buffer(0, instances.slice(..));
                     pass.draw(0..6, 0..self.coastline_globe_instance_count);
+                }
+                if let (true, Some(instances)) = (
+                    self.rivers_visible && self.river_globe_instance_count > 0,
+                    &self.river_globe_buffer,
+                ) {
+                    pass.set_pipeline(&self.river_globe_pipeline);
+                    pass.set_bind_group(0, &self.globe_bind_group, &[]);
+                    pass.set_vertex_buffer(0, instances.slice(..));
+                    pass.draw(0..9, 0..self.river_globe_instance_count);
                 }
                 if self.globe_overlay_instance_count > 0 {
                     pass.set_pipeline(&self.globe_overlay_pipeline);

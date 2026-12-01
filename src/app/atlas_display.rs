@@ -62,8 +62,9 @@ impl AtlasFieldDocument {
         let registry = atlas_field_registry().map_err(|e| e.to_string())?;
         let cache = FormationDisplayCache::build(
             surface,
-            snapshot.climate().fields(),
+            snapshot.climate(),
             snapshot.fields().land_ocean(),
+            snapshot.fields().bed_elevation_m(),
         )
         .map_err(|e| e.to_string())?;
         let source_cell_spacing_m =
