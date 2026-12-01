@@ -64,6 +64,19 @@ impl SiteClimatologyInputs<'_> {
         self.surface.radius().get()
     }
 
+    /// Representative horizontal spacing of the climate solver mesh, metres.
+    ///
+    /// For `DiagnosticSeasonalV1` (solved directly on the source Voronoi surface),
+    /// this is the square root of the mean source cell area; for C1/C2 cubed-sphere
+    /// profiles, it is the cubed-sphere work-grid spacing.
+    pub(crate) fn climate_spacing_m(&self) -> f64 {
+        if self.climate.profile() == ClimateModelProfile::DiagnosticSeasonalV1 {
+            (self.surface.total_cell_area().get() / self.surface.cells().len() as f64).sqrt()
+        } else {
+            climate_grid_spacing_m(self.radius_m(), self.climate_face_resolution)
+        }
+    }
+
     fn kind(&self, cell: CellId) -> SurfaceWaterKind {
         self.surface_water
             .get(cell.raw() as usize)
@@ -125,13 +138,7 @@ impl SiteFootprint {
             .cell(region.anchor_cell())
             .ok_or(SiteClimatologyError::UnknownAnchor)?
             .centroid;
-        let climate_spacing_m = if inputs.climate.profile()
-            == ClimateModelProfile::DiagnosticSeasonalV1
-        {
-            (inputs.surface.total_cell_area().get() / inputs.surface.cells().len() as f64).sqrt()
-        } else {
-            climate_grid_spacing_m(inputs.radius_m(), inputs.climate_face_resolution)
-        };
+        let climate_spacing_m = inputs.climate_spacing_m();
         Ok(Self {
             anchor,
             radius_m: inputs.radius_m(),
@@ -489,6 +496,12 @@ pub fn sample_site_climatology(
     source: SiteClimatologySource,
 ) -> Result<SiteClimatology, SiteClimatologyError> {
     inputs.validate()?;
+    if source.climate_profile != inputs.climate.profile() {
+        return Err(SiteClimatologyError::ClimateProfileMismatch {
+            declared: source.climate_profile,
+            snapshot: inputs.climate.profile(),
+        });
+    }
     let footprint = SiteFootprint::new(inputs, region)?;
     let cells = footprint_cells(
         inputs,
@@ -659,7 +672,7 @@ pub fn recommend_site_anchors(
     let max_neighbor_angle = inputs.max_neighbor_angle();
     let coastal = coastal_ocean_cells(inputs);
     let hops = coastal_hops(inputs, &coastal);
-    let spacing = climate_grid_spacing_m(inputs.radius_m(), inputs.climate_face_resolution);
+    let spacing = inputs.climate_spacing_m();
     let threshold_m = ANCHOR_INLAND_MIN_CLIMATE_SPACINGS * spacing;
     let max_neighbor_m = max_neighbor_angle * inputs.radius_m();
 

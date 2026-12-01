@@ -367,4 +367,10 @@ pub enum SiteClimatologyError {
         found: usize,
         expected: usize,
     },
+    /// Export metadata declared a different climate model profile than the sampled snapshot.
+    #[error("site climatology source declares {declared:?}, but snapshot is {snapshot:?}")]
+    ClimateProfileMismatch {
+        declared: ClimateModelProfile,
+        snapshot: ClimateModelProfile,
+    },
 }

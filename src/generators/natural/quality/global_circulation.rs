@@ -269,6 +269,7 @@ pub(crate) fn evaluate_diagnostic_climate_quality_for_atlas_cancellable(
     })?;
     let current = fields.surface_ocean_current_m_s().values();
     let mixed = fields.monthly_sea_surface_temperature_c().values();
+    let sea_surface_height = fields.monthly_sea_surface_height_anomaly_m().values();
     let humidity = fields.monthly_specific_humidity().values();
     let precipitation = fields.monthly_precipitation_mm_day().values();
     let orographic_precipitation = fields.monthly_orographic_precipitation_mm_day().values();
@@ -280,6 +281,8 @@ pub(crate) fn evaluate_diagnostic_climate_quality_for_atlas_cancellable(
     let mut shear_square = 0.0_f64;
     let mut shear_count = 0_u32;
     let mut land_leakage = 0.0_f64;
+    let mut sea_surface_height_max_absolute = 0.0_f64;
+    let mut sea_surface_height_count = 0_u32;
     let mut warm = Vec::new();
     let mut humid = Vec::new();
     let mut seasonal_latitude = Vec::new();
@@ -340,6 +343,9 @@ pub(crate) fn evaluate_diagnostic_climate_quality_for_atlas_cancellable(
             } else {
                 warm.push(f64::from(mixed[cell_index][month]));
                 humid.push(f64::from(humidity[cell_index][month]));
+                sea_surface_height_max_absolute = sea_surface_height_max_absolute
+                    .max(f64::from(sea_surface_height[cell_index][month]).abs());
+                sea_surface_height_count += 1;
             }
         }
         let seasonal_difference = f64::from(
@@ -364,6 +370,8 @@ pub(crate) fn evaluate_diagnostic_climate_quality_for_atlas_cancellable(
         }
     }
 
+    let (gyre_fraction, gyre_samples) =
+        basin_gyre_circulation(surface, terrain, current, Some(cancellation))?;
     let orographic =
         orographic_neighbor_response(surface, terrain, lower, precipitation, Some(cancellation))?;
     let (orographic_fraction, orographic_samples) = orographic_precipitation_fraction(
@@ -460,6 +468,11 @@ pub(crate) fn evaluate_diagnostic_climate_quality_for_atlas_cancellable(
     )?;
     record_expected_metric(
         &mut builder,
+        "ocean-gyre-circulation-fraction",
+        available(gyre_fraction, gyre_samples),
+    )?;
+    record_expected_metric(
+        &mut builder,
         "orographic-precipitation-response",
         available(orographic_fraction, orographic_samples),
     )?;
@@ -500,6 +513,14 @@ pub(crate) fn evaluate_diagnostic_climate_quality_for_atlas_cancellable(
         &mut builder,
         "precipitation-seasonal-hemisphere-phase-fraction",
         precipitation_seasonal_phase,
+    )?;
+    record_expected_metric(
+        &mut builder,
+        "sea-surface-height-max-absolute-m",
+        available(
+            sea_surface_height_max_absolute,
+            sea_surface_height_count.max(1),
+        ),
     )?;
     record_expected_metric(
         &mut builder,

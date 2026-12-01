@@ -63,8 +63,8 @@ const NEUTRAL_MOMENTUM_QUADRATIC_SPEED_SCALE_M_S: f64 = 13.09;
 // Held & Suarez (1994), BAMS 75, p.1826: sigma-coordinate boundary-layer
 // top and surface Rayleigh friction. These retain the original HS profile;
 // the land roughness multiplier remains a separate forcing consumer.
-const HELD_SUAREZ_BOUNDARY_LAYER_TOP_SIGMA: f64 = 0.7;
-const HELD_SUAREZ_SURFACE_FRICTION_RATE_S_INV: f64 = 1.0 / MEAN_SOLAR_DAY_SECONDS;
+pub(crate) const HELD_SUAREZ_BOUNDARY_LAYER_TOP_SIGMA: f64 = 0.7;
+pub(crate) const HELD_SUAREZ_SURFACE_FRICTION_RATE_S_INV: f64 = 1.0 / MEAN_SOLAR_DAY_SECONDS;
 
 // Peixoto & Oort (1992), Fig. 11.8b YEAR 粗实线：纬度、NH 北向应力、SH 北向应力。
 // 按原图刻度取整；常规读图误差约 ±1 m²/s²，陡坡／重叠线约 ±2。
@@ -205,15 +205,167 @@ pub(crate) fn atlas_standard_circulation_model_fingerprint() -> [u8; 32] {
     *hasher.finalize().as_bytes()
 }
 
+/// Atmospheric meridional heat-transport diffusivity `D_atm` in `W m^-2 K^-1`
+/// for the 2D seasonal EBM when ocean gyre heat transport is resolved explicitly
+/// (~58% atmospheric share of North 1975 Table 1 `0.382 W m^-2 K^-1`;
+/// Trenberth & Caron 2001, *J. Climate* 14, 3433–3443; North, Mengel & Short 1983).
+pub(crate) const DIAGNOSTIC_EBM_MERIDIONAL_DIFFUSIVITY_W_M2_K: f64 = 0.22;
+/// Upper annual-mean isotherm (`°C`) where perennial snow/ice surface albedo
+/// begins ramping above snow-free land or open ocean (seawater freezing point
+/// `-1.8 °C` rounded to `-2 °C`; Sellers 1969, *J. Appl. Meteorol.* 8, 392–400).
+pub(crate) const DIAGNOSTIC_SNOW_ICE_ALBEDO_ONSET_C: f64 = -2.0;
+/// Lower annual-mean isotherm (`°C`) at which full snow/ice albedo
+/// (`P4_SEA_ICE_SURFACE_ALBEDO`) is reached (Sellers 1969 10 K transition
+/// spanning North 1975's `-10 °C` perennial ice-line isotherm).
+pub(crate) const DIAGNOSTIC_SNOW_ICE_ALBEDO_FULL_C: f64 = -12.0;
+/// Deterministic Picard outer passes used to settle the annual snow/ice albedo line.
+pub(crate) const DIAGNOSTIC_ALBEDO_PICARD_PASSES: u8 = 3;
+/// Relative residual tolerance enforced on every final linear solve in `DiagnosticSeasonalV1`.
+pub(crate) const DIAGNOSTIC_LINEAR_RELATIVE_TOLERANCE: f64 = 1.0e-7;
+/// Maximum preconditioned Krylov iterations per linear system in `DiagnosticSeasonalV1`.
+pub(crate) const DIAGNOSTIC_LINEAR_MAX_ITERATIONS: u32 = 256;
+/// Linear bottom/lateral Rayleigh friction `r` (`s^-1`) for the Stommel (1948)
+/// wind-driven ocean gyre streamfunction (Vallis 2017 §14.1.2; `1 / (5 days)`
+/// resolves a `~145 km` western boundary layer on the `~122 km` source mesh).
+pub(crate) const DIAGNOSTIC_STOMMEL_BOTTOM_FRICTION_S_INV: f64 =
+    1.0 / (5.0 * MEAN_SOLAR_DAY_SECONDS);
+/// Effective upper-ocean wind-driven pycnocline depth (`m`) for the Stommel (1948)
+/// barotropic gyre momentum balance (Vallis 2017 §14.1, upper wind-driven gyre
+/// scale `200 m`, yielding ~0.7–1.2 m subtropical SSH domes).
+pub(crate) const DIAGNOSTIC_STOMMEL_GYRE_DEPTH_M: f64 = 200.0;
+/// Mixed-layer depth-averaged Ekman wind-drift speed ratio and deflection angle
+/// (`rad`, right in NH / left in SH; Vallis 2017 §2.12).
+pub(crate) const DIAGNOSTIC_OCEAN_EKMAN_DRIFT_RATIO: f64 = 0.015;
+pub(crate) const DIAGNOSTIC_OCEAN_EKMAN_DEFLECTION_RAD: f64 = 35.0 * std::f64::consts::PI / 180.0;
+/// Ratio of tropical ITCZ latitude shift to solar declination (Vallis 2017 §14).
+pub(crate) const DIAGNOSTIC_ITCZ_DECLINATION_SHIFT_FACTOR: f64 = 0.5;
+/// Planetary three-cell near-surface wind peak amplitudes (`m s^-1`;
+/// Peixoto & Oort 1992 Fig. 7.13; Holton & Hakim 2013 §10).
+pub(crate) const DIAGNOSTIC_TRADE_WIND_ZONAL_PEAK_M_S: f64 = 7.5;
+pub(crate) const DIAGNOSTIC_WESTERLY_ZONAL_PEAK_M_S: f64 = 9.5;
+pub(crate) const DIAGNOSTIC_POLAR_EASTERLY_ZONAL_PEAK_M_S: f64 = 4.0;
+pub(crate) const DIAGNOSTIC_HADLEY_MERIDIONAL_PEAK_M_S: f64 = 2.5;
+pub(crate) const DIAGNOSTIC_FERREL_MERIDIONAL_PEAK_M_S: f64 = 1.8;
+pub(crate) const DIAGNOSTIC_POLAR_MERIDIONAL_PEAK_M_S: f64 = 1.2;
+/// Boundary-layer Rayleigh damping rate (`s^-1`) in the Lindzen & Nigam (1987,
+/// *JAS* 44, Table 1, `epsilon^-1 = 0.5 day`) Ekman thermal-low momentum balance.
+pub(crate) const DIAGNOSTIC_MONSOON_RAYLEIGH_FRICTION_S_INV: f64 =
+    2.0 * HELD_SUAREZ_SURFACE_FRICTION_RATE_S_INV;
+/// Equatorial Rossby regularization latitude (`deg`) for frictionally damped
+/// thermal wind `f / (f^2 + f_0^2)` (Gill 1980, *QJRMS* 106; Holton & Hakim 2013 §3.4).
+pub(crate) const DIAGNOSTIC_THERMAL_WIND_REG_LAT_DEG: f64 = 10.0;
+/// Monthly-mean subgrid synoptic/convective condensation onset relative humidity
+/// (Sundqvist 1978, *QJRMS* 104, 677–690): arid air below 0.45 RH produces zero
+/// background precipitation, while transient wet days above 0.45 condense on the
+/// Trenberth (1998) vapor residence timescale.
+pub(crate) const DIAGNOSTIC_SUBGRID_CONDENSATION_RH_THRESHOLD: f64 = 0.45;
+/// Global mean atmospheric water-vapor residence timescale (`s`, ~8.5 days;
+/// Trenberth 1998, *J. Climate* 11, 3076–3096).
+pub(crate) const DIAGNOSTIC_VAPOR_RESIDENCE_SECONDS: f64 = 8.5 * MEAN_SOLAR_DAY_SECONDS;
+/// Midlatitude synoptic transient-eddy moisture diffusivity `K_q` (`m^2 s^-1`;
+/// Peixoto & Oort 1992 §12.3; Vallis 2017 §13.3).
+pub(crate) const DIAGNOSTIC_EDDY_MOISTURE_DIFFUSIVITY_M2_S: f64 = 1.5e6;
+/// Monthly-mean scalar-vs-vector surface wind speed floor (`m s^-1`) for bulk
+/// ocean evaporation (Esbensen & Reynolds 1981, *JPO* 11, 457–465).
+pub(crate) const DIAGNOSTIC_MONTHLY_MEAN_WIND_FLOOR_M_S: f64 = 2.5;
+/// Total hydrometeor conversion plus fallout timescale `tau_c + tau_f` (`s`)
+/// for linear orographic precipitation drift (Smith & Barstad 2004, *JAS* 61,
+/// Table 1: `tau_c = 1000 s`, `tau_f = 1000 s`).
+pub(crate) const DIAGNOSTIC_SMITH_BARSTAD_FALLOUT_SECONDS: f64 = 2_000.0;
+/// Priestley & Taylor (1972, *MWR* 100, 81–92) equilibrium evaporation coefficient.
+pub(crate) const DIAGNOSTIC_PRIESTLEY_TAYLOR_ALPHA: f64 = 1.26;
+/// Global mean net surface longwave cooling (`W m^-2`; Wild et al. 2015,
+/// *Clim. Dyn.* 44, Fig. 1 / Table 3: `398 - 342 = 56 W m^-2`).
+pub(crate) const DIAGNOSTIC_WILD_SURFACE_NET_LONGWAVE_W_M2: f64 = 56.0;
+/// Fu (1981) / Budyko (1974) catchment evapotranspiration shape parameter `omega`
+/// (Zhang et al. 2004, *Water Resour. Res.* 40, W02502, global catchment benchmark).
+pub(crate) const DIAGNOSTIC_BUDYKO_FU_OMEGA: f64 = 2.6;
+/// Maximum Semismooth Newton (Hintermüller, Ito & Kunisch 2002) active-set passes
+/// for the conservative finite-volume moisture balance per month.
+pub(crate) const DIAGNOSTIC_MOISTURE_NEWTON_MAX_PASSES: u32 = 12;
+
+/// Priestley & Taylor (1972) equilibrium potential evapotranspiration (`mm day^-1`)
+/// using Bolton (1980) saturation vapor-pressure slope and Wild et al. (2015)
+/// surface net radiation partitioning.
+pub(crate) fn priestley_taylor_pet_mm_day(
+    air_temperature_c: f64,
+    absorbed_shortwave_w_m2: f64,
+) -> f64 {
+    if !air_temperature_c.is_finite() || !absorbed_shortwave_w_m2.is_finite() {
+        return 0.0;
+    }
+    if air_temperature_c <= -40.0 {
+        return 0.0;
+    }
+    let t_k = (air_temperature_c + CELSIUS_TO_KELVIN_OFFSET_K).max(180.0);
+    // Scale Wild et al. (2015) global-mean surface net LW (56 W/m^2 at CERES 398.3 W/m^2)
+    // by local Stefan–Boltzmann surface emission so cool midlatitudes are not over-cooled.
+    let net_lw_w_m2 = DIAGNOSTIC_WILD_SURFACE_NET_LONGWAVE_W_M2
+        * (STEFAN_BOLTZMANN_CONSTANT_W_M2_K4 * t_k.powi(4)
+            / CERES_EBAF_SURFACE_UP_LONGWAVE_GLOBAL_MEAN_W_M2);
+    let surface_net_radiation_w_m2 =
+        (absorbed_shortwave_w_m2 * (1.0 - MARINE_ATMOSPHERIC_SHORTWAVE_SHARE) - net_lw_w_m2)
+            .max(0.0);
+    if surface_net_radiation_w_m2 <= 0.0 {
+        return 0.0;
+    }
+    let es_pa = BOLTON_SATURATION_REFERENCE_VAPOR_PRESSURE_PA
+        * (BOLTON_SATURATION_EXPONENT_COEFFICIENT * air_temperature_c
+            / (air_temperature_c + BOLTON_DEWPOINT_OFFSET_C))
+            .exp();
+    let slope_pa_k = es_pa * BOLTON_SATURATION_EXPONENT_COEFFICIENT * BOLTON_DEWPOINT_OFFSET_C
+        / (air_temperature_c + BOLTON_DEWPOINT_OFFSET_C).powi(2);
+    let psychrometric_pa_k = P4_DRY_AIR_SPECIFIC_HEAT_CAPACITY_J_KG_K
+        * P4_LOWER_LAYER_REFERENCE_PRESSURE_PA
+        / (WATER_VAPOR_TO_DRY_AIR_MOLAR_MASS_RATIO * WATER_VAPORIZATION_LATENT_HEAT_J_KG);
+    let equilibrium_fraction = slope_pa_k / (slope_pa_k + psychrometric_pa_k);
+    DIAGNOSTIC_PRIESTLEY_TAYLOR_ALPHA
+        * equilibrium_fraction
+        * surface_net_radiation_w_m2
+        * MEAN_SOLAR_DAY_SECONDS
+        / WATER_VAPORIZATION_LATENT_HEAT_J_KG
+}
+
+/// Budyko (1974) / Fu (1981) water-energy evapotranspiration ratio `E / P` in `[0, 1]`
+/// (Zhang et al. 2004, *WRR* 40, Eq. 8, `omega = 2.6`).
+pub(crate) fn budyko_fu_evaporation_fraction(pet_mm_day: f64, precipitation_mm_day: f64) -> f64 {
+    if !pet_mm_day.is_finite() || !precipitation_mm_day.is_finite() || pet_mm_day <= 0.0 {
+        return 0.0;
+    }
+    if precipitation_mm_day <= 0.0 {
+        return 1.0;
+    }
+    let aridity = pet_mm_day / precipitation_mm_day;
+    let omega = DIAGNOSTIC_BUDYKO_FU_OMEGA;
+    let ratio = if aridity <= 1.0 {
+        1.0 + aridity - (1.0 + aridity.powf(omega)).powf(1.0 / omega)
+    } else {
+        // Cancellation-free form for large aridity `phi >> 1`:
+        // 1 + phi - phi * (1 + phi^-omega)^(1/omega) = 1 - phi * expm1(ln(1 + phi^-omega) / omega).
+        let inv_pow = aridity.powf(-omega);
+        1.0 - aridity * (inv_pow.ln_1p() / omega).exp_m1()
+    };
+    ratio.clamp(0.0, 1.0)
+}
+
 /// Identity of the fast seasonal diagnostic climate model (`DiagnosticSeasonalV1`).
 ///
-/// Covers the North (1975) diffusive seasonal EBM, Gill (1980) / Ekman diagnostic
-/// winds, Holton & Hakim (2013) thermal-wind vertical shear, and Smith & Barstad
-/// (2004) upwind finite-volume moisture transport on the source surface.
+/// Covers every physical constant, layout reference, and solver convergence
+/// parameter consumed by the periodic Fourier EBM, Stommel (1948) ocean gyres,
+/// Lindzen & Nigam (1987) / Held & Suarez (1994) monsoons, regularized thermal
+/// wind, and Smith & Barstad (2004) + Budyko–Fu finite-volume water cycle.
 pub(crate) fn diagnostic_seasonal_model_fingerprint() -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"sekai.diagnostic-seasonal-climate.v1\0");
+    hasher.update(b"sekai.diagnostic-seasonal-climate.v2\0");
     hasher.update(&(CLIMATE_MONTH_COUNT as u64).to_le_bytes());
+    hasher.update(
+        &ClimateLayerLayout::canonical(ClimateModelProfile::DiagnosticSeasonalV1).fingerprint(),
+    );
+    hasher.update(&p4_thermodynamic_constants_fingerprint());
+    hasher.update(&p4_momentum_constants_fingerprint());
+    hasher.update(&[DIAGNOSTIC_ALBEDO_PICARD_PASSES]);
+    hasher.update(&DIAGNOSTIC_LINEAR_MAX_ITERATIONS.to_le_bytes());
+    hasher.update(&DIAGNOSTIC_MOISTURE_NEWTON_MAX_PASSES.to_le_bytes());
     for value in [
         CLIMATE_OROGRAPHIC_LAPSE_RATE_C_PER_M,
         P4_OPEN_OCEAN_SURFACE_ALBEDO,
@@ -221,18 +373,39 @@ pub(crate) fn diagnostic_seasonal_model_fingerprint() -> [u8; 32] {
         P4_HIGHLAND_SURFACE_ALBEDO_INCREMENT,
         P4_HIGHLAND_ALBEDO_RAMP_ONSET_M,
         P4_HIGHLAND_ALBEDO_RAMP_SPAN_M,
+        P4_SEA_ICE_SURFACE_ALBEDO,
         EARTH_NOMINAL_TOTAL_SOLAR_IRRADIANCE_W_M2,
         EARTH_ATMOSPHERIC_SHORTWAVE_REFLECTANCE,
         STEFAN_BOLTZMANN_CONSTANT_W_M2_K4,
         EARTH_GRAY_GREENHOUSE_OFFSET_K,
+        MARINE_ATMOSPHERIC_SHORTWAVE_SHARE,
         REFERENCE_SURFACE_RELATIVE_HUMIDITY,
-        BULK_MOISTURE_TRANSFER_COEFFICIENT,
-        LOWER_ATMOSPHERE_REFERENCE_THICKNESS_M,
-        UPPER_ATMOSPHERE_REFERENCE_THICKNESS_M,
         EARTH_ROTATION_RATE_RAD_S,
-        STANDARD_GRAVITY_M_S2,
-        GLOBAL_CIRCULATION_WATER_CYCLE_RELATIVE_IMBALANCE_MAX,
-        GLOBAL_CIRCULATION_TOA_NET_ABS_MAX_W_M2,
+        DIAGNOSTIC_EBM_MERIDIONAL_DIFFUSIVITY_W_M2_K,
+        DIAGNOSTIC_SNOW_ICE_ALBEDO_ONSET_C,
+        DIAGNOSTIC_SNOW_ICE_ALBEDO_FULL_C,
+        DIAGNOSTIC_LINEAR_RELATIVE_TOLERANCE,
+        DIAGNOSTIC_STOMMEL_BOTTOM_FRICTION_S_INV,
+        DIAGNOSTIC_STOMMEL_GYRE_DEPTH_M,
+        DIAGNOSTIC_OCEAN_EKMAN_DRIFT_RATIO,
+        DIAGNOSTIC_OCEAN_EKMAN_DEFLECTION_RAD,
+        DIAGNOSTIC_ITCZ_DECLINATION_SHIFT_FACTOR,
+        DIAGNOSTIC_TRADE_WIND_ZONAL_PEAK_M_S,
+        DIAGNOSTIC_WESTERLY_ZONAL_PEAK_M_S,
+        DIAGNOSTIC_POLAR_EASTERLY_ZONAL_PEAK_M_S,
+        DIAGNOSTIC_HADLEY_MERIDIONAL_PEAK_M_S,
+        DIAGNOSTIC_FERREL_MERIDIONAL_PEAK_M_S,
+        DIAGNOSTIC_POLAR_MERIDIONAL_PEAK_M_S,
+        DIAGNOSTIC_MONSOON_RAYLEIGH_FRICTION_S_INV,
+        DIAGNOSTIC_THERMAL_WIND_REG_LAT_DEG,
+        DIAGNOSTIC_SUBGRID_CONDENSATION_RH_THRESHOLD,
+        DIAGNOSTIC_VAPOR_RESIDENCE_SECONDS,
+        DIAGNOSTIC_EDDY_MOISTURE_DIFFUSIVITY_M2_S,
+        DIAGNOSTIC_MONTHLY_MEAN_WIND_FLOOR_M_S,
+        DIAGNOSTIC_SMITH_BARSTAD_FALLOUT_SECONDS,
+        DIAGNOSTIC_PRIESTLEY_TAYLOR_ALPHA,
+        DIAGNOSTIC_WILD_SURFACE_NET_LONGWAVE_W_M2,
+        DIAGNOSTIC_BUDYKO_FU_OMEGA,
     ] {
         hasher.update(&value.to_bits().to_le_bytes());
     }
@@ -434,7 +607,7 @@ pub const BULK_MOISTURE_TRANSFER_COEFFICIENT: f64 = 1.15e-3;
 /// `Matlab/COARE3.5/coare35vn.m::qsat26sea`, apply this factor to vapour
 /// pressure before conversion to specific humidity. This is the fixed
 /// seawater-composition approximation, not a salinity-dependent equation.
-const SEAWATER_SATURATION_VAPOR_PRESSURE_FRACTION: f64 = 0.98;
+pub(crate) const SEAWATER_SATURATION_VAPOR_PRESSURE_FRACTION: f64 = 0.98;
 
 /// 中性近地面相对风对应的动量交换速度 `C_D |U|`。
 ///
@@ -1861,14 +2034,7 @@ impl ClimateLayerLayout {
                     },
                     ocean(ClimateLayerRole::OceanMixedLayer, 100.0, false),
                 ],
-                vec![ClimateLayerExchangeSpec {
-                    first: ClimateLayerRole::LowerAtmosphere,
-                    second: ClimateLayerRole::OceanMixedLayer,
-                    heat_exchange_time_s: Some(6.0 * 86_400.0),
-                    momentum_exchange_time_s: None,
-                    moisture_exchange_time_s: None,
-                    water_only: true,
-                }],
+                Vec::new(),
             ),
         };
         Self {
@@ -4465,7 +4631,7 @@ impl GlobalCirculationSnapshot {
                     },
                 );
             }
-            if self.solve_report.linear_iterations() != 0 {
+            if self.solve_report.linear_iterations() == 0 {
                 return Err(GlobalCirculationValidationError::SolveWorkMismatch {
                     field: "linear_iterations",
                 });

@@ -1,307 +1,43 @@
 //! Fast seasonal diagnostic climate solved directly on the Atlas source Voronoi surface.
 //!
 //! Design truth and citations: `docs/superpowers/specs/2026-11-30-atlas-diagnostic-climate-design.md`.
-//! Reuses existing `world::natural` radiative, seasonal-storage, Bolton saturation,
-//! and runoff constants without introducing duplicate physics definitions.
+//! Orchestrates modular physical operators:
+//! - [`topology`]: Voronoi CSR topology, finite-volume operators, and 2-level Galerkin BiCGSTAB
+//! - [`ocean`]: Stommel (1948) wind-driven ocean gyres, geostrophic SSH, and ocean heat flux
+//! - [`ebm`]: Converged periodic Fourier EBM with Sellers/North snow/ice albedo and consistent OLR
+//! - [`wind`]: Planetary belts, Lindzen–Nigam monsoons, height anomaly, and smooth thermal wind
+//! - [`moisture`]: Upwind + eddy-diffusive FV water vapor, Bolton-LCL Smith–Barstad orography,
+//!   hydrometeor fallout advection, and Priestley–Taylor / Budyko–Fu land evapotranspiration
 
-use std::f64::consts::{PI, TAU};
+mod ebm;
+mod moisture;
+mod ocean;
+mod topology;
+mod wind;
+
+use std::f64::consts::TAU;
 
 #[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
 
-use super::super::global_circulation::{daily_mean_insolation, LIQUID_MIXED_LAYER_MIN_C};
 use super::{check_cancelled, geometry::BuiltGeometry, AtlasGenerationError};
 use crate::engine::{BuildCancellation, StageTimer};
 use crate::world::natural::{
-    absorbed_shortwave_w_m2, atmospheric_reference_surface_height_m,
-    diagnostic_seasonal_model_fingerprint, expected_diagnostic_climate_dense_state_bytes,
-    formation_runoff_fraction, gray_equilibrium_surface_temperature_c, gray_longwave_slope_w_m2_k,
-    linearized_outgoing_longwave_w_m2, p4_seasonal_storage_heat_capacities_j_m2_k,
-    planetary_albedo_from_surface, saturation_specific_humidity_kg_kg,
-    seasonal_storage_equilibrium_temperature_c, ClimateBudgetReport, ClimateCapabilitySet,
-    ClimateCheckpoint, ClimateLayerLayout, ClimateLayerRole, ClimateModelProfile,
-    ClimateQuantizationId, ClimateRemapReport, ClimateSolveReport, ClimateSpec,
-    GlobalCirculationFields, GlobalCirculationSnapshot, LandOceanKind, MonthlyScalarField,
-    MonthlyVector3Field, NaturalQualityProfile, NaturalQualityReport, ProductionIntegratorId,
-    BULK_MOISTURE_TRANSFER_COEFFICIENT, CELSIUS_TO_KELVIN_OFFSET_K, CLIMATE_MONTH_COUNT,
-    CLIMATE_OROGRAPHIC_LAPSE_RATE_C_PER_M, EARTH_ROTATION_RATE_RAD_S, GLOBAL_CIRCULATION_SCHEMA_V3,
-    LOWER_ATMOSPHERE_REFERENCE_THICKNESS_M, MEAN_SOLAR_DAY_SECONDS, P4_AIR_TARGET_RANGE_C,
-    P4_HIGHLAND_ALBEDO_RAMP_ONSET_M, P4_HIGHLAND_ALBEDO_RAMP_SPAN_M,
-    P4_HIGHLAND_SURFACE_ALBEDO_INCREMENT, P4_MAX_SPECIFIC_HUMIDITY_KG_KG,
-    P4_OPEN_OCEAN_SURFACE_ALBEDO, P4_REFERENCE_AIR_DENSITY_KG_M3,
-    P4_SNOW_FREE_LAND_SURFACE_ALBEDO_INCREMENT, P4_SURFACE_TARGET_RANGE_C, STANDARD_GRAVITY_M_S2,
-    UPPER_ATMOSPHERE_REFERENCE_THICKNESS_M,
+    atmospheric_reference_surface_height_m, diagnostic_seasonal_model_fingerprint,
+    expected_diagnostic_climate_dense_state_bytes, water_cycle_relative_imbalance,
+    ClimateBudgetReport, ClimateCapabilitySet, ClimateCheckpoint, ClimateLayerLayout,
+    ClimateLayerRole, ClimateModelProfile, ClimateQuantizationId, ClimateRemapReport,
+    ClimateSolveReport, ClimateSpec, GlobalCirculationFields, GlobalCirculationSnapshot,
+    LandOceanKind, MonthlyScalarField, MonthlyVector3Field, NaturalQualityProfile,
+    NaturalQualityReport, ProductionIntegratorId, CLIMATE_MONTH_COUNT,
+    GLOBAL_CIRCULATION_BUDGET_RELATIVE_ERROR_MAX, GLOBAL_CIRCULATION_ENERGY_RELATIVE_ERROR_MAX,
+    GLOBAL_CIRCULATION_SCHEMA_V3, P4_HIGHLAND_ALBEDO_RAMP_ONSET_M, P4_HIGHLAND_ALBEDO_RAMP_SPAN_M,
+    P4_HIGHLAND_SURFACE_ALBEDO_INCREMENT, P4_OPEN_OCEAN_SURFACE_ALBEDO,
+    P4_SNOW_FREE_LAND_SURFACE_ALBEDO_INCREMENT,
 };
-use crate::world::spatial::{
-    canonical_east_north_basis, dot, SphericalSurfaceSnapshot, SurfaceRef,
-};
+use crate::world::spatial::{SphericalSurfaceSnapshot, SurfaceRef};
 
 const MONTH_PHASE_OFFSET: f64 = 0.5;
-/// Meridional heat-transport diffusivity `D` in `W m^-2 K^-1` (North 1975, Table 1).
-const NORTH_MERIDIONAL_DIFFUSIVITY_W_M2_K: f64 = 0.60;
-/// Conjugate-gradient cap and relative residual tolerance for the SPD diffusive EBM.
-const EBM_CG_MAX_ITERATIONS: usize = 64;
-const EBM_CG_RELATIVE_TOLERANCE: f64 = 1.0e-5;
-/// Ratio of seasonal ITCZ latitude shift to solar declination (Vallis 2017 §14).
-const ITCZ_DECLINATION_SHIFT_FACTOR: f64 = 0.5;
-/// Planetary three-cell surface wind peak amplitudes, `m s^-1` (Holton & Hakim 2013 §10).
-const TRADE_WIND_ZONAL_PEAK_M_S: f64 = 7.5;
-const WESTERLY_ZONAL_PEAK_M_S: f64 = 9.5;
-const POLAR_EASTERLY_ZONAL_PEAK_M_S: f64 = 4.0;
-const HADLEY_MERIDIONAL_PEAK_M_S: f64 = 2.5;
-const FERREL_MERIDIONAL_PEAK_M_S: f64 = 1.8;
-const POLAR_MERIDIONAL_PEAK_M_S: f64 = 1.2;
-/// Thermal-low monsoon coupling scale `m^2 s^-1 K^-1` (Gill 1980; Holton & Hakim 2013 §4.3).
-const MONSOON_THERMAL_GRADIENT_SCALE_M2_S_K: f64 = 4.0e5;
-const MONSOON_WIND_CAP_M_S: f64 = 6.0;
-/// Boundary-layer Ekman cross-isobar deflection toward low pressure, radians (~30 deg).
-const EKMAN_FRICTION_DEFLECTION_RAD: f64 = PI / 6.0;
-/// Surface ocean wind-drift ratio and Ekman deflection (Vallis 2017 §2.12).
-const OCEAN_EKMAN_DRIFT_RATIO: f64 = 0.035;
-const OCEAN_EKMAN_DEFLECTION_RAD: f64 = 35.0 * PI / 180.0;
-/// Equatorial Coriolis regularization latitude for thermal wind (10 deg; Gill 1980).
-const THERMAL_WIND_EQUATORIAL_REG_LAT_RAD: f64 = 10.0 * PI / 180.0;
-const THERMAL_WIND_SHEAR_CAP_M_S: f64 = 60.0;
-/// Global mean atmospheric water-vapor residence time, seconds (~8.5 days; Trenberth 1998).
-const BASE_VAPOR_RESIDENCE_SECONDS: f64 = 8.5 * MEAN_SOLAR_DAY_SECONDS;
-/// Supersaturation condensation relaxation time, seconds (6 hours).
-const SUPERSATURATION_CONDENSATION_SECONDS: f64 = 6.0 * 3_600.0;
-const CONDENSATION_RELATIVE_HUMIDITY_THRESHOLD: f64 = 0.85;
-/// Characteristic orographic uplift condensation scale height, metres (Smith & Barstad 2004).
-const OROGRAPHIC_CONDENSATION_SCALE_HEIGHT_M: f64 = 650.0;
-/// Minimum surface wind speed in bulk aerodynamic ocean evaporation, `m s^-1`.
-const BULK_EVAPORATION_MIN_WIND_M_S: f64 = 2.5;
-/// Upwind finite-volume moisture transport relaxation sweep cap per month.
-const MOISTURE_GAUSS_SEIDEL_SWEEPS: usize = 256;
-/// Convergence tolerance on per-cell relative humidity update and global E/P closure.
-const MOISTURE_RELATIVE_TOLERANCE: f64 = 1.0e-4;
-const MOISTURE_GLOBAL_CLOSURE_TOLERANCE: f64 = 5.0e-3;
-
-struct MonthSolution {
-    air_temp_c: Vec<f32>,
-    sst_c: Vec<f32>,
-    olr_w_m2: Vec<f32>,
-    near_wind: Vec<[f32; 3]>,
-    upper_wind: Vec<[f32; 3]>,
-    shear: Vec<[f32; 3]>,
-    ocean_current: Vec<[f32; 3]>,
-    humidity: Vec<f32>,
-    evaporation_mm_day: Vec<f32>,
-    precipitation_mm_day: Vec<f32>,
-    orographic_mm_day: Vec<f32>,
-    mean_evap_mm_day: f64,
-    mean_precip_mm_day: f64,
-    mean_asr_w_m2: f64,
-    mean_olr_w_m2: f64,
-}
-
-struct VoronoiTopology {
-    /// Adjacency CSR over `surface.cells()` storing `(neighbor_cell, edge_index, sign_from_i_to_j)`.
-    offsets: Vec<usize>,
-    neighbors: Vec<(u32, u32, f32)>,
-    areas_m2: Vec<f64>,
-    total_area_m2: f64,
-    edge_lengths_m: Vec<f64>,
-    edge_conductances_w_k: Vec<f64>,
-    edge_normals: Vec<[f64; 3]>,
-    cell_lat_rad: Vec<f64>,
-    cell_east: Vec<[f64; 3]>,
-    cell_north: Vec<[f64; 3]>,
-    cell_radial: Vec<[f64; 3]>,
-    terrain_gradient: Vec<[f64; 3]>,
-}
-
-impl VoronoiTopology {
-    fn build(
-        surface: &SphericalSurfaceSnapshot,
-        orography_m: &[f64],
-        cancellation: &BuildCancellation,
-    ) -> Result<Self, AtlasGenerationError> {
-        let cells = surface.cells();
-        let edges = surface.edges();
-        let n = cells.len();
-        let radius_m = surface.radius().get();
-        let diffusivity_w_k = NORTH_MERIDIONAL_DIFFUSIVITY_W_M2_K * radius_m * radius_m;
-
-        let mut degrees = vec![0usize; n];
-        for edge in edges {
-            degrees[edge.cells[0].raw() as usize] += 1;
-            degrees[edge.cells[1].raw() as usize] += 1;
-        }
-        let mut offsets = Vec::with_capacity(n + 1);
-        let mut cursor = 0usize;
-        for &deg in &degrees {
-            offsets.push(cursor);
-            cursor += deg;
-        }
-        offsets.push(cursor);
-        let mut neighbors = vec![(0u32, 0u32, 0.0f32); cursor];
-        let mut fill = offsets[..n].to_vec();
-
-        let mut edge_lengths_m = Vec::with_capacity(edges.len());
-        let mut edge_conductances_w_k = Vec::with_capacity(edges.len());
-        let mut edge_normals = Vec::with_capacity(edges.len());
-        for (edge_idx, edge) in edges.iter().enumerate() {
-            if edge_idx % 1024 == 0 {
-                check_cancelled(cancellation)?;
-            }
-            let a = edge.cells[0].raw() as usize;
-            let b = edge.cells[1].raw() as usize;
-            let length = edge.length.get();
-            let dist = edge.center_distance.get().max(1.0);
-            edge_lengths_m.push(length);
-            edge_conductances_w_k.push(diffusivity_w_k * length / dist);
-            edge_normals.push(edge.normal_from_first.components());
-
-            neighbors[fill[a]] = (b as u32, edge_idx as u32, 1.0);
-            fill[a] += 1;
-            neighbors[fill[b]] = (a as u32, edge_idx as u32, -1.0);
-            fill[b] += 1;
-        }
-
-        let mut areas_m2 = Vec::with_capacity(n);
-        let mut total_area_m2 = 0.0;
-        let mut cell_lat_rad = Vec::with_capacity(n);
-        let mut cell_east = Vec::with_capacity(n);
-        let mut cell_north = Vec::with_capacity(n);
-        let mut cell_radial = Vec::with_capacity(n);
-        for (i, cell) in cells.iter().enumerate() {
-            if i % 1024 == 0 {
-                check_cancelled(cancellation)?;
-            }
-            let area = cell.area.get();
-            areas_m2.push(area);
-            total_area_m2 += area;
-            let radial = cell.centroid.components();
-            let (east, north) = canonical_east_north_basis(cell.centroid);
-            cell_lat_rad.push(radial[2].clamp(-1.0, 1.0).asin());
-            cell_east.push(east);
-            cell_north.push(north);
-            cell_radial.push(radial);
-        }
-
-        let mut topo = Self {
-            offsets,
-            neighbors,
-            areas_m2,
-            total_area_m2,
-            edge_lengths_m,
-            edge_conductances_w_k,
-            edge_normals,
-            cell_lat_rad,
-            cell_east,
-            cell_north,
-            cell_radial,
-            terrain_gradient: vec![[0.0; 3]; n],
-        };
-        topo.terrain_gradient = topo.gradient_tangent(orography_m);
-        Ok(topo)
-    }
-
-    /// Gauss–Green finite-volume tangent gradient on the Voronoi surface.
-    fn gradient_tangent(&self, field: &[f64]) -> Vec<[f64; 3]> {
-        let n = self.areas_m2.len();
-        let mut grad = vec![[0.0; 3]; n];
-        for i in 0..n {
-            let fi = field[i];
-            let inv_area = 1.0 / self.areas_m2[i];
-            let mut acc = [0.0_f64; 3];
-            for &(j, edge_idx, sign) in &self.neighbors[self.offsets[i]..self.offsets[i + 1]] {
-                let df = 0.5 * (field[j as usize] - fi);
-                let w = df * self.edge_lengths_m[edge_idx as usize] * f64::from(sign);
-                let normal = self.edge_normals[edge_idx as usize];
-                acc[0] += w * normal[0];
-                acc[1] += w * normal[1];
-                acc[2] += w * normal[2];
-            }
-            let raw = [acc[0] * inv_area, acc[1] * inv_area, acc[2] * inv_area];
-            grad[i] = project_tangent(raw, self.cell_radial[i]);
-        }
-        grad
-    }
-
-    /// Solves `(diag_b[i] * A[i] + L_diff) x = diag_b[i] * A[i] * rhs[i]` by
-    /// Jacobi-preconditioned conjugate gradients on the SPD graph Laplacian.
-    fn solve_diffusive_ebm(&self, diag_b: &[f64], rhs: &[f64]) -> Vec<f64> {
-        let n = self.areas_m2.len();
-        let mut x = rhs.to_vec();
-        let mut diag = vec![0.0_f64; n];
-        let mut b_vec = vec![0.0_f64; n];
-        for i in 0..n {
-            let ba = diag_b[i] * self.areas_m2[i];
-            b_vec[i] = ba * rhs[i];
-            let mut sum_g = 0.0_f64;
-            for &(_, edge_idx, _) in &self.neighbors[self.offsets[i]..self.offsets[i + 1]] {
-                sum_g += self.edge_conductances_w_k[edge_idx as usize];
-            }
-            diag[i] = ba + sum_g;
-        }
-        let apply = |v: &[f64], out: &mut [f64]| {
-            for i in 0..n {
-                let vi = v[i];
-                let mut acc = diag[i] * vi;
-                for &(j, edge_idx, _) in &self.neighbors[self.offsets[i]..self.offsets[i + 1]] {
-                    acc -= self.edge_conductances_w_k[edge_idx as usize] * v[j as usize];
-                }
-                out[i] = acc;
-            }
-        };
-
-        let mut ap = vec![0.0_f64; n];
-        apply(&x, &mut ap);
-        let mut r = vec![0.0_f64; n];
-        let mut z = vec![0.0_f64; n];
-        let mut p = vec![0.0_f64; n];
-        let mut b_norm_sq = 0.0_f64;
-        let mut r_norm_sq = 0.0_f64;
-        let mut rz_old = 0.0_f64;
-        for i in 0..n {
-            let ri = b_vec[i] - ap[i];
-            let zi = ri / diag[i];
-            r[i] = ri;
-            z[i] = zi;
-            p[i] = zi;
-            b_norm_sq += b_vec[i] * b_vec[i];
-            r_norm_sq += ri * ri;
-            rz_old += ri * zi;
-        }
-        let tol_sq = EBM_CG_RELATIVE_TOLERANCE * EBM_CG_RELATIVE_TOLERANCE * b_norm_sq.max(1.0);
-        if r_norm_sq <= tol_sq || rz_old <= 0.0 {
-            return x;
-        }
-        for _ in 0..EBM_CG_MAX_ITERATIONS {
-            apply(&p, &mut ap);
-            let mut pap = 0.0_f64;
-            for i in 0..n {
-                pap += p[i] * ap[i];
-            }
-            if pap <= 0.0 {
-                break;
-            }
-            let alpha = rz_old / pap;
-            let mut r_sq = 0.0_f64;
-            let mut rz_new = 0.0_f64;
-            for i in 0..n {
-                x[i] += alpha * p[i];
-                let ri = r[i] - alpha * ap[i];
-                let zi = ri / diag[i];
-                r[i] = ri;
-                z[i] = zi;
-                r_sq += ri * ri;
-                rz_new += ri * zi;
-            }
-            if r_sq <= tol_sq || rz_new <= 0.0 {
-                break;
-            }
-            let beta = rz_new / rz_old;
-            for i in 0..n {
-                p[i] = z[i] + beta * p[i];
-            }
-            rz_old = rz_new;
-        }
-        x
-    }
-}
 
 /// Solves `ClimateModelProfile::DiagnosticSeasonalV1` directly on the Atlas source surface.
 pub(super) fn solve(
@@ -324,9 +60,10 @@ pub(super) fn solve(
 
     let mut orography_m = Vec::with_capacity(n);
     let mut ocean_fraction = Vec::with_capacity(n);
-    let mut land_et_fraction = Vec::with_capacity(n);
+    let mut dry_fraction = Vec::with_capacity(n);
     let mut published_land = Vec::with_capacity(n);
-    let mut surface_albedo = Vec::with_capacity(n);
+    let mut ocean_active = Vec::with_capacity(n);
+    let mut base_albedo = Vec::with_capacity(n);
     for i in 0..n {
         if i % 1024 == 0 {
             check_cancelled(cancellation)?;
@@ -336,123 +73,125 @@ pub(super) fn solve(
         let dry = f64::from(fields.dry_fraction[i]).clamp(0.0, 1.0);
         let orog =
             atmospheric_reference_surface_height_m(fields.exposed_elevation_m[i], land as f32);
-        let snow_prior = ((orog - P4_HIGHLAND_ALBEDO_RAMP_ONSET_M)
+        let highland_prior = ((orog - P4_HIGHLAND_ALBEDO_RAMP_ONSET_M)
             / P4_HIGHLAND_ALBEDO_RAMP_SPAN_M)
             .clamp(0.0, 1.0);
         let albedo = P4_OPEN_OCEAN_SURFACE_ALBEDO
             + P4_SNOW_FREE_LAND_SURFACE_ALBEDO_INCREMENT * land
-            + P4_HIGHLAND_SURFACE_ALBEDO_INCREMENT * snow_prior * land;
+            + P4_HIGHLAND_SURFACE_ALBEDO_INCREMENT * highland_prior * land;
+        let is_land = fields
+            .land_ocean()
+            .get(i)
+            .expect("validated land/ocean field")
+            == LandOceanKind::Land;
         orography_m.push(orog);
         ocean_fraction.push(ocean);
-        land_et_fraction
-            .push(dry * (1.0 - formation_runoff_fraction(fields.relative_permeability[i])));
-        published_land.push(
-            fields
-                .land_ocean()
-                .get(i)
-                .expect("validated land/ocean field")
-                == LandOceanKind::Land,
-        );
-        surface_albedo.push(albedo as f32);
+        dry_fraction.push(dry);
+        published_land.push(is_land);
+        ocean_active.push(!is_land);
+        base_albedo.push(albedo);
     }
 
-    let topo = VoronoiTopology::build(surface, &orography_m, cancellation)?;
+    let topo = topology::VoronoiTopology::build(surface, &orography_m, cancellation)?;
+    let ocean_coarse = topo.build_masked_coarse(&ocean_active);
+
     let axial_tilt_rad = f64::from(spec.axial_tilt_degrees()).to_radians();
     let temperature_offset_c = f64::from(spec.temperature_offset_c());
     let moisture_scale = f64::from(spec.moisture_scale());
-    let (air_storage_j_m2_k, mixed_layer_storage_j_m2_k) =
-        p4_seasonal_storage_heat_capacities_j_m2_k();
-
-    // Precompute monthly ASR and North-Coakley seasonal storage equilibrium targets per cell.
-    let mut asr_by_month = vec![vec![0.0_f64; n]; CLIMATE_MONTH_COUNT];
-    let mut eq_air_sl_by_month = vec![vec![0.0_f64; n]; CLIMATE_MONTH_COUNT];
-    let mut eq_sst_by_month = vec![vec![0.0_f64; n]; CLIMATE_MONTH_COUNT];
-    let mut longwave_slope = vec![0.0_f64; n];
-    let mut planetary_albedo_area_sum = 0.0_f64;
     let mut declinations = [0.0_f64; CLIMATE_MONTH_COUNT];
     for (month, decl) in declinations.iter_mut().enumerate() {
         let phase = TAU * (month as f64 + MONTH_PHASE_OFFSET) / CLIMATE_MONTH_COUNT as f64;
         *decl = axial_tilt_rad * (-phase.cos());
     }
 
-    for i in 0..n {
-        if i % 1024 == 0 {
-            check_cancelled(cancellation)?;
-        }
-        let lat = topo.cell_lat_rad[i];
-        let albedo = f64::from(surface_albedo[i]);
-        planetary_albedo_area_sum += planetary_albedo_from_surface(albedo) * topo.areas_m2[i];
+    // 1. Annual-mean Stommel (1948) ocean gyre driven by annual-mean planetary wind belts
+    // supplies discretely divergence-free ocean heat transport to the k=0 EBM.
+    let annual_belt_wind = wind::planetary_belt_wind(&topo, 0.0);
+    let annual_gyre = ocean::solve_stommel_gyre(
+        &topo,
+        &published_land,
+        &annual_belt_wind,
+        &ocean_coarse,
+        cancellation,
+    )?;
+    let mut linear_stats = annual_gyre.stats;
 
-        let mut cell_asr = [0.0_f64; CLIMATE_MONTH_COUNT];
-        for month in 0..CLIMATE_MONTH_COUNT {
-            let ins = daily_mean_insolation(lat, declinations[month]);
-            let asr = absorbed_shortwave_w_m2(ins, albedo);
-            cell_asr[month] = asr;
-            asr_by_month[month][i] = asr;
-        }
-        let annual_asr = cell_asr.iter().sum::<f64>() / CLIMATE_MONTH_COUNT as f64;
-        let annual_sl_c = (gray_equilibrium_surface_temperature_c(annual_asr)
-            + temperature_offset_c)
-            .clamp(P4_SURFACE_TARGET_RANGE_C[0], P4_SURFACE_TARGET_RANGE_C[1]);
-        let slope_b = gray_longwave_slope_w_m2_k(annual_sl_c);
-        longwave_slope[i] = slope_b;
-
-        let sst_months = seasonal_storage_equilibrium_temperature_c(
-            &cell_asr,
-            annual_sl_c,
-            slope_b,
-            mixed_layer_storage_j_m2_k,
-        );
-        let air_months = seasonal_storage_equilibrium_temperature_c(
-            &cell_asr,
-            annual_sl_c,
-            slope_b,
-            air_storage_j_m2_k + ocean_fraction[i] * mixed_layer_storage_j_m2_k,
-        );
-        for month in 0..CLIMATE_MONTH_COUNT {
-            eq_sst_by_month[month][i] = sst_months[month];
-            eq_air_sl_by_month[month][i] = air_months[month];
-        }
-    }
+    // 2. Converged periodic 12-month Fourier EBM with snow/ice albedo & ocean heat transport.
+    let ebm_sol = ebm::solve_periodic_ebm(
+        &topo,
+        &base_albedo,
+        &orography_m,
+        &ocean_fraction,
+        &declinations,
+        temperature_offset_c,
+        &annual_gyre.edge_heat_flux_w_k,
+        cancellation,
+    )?;
+    linear_stats.merge(ebm_sol.stats);
 
     let layout = ClimateLayerLayout::for_profile(ClimateModelProfile::DiagnosticSeasonalV1);
     let moisture_column_kg_m2 =
         layout.moisture_column_mass_per_area(ClimateLayerRole::LowerAtmosphere);
-    let layer_separation_m =
-        0.5 * (LOWER_ATMOSPHERE_REFERENCE_THICKNESS_M + UPPER_ATMOSPHERE_REFERENCE_THICKNESS_M);
+    let layer_separation_m = {
+        let thickness = |role| {
+            layout
+                .layers()
+                .iter()
+                .find(|l| l.role() == role)
+                .expect("DiagnosticSeasonalV1 declares atmosphere layer")
+                .reference_thickness_m()
+        };
+        0.5 * (thickness(ClimateLayerRole::LowerAtmosphere)
+            + thickness(ClimateLayerRole::UpperAtmosphere))
+    };
 
-    let solve_month = |month: usize| -> Result<MonthSolution, AtlasGenerationError> {
+    // 3. Monthly winds (planetary + Lindzen-Nigam monsoon + smooth thermal wind),
+    // combined Stommel gyre + surface Ekman currents, and conservative FV moisture balance.
+    let solve_month = |m: usize| -> Result<MonthOutputs, AtlasGenerationError> {
         check_cancelled(cancellation)?;
-        solve_single_month(
-            month,
-            declinations[month],
+        let winds = wind::diagnose_month_winds(
             &topo,
-            &orography_m,
-            &ocean_fraction,
-            &land_et_fraction,
-            &published_land,
-            &asr_by_month[month],
-            &eq_air_sl_by_month[month],
-            &eq_sst_by_month[month],
-            &longwave_slope,
-            moisture_column_kg_m2,
+            &ebm_sol.t_sl_by_month[m],
+            declinations[m],
             layer_separation_m,
+        );
+        let ocean_current = ocean::surface_current_with_ekman(
+            &topo,
+            &published_land,
+            &annual_gyre.geostrophic_current_m_s,
+            &winds.near_wind_f64,
+        );
+        let moist = moisture::solve_month_moisture(
+            &topo,
+            &ebm_sol.air_temp_c_by_month[m],
+            &ebm_sol.sst_c_by_month[m],
+            &ebm_sol.asr_by_month[m],
+            &ocean_fraction,
+            &dry_fraction,
+            &winds.near_wind_f64,
+            &winds.wind_speed,
+            moisture_column_kg_m2,
             moisture_scale,
             cancellation,
-        )
+        )?;
+        Ok(MonthOutputs {
+            winds,
+            ocean_current,
+            moist,
+        })
     };
 
     #[cfg(not(target_arch = "wasm32"))]
-    let months = (0..CLIMATE_MONTH_COUNT)
+    let month_outputs = (0..CLIMATE_MONTH_COUNT)
         .into_par_iter()
         .map(solve_month)
         .collect::<Result<Vec<_>, _>>()?;
     #[cfg(target_arch = "wasm32")]
-    let months = (0..CLIMATE_MONTH_COUNT)
+    let month_outputs = (0..CLIMATE_MONTH_COUNT)
         .map(solve_month)
         .collect::<Result<Vec<_>, _>>()?;
 
-    // Transpose month-major buffers into cell-major Monthly*Field containers.
+    // Transpose month-major solutions into cell-major Monthly*Field containers.
     let mut near_wind = vec![[[0.0_f32; 3]; CLIMATE_MONTH_COUNT]; n];
     let mut upper_wind = vec![[[0.0_f32; 3]; CLIMATE_MONTH_COUNT]; n];
     let mut shear = vec![[[0.0_f32; 3]; CLIMATE_MONTH_COUNT]; n];
@@ -465,30 +204,32 @@ pub(super) fn solve(
     let mut evap = vec![[0.0_f32; CLIMATE_MONTH_COUNT]; n];
     let mut precip = vec![[0.0_f32; CLIMATE_MONTH_COUNT]; n];
     let mut oro_precip = vec![[0.0_f32; CLIMATE_MONTH_COUNT]; n];
-    let zero_scalar = vec![[0.0_f32; CLIMATE_MONTH_COUNT]; n];
+    let mut lower_height = vec![[0.0_f32; CLIMATE_MONTH_COUNT]; n];
+    let mut ssh_anomaly = vec![[0.0_f32; CLIMATE_MONTH_COUNT]; n];
 
     let mut annual_evap = 0.0_f64;
     let mut annual_precip = 0.0_f64;
-    let mut annual_asr = 0.0_f64;
-    let mut annual_olr = 0.0_f64;
-    for (m, sol) in months.iter().enumerate() {
-        annual_evap += sol.mean_evap_mm_day / CLIMATE_MONTH_COUNT as f64;
-        annual_precip += sol.mean_precip_mm_day / CLIMATE_MONTH_COUNT as f64;
-        annual_asr += sol.mean_asr_w_m2 / CLIMATE_MONTH_COUNT as f64;
-        annual_olr += sol.mean_olr_w_m2 / CLIMATE_MONTH_COUNT as f64;
+    let mut total_moisture_passes = 0u64;
+    for (m, out) in month_outputs.iter().enumerate() {
+        linear_stats.merge(out.moist.linear_stats);
+        total_moisture_passes = total_moisture_passes.saturating_add(out.moist.newton_passes);
+        annual_evap += out.moist.mean_evap_mm_day / CLIMATE_MONTH_COUNT as f64;
+        annual_precip += out.moist.mean_precip_mm_day / CLIMATE_MONTH_COUNT as f64;
         for i in 0..n {
-            near_wind[i][m] = sol.near_wind[i];
-            upper_wind[i][m] = sol.upper_wind[i];
-            shear[i][m] = sol.shear[i];
-            ocean_current[i][m] = sol.ocean_current[i];
-            air_temp[i][m] = sol.air_temp_c[i];
-            sst[i][m] = sol.sst_c[i];
-            asr_field[i][m] = asr_by_month[m][i] as f32;
-            olr_field[i][m] = sol.olr_w_m2[i];
-            humidity[i][m] = sol.humidity[i];
-            evap[i][m] = sol.evaporation_mm_day[i];
-            precip[i][m] = sol.precipitation_mm_day[i];
-            oro_precip[i][m] = sol.orographic_mm_day[i];
+            near_wind[i][m] = out.winds.near_wind[i];
+            upper_wind[i][m] = out.winds.upper_wind[i];
+            shear[i][m] = out.winds.shear[i];
+            ocean_current[i][m] = out.ocean_current[i];
+            air_temp[i][m] = ebm_sol.air_temp_c_by_month[m][i];
+            sst[i][m] = ebm_sol.sst_c_by_month[m][i];
+            asr_field[i][m] = ebm_sol.asr_by_month[m][i] as f32;
+            olr_field[i][m] = ebm_sol.olr_by_month[m][i];
+            humidity[i][m] = out.moist.humidity[i];
+            evap[i][m] = out.moist.evaporation_mm_day[i];
+            precip[i][m] = out.moist.precipitation_mm_day[i];
+            oro_precip[i][m] = out.moist.orographic_mm_day[i];
+            lower_height[i][m] = out.winds.lower_height_anomaly_m[i];
+            ssh_anomaly[i][m] = annual_gyre.ssh_anomaly_m[i];
         }
     }
 
@@ -507,7 +248,7 @@ pub(super) fn solve(
         MonthlyScalarField::from_values_cancellable(air_temp, &cancelled)
             .map_err(map_climate_err)?,
         MonthlyScalarField::from_values_cancellable(sst, &cancelled).map_err(map_climate_err)?,
-        surface_albedo,
+        ebm_sol.surface_albedo,
         MonthlyScalarField::from_values_cancellable(asr_field, &cancelled)
             .map_err(map_climate_err)?,
         MonthlyScalarField::from_values_cancellable(olr_field, &cancelled)
@@ -518,9 +259,9 @@ pub(super) fn solve(
         MonthlyScalarField::from_values_cancellable(precip, &cancelled).map_err(map_climate_err)?,
         MonthlyScalarField::from_values_cancellable(oro_precip, &cancelled)
             .map_err(map_climate_err)?,
-        MonthlyScalarField::from_values_cancellable(zero_scalar.clone(), &cancelled)
+        MonthlyScalarField::from_values_cancellable(lower_height, &cancelled)
             .map_err(map_climate_err)?,
-        MonthlyScalarField::from_values_cancellable(zero_scalar, &cancelled)
+        MonthlyScalarField::from_values_cancellable(ssh_anomaly, &cancelled)
             .map_err(map_climate_err)?,
         &cancelled,
     )
@@ -555,30 +296,48 @@ pub(super) fn solve(
 
     let dense_state_bytes = expected_diagnostic_climate_dense_state_bytes(n as u32)
         .ok_or_else(|| AtlasGenerationError::Geometry("diagnostic byte budget overflow".into()))?;
+    // Honest solver telemetry: real Krylov iteration count, Newton passes, and measured residuals.
     let solve_report = ClimateSolveReport::new(
         1,
         CLIMATE_MONTH_COUNT as u64,
-        CLIMATE_MONTH_COUNT as u64,
-        0,
-        0.0,
-        0.0,
+        total_moisture_passes.max(CLIMATE_MONTH_COUNT as u64),
+        linear_stats.iterations.max(1),
+        linear_stats.initial_residual,
+        linear_stats.final_residual,
         0.0,
         dense_state_bytes,
     )
     .map_err(|e| AtlasGenerationError::Geometry(e.to_string()))?;
 
-    let planetary_albedo = (planetary_albedo_area_sum / topo.total_area_m2).clamp(0.0, 1.0);
+    let moisture_rel_err = water_cycle_relative_imbalance(annual_evap, annual_precip);
+    let energy_rel_err = if ebm_sol.annual_asr_global_mean_w_m2 > 0.0 {
+        (ebm_sol.annual_asr_global_mean_w_m2 - ebm_sol.annual_olr_global_mean_w_m2).abs()
+            / ebm_sol.annual_asr_global_mean_w_m2
+    } else {
+        0.0
+    };
+    if moisture_rel_err > GLOBAL_CIRCULATION_BUDGET_RELATIVE_ERROR_MAX {
+        return Err(AtlasGenerationError::Geometry(format!(
+            "diagnostic moisture balance failed closure: rel_err={moisture_rel_err:.3e}"
+        )));
+    }
+    if energy_rel_err > GLOBAL_CIRCULATION_ENERGY_RELATIVE_ERROR_MAX {
+        return Err(AtlasGenerationError::Geometry(format!(
+            "diagnostic TOA energy balance failed closure: rel_err={energy_rel_err:.3e}"
+        )));
+    }
+
     let budget_report = ClimateBudgetReport::new_with_climatology(
         0.0,
         0.0,
-        0.0,
-        0.0,
+        moisture_rel_err,
+        energy_rel_err,
         0.0,
         annual_evap,
         annual_precip,
-        annual_asr,
-        annual_olr,
-        planetary_albedo,
+        ebm_sol.annual_asr_global_mean_w_m2,
+        ebm_sol.annual_olr_global_mean_w_m2,
+        ebm_sol.planetary_albedo_global_mean,
     )
     .map_err(|e| AtlasGenerationError::Geometry(e.to_string()))?;
 
@@ -607,424 +366,21 @@ pub(super) fn solve(
         cancellation,
     )?;
     log::debug!(
-        "Atlas diagnostic seasonal climate ms={}",
-        total_timer.elapsed().as_millis()
+        "Atlas diagnostic seasonal climate ms={} krylov_iters={} max_res={:.2e} moisture_passes={} toa_net={:+.4}W/m2 ep_imbalance={:.2e}",
+        total_timer.elapsed().as_millis(),
+        linear_stats.iterations,
+        linear_stats.final_residual,
+        total_moisture_passes,
+        ebm_sol.annual_asr_global_mean_w_m2 - ebm_sol.annual_olr_global_mean_w_m2,
+        moisture_rel_err,
     );
     Ok((snapshot, quality_report, forcing_fingerprint))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn solve_single_month(
-    month: usize,
-    declination_rad: f64,
-    topo: &VoronoiTopology,
-    orography_m: &[f64],
-    ocean_fraction: &[f64],
-    land_et_fraction: &[f64],
-    published_land: &[bool],
-    asr_w_m2: &[f64],
-    eq_air_sl_c: &[f64],
-    eq_sst_c: &[f64],
-    longwave_slope: &[f64],
-    moisture_column_kg_m2: f64,
-    layer_separation_m: f64,
-    moisture_scale: f64,
-    cancellation: &BuildCancellation,
-) -> Result<MonthSolution, AtlasGenerationError> {
-    let n = topo.areas_m2.len();
-    let _ = month;
-
-    // 1. Flux-conserving spherical heat-transport EBM (North 1975) using the exact
-    // linearized OLR slope `B_i` at each cell's local radiative target so global
-    // area-weighted `ASR - OLR` closes identically.
-    let mut b_air_month = Vec::with_capacity(n);
-    for i in 0..n {
-        let eq_air_at_elev =
-            eq_air_sl_c[i] - CLIMATE_OROGRAPHIC_LAPSE_RATE_C_PER_M * orography_m[i];
-        b_air_month.push(gray_longwave_slope_w_m2_k(eq_air_at_elev));
-    }
-    let t_sl = topo.solve_diffusive_ebm(&b_air_month, eq_air_sl_c);
-    check_cancelled(cancellation)?;
-    let t_sst_raw = topo.solve_diffusive_ebm(longwave_slope, eq_sst_c);
-    check_cancelled(cancellation)?;
-
-    let mut air_temp_c = Vec::with_capacity(n);
-    let mut sst_c = Vec::with_capacity(n);
-    let mut olr_w_m2 = Vec::with_capacity(n);
-    let mut mean_asr_sum = 0.0_f64;
-    let mut mean_olr_sum = 0.0_f64;
-    for i in 0..n {
-        let lapse = CLIMATE_OROGRAPHIC_LAPSE_RATE_C_PER_M * orography_m[i];
-        let air_c = (t_sl[i] - lapse).clamp(P4_AIR_TARGET_RANGE_C[0], P4_AIR_TARGET_RANGE_C[1]);
-        let eq_air_at_elev = eq_air_sl_c[i] - lapse;
-        let olr = linearized_outgoing_longwave_w_m2(asr_w_m2[i], eq_air_at_elev, air_c);
-        let sst = t_sst_raw[i].clamp(f64::from(LIQUID_MIXED_LAYER_MIN_C), 60.0);
-        air_temp_c.push(air_c as f32);
-        sst_c.push(sst as f32);
-        olr_w_m2.push(olr as f32);
-        mean_asr_sum += asr_w_m2[i] * topo.areas_m2[i];
-        mean_olr_sum += olr * topo.areas_m2[i];
-    }
-
-    // 2. Diagnostic near-surface wind, thermal monsoon, thermal-wind shear, and Ekman drift.
-    let grad_t_sl = topo.gradient_tangent(&t_sl);
-    let itcz_lat_rad = ITCZ_DECLINATION_SHIFT_FACTOR * declination_rad;
-    let f0 = 2.0 * EARTH_ROTATION_RATE_RAD_S * THERMAL_WIND_EQUATORIAL_REG_LAT_RAD.sin();
-
-    let mut near_wind_f64 = Vec::with_capacity(n);
-    let mut near_wind = Vec::with_capacity(n);
-    let mut upper_wind = Vec::with_capacity(n);
-    let mut shear = Vec::with_capacity(n);
-    let mut ocean_current = Vec::with_capacity(n);
-    let mut wind_speed = Vec::with_capacity(n);
-
-    for i in 0..n {
-        let lat = topo.cell_lat_rad[i];
-        let east = topo.cell_east[i];
-        let north = topo.cell_north[i];
-        let radial = topo.cell_radial[i];
-
-        // Planetary three-cell wind in ITCZ-shifted coordinates.
-        let phi_eff = (lat - itcz_lat_rad).clamp(-0.5 * PI, 0.5 * PI);
-        let abs_deg = phi_eff.abs().to_degrees();
-        let hemi_eff = if phi_eff >= 0.0 { 1.0 } else { -1.0 };
-        let (u_belt, v_belt) = if abs_deg <= 30.0 {
-            let frac = abs_deg / 30.0;
-            (
-                -TRADE_WIND_ZONAL_PEAK_M_S * (0.5 * PI * frac).cos(),
-                -HADLEY_MERIDIONAL_PEAK_M_S * hemi_eff * (PI * frac).sin(),
-            )
-        } else if abs_deg <= 60.0 {
-            let frac = (abs_deg - 30.0) / 30.0;
-            (
-                WESTERLY_ZONAL_PEAK_M_S * (PI * frac).sin(),
-                FERREL_MERIDIONAL_PEAK_M_S * hemi_eff * (PI * frac).sin(),
-            )
-        } else {
-            let frac = ((abs_deg - 60.0) / 30.0).min(1.0);
-            (
-                -POLAR_EASTERLY_ZONAL_PEAK_M_S * (PI * frac).sin(),
-                -POLAR_MERIDIONAL_PEAK_M_S * hemi_eff * (PI * frac).sin(),
-            )
-        };
-
-        // Thermal monsoon flow driven by horizontal temperature gradient with Ekman friction turn.
-        let gt_e = dot(grad_t_sl[i], east);
-        let gt_n = dot(grad_t_sl[i], north);
-        let hemi = if lat >= 0.0 { 1.0 } else { -1.0 };
-        let raw_e = MONSOON_THERMAL_GRADIENT_SCALE_M2_S_K * gt_e;
-        let raw_n = MONSOON_THERMAL_GRADIENT_SCALE_M2_S_K * gt_n;
-        let raw_mag = raw_e.hypot(raw_n);
-        let cap_scale = if raw_mag > MONSOON_WIND_CAP_M_S {
-            MONSOON_WIND_CAP_M_S / raw_mag
-        } else {
-            1.0
-        };
-        let (mon_e, mon_n) = rotate_right(
-            raw_e * cap_scale,
-            raw_n * cap_scale,
-            hemi * EKMAN_FRICTION_DEFLECTION_RAD,
-        );
-
-        let u_e = u_belt + mon_e;
-        let u_n = v_belt + mon_n;
-        let u_vec = project_tangent(
-            [
-                u_e * east[0] + u_n * north[0],
-                u_e * east[1] + u_n * north[1],
-                u_e * east[2] + u_n * north[2],
-            ],
-            radial,
-        );
-        wind_speed.push((u_e * u_e + u_n * u_n).sqrt());
-        near_wind_f64.push(u_vec);
-        let near_f32 = [u_vec[0] as f32, u_vec[1] as f32, u_vec[2] as f32];
-        near_wind.push(near_f32);
-
-        // Thermal-wind vertical shear: Delta u = (g * Delta z / (f_eff * T_K)) * (k x grad T_sl).
-        // In local (east, north): k x (gt_e, gt_n) = (-gt_n, gt_e).
-        let f_coriolis = 2.0 * EARTH_ROTATION_RATE_RAD_S * lat.sin();
-        let f_eff = hemi * (f_coriolis * f_coriolis + f0 * f0).sqrt();
-        let t_kelvin = (t_sl[i] + CELSIUS_TO_KELVIN_OFFSET_K).max(180.0);
-        let coeff = STANDARD_GRAVITY_M_S2 * layer_separation_m / (f_eff * t_kelvin);
-        let mut sh_e = coeff * (-gt_n);
-        let mut sh_n = coeff * gt_e;
-        let sh_mag = sh_e.hypot(sh_n);
-        if sh_mag > THERMAL_WIND_SHEAR_CAP_M_S {
-            let scale = THERMAL_WIND_SHEAR_CAP_M_S / sh_mag;
-            sh_e *= scale;
-            sh_n *= scale;
-        }
-        let sh_vec = project_tangent(
-            [
-                sh_e * east[0] + sh_n * north[0],
-                sh_e * east[1] + sh_n * north[1],
-                sh_e * east[2] + sh_n * north[2],
-            ],
-            radial,
-        );
-        let up_vec = [
-            f64::from(near_f32[0]) + sh_vec[0],
-            f64::from(near_f32[1]) + sh_vec[1],
-            f64::from(near_f32[2]) + sh_vec[2],
-        ];
-        let up_f32 = [up_vec[0] as f32, up_vec[1] as f32, up_vec[2] as f32];
-        // Exact float identity: shear = upper - near_surface.
-        let sh_f32 = [
-            up_f32[0] - near_f32[0],
-            up_f32[1] - near_f32[1],
-            up_f32[2] - near_f32[2],
-        ];
-        upper_wind.push(up_f32);
-        shear.push(sh_f32);
-
-        // Wind-driven Ekman ocean current; strictly zero on published land cells.
-        if published_land[i] {
-            ocean_current.push([0.0; 3]);
-        } else {
-            let (oc_e, oc_n) = rotate_right(
-                u_e * OCEAN_EKMAN_DRIFT_RATIO,
-                u_n * OCEAN_EKMAN_DRIFT_RATIO,
-                hemi * OCEAN_EKMAN_DEFLECTION_RAD,
-            );
-            let oc_vec = project_tangent(
-                [
-                    oc_e * east[0] + oc_n * north[0],
-                    oc_e * east[1] + oc_n * north[1],
-                    oc_e * east[2] + oc_n * north[2],
-                ],
-                radial,
-            );
-            ocean_current.push([oc_vec[0] as f32, oc_vec[1] as f32, oc_vec[2] as f32]);
-        }
-    }
-
-    check_cancelled(cancellation)?;
-
-    // 3. Conservative upwind finite-volume moisture transport with Smith–Barstad orographic rain.
-    // Edge volume flux M_q * L_e * u_n (kg s^-1 per unit q).
-    let mut edge_volume_flux = vec![0.0_f64; topo.edge_lengths_m.len()];
-    for i in 0..n {
-        let ui = near_wind_f64[i];
-        for &(j, edge_idx, sign) in &topo.neighbors[topo.offsets[i]..topo.offsets[i + 1]] {
-            if sign > 0.0 {
-                let uj = near_wind_f64[j as usize];
-                let u_mid = [
-                    0.5 * (ui[0] + uj[0]),
-                    0.5 * (ui[1] + uj[1]),
-                    0.5 * (ui[2] + uj[2]),
-                ];
-                let un = dot(u_mid, topo.edge_normals[edge_idx as usize]);
-                edge_volume_flux[edge_idx as usize] =
-                    moisture_column_kg_m2 * topo.edge_lengths_m[edge_idx as usize] * un;
-            }
-        }
-    }
-
-    let mut q_sat_air = Vec::with_capacity(n);
-    let mut q_sat_sst = Vec::with_capacity(n);
-    let mut evap_coeff = Vec::with_capacity(n);
-    let mut k_bg = Vec::with_capacity(n);
-    let mut k_oro = Vec::with_capacity(n);
-    let mut q = Vec::with_capacity(n);
-
-    for i in 0..n {
-        let qs_air = saturation_specific_humidity_kg_kg(f64::from(air_temp_c[i]));
-        let qs_sst = saturation_specific_humidity_kg_kg(f64::from(sst_c[i]));
-        q_sat_air.push(qs_air);
-        q_sat_sst.push(qs_sst);
-
-        let bulk_speed = wind_speed[i].max(BULK_EVAPORATION_MIN_WIND_M_S);
-        // Bulk ocean evaporation coefficient in kg m^-2 s^-1 per unit (q_sat - q).
-        evap_coeff.push(
-            ocean_fraction[i]
-                * moisture_scale
-                * BULK_MOISTURE_TRANSFER_COEFFICIENT
-                * P4_REFERENCE_AIR_DENSITY_KG_M3
-                * bulk_speed,
-        );
-
-        let lat = topo.cell_lat_rad[i];
-        let d_itcz_deg = (lat - itcz_lat_rad).to_degrees().abs();
-        let abs_lat_deg = lat.abs().to_degrees();
-        let itcz_boost = 1.6 * (-(d_itcz_deg / 12.0).powi(2)).exp();
-        let subtrop_dry = 1.0 - 0.65 * (-((d_itcz_deg - 27.0) / 10.0).powi(2)).exp();
-        let storm_boost = 0.8 * (-((abs_lat_deg - 50.0) / 12.0).powi(2)).exp();
-        let rate_bg = (subtrop_dry + itcz_boost + storm_boost) / BASE_VAPOR_RESIDENCE_SECONDS;
-        k_bg.push(rate_bg);
-
-        // Smith & Barstad (2004) upslope orographic condensation rate.
-        let w_oro = dot(near_wind_f64[i], topo.terrain_gradient[i]).max(0.0);
-        k_oro.push(w_oro / OROGRAPHIC_CONDENSATION_SCALE_HEIGHT_M);
-
-        q.push((0.65 * qs_air).min(P4_MAX_SPECIFIC_HUMIDITY_KG_KG));
-    }
-
-    // Gauss–Seidel upwind M-matrix relaxation for steady-state conservative column moisture.
-    // Each cell solves its exact 3-segment piecewise-linear monotonic balance equation
-    // so there is no threshold oscillation across `q_thresh` or `q_sat_sst`.
-    for sweep in 0..MOISTURE_GAUSS_SEIDEL_SWEEPS {
-        if sweep % 8 == 0 {
-            check_cancelled(cancellation)?;
-        }
-        let mut max_rel_delta = 0.0_f64;
-        for i in 0..n {
-            let area = topo.areas_m2[i];
-            let mut outflow = 0.0_f64;
-            let mut inflow_flux = 0.0_f64;
-            for &(j, edge_idx, sign) in &topo.neighbors[topo.offsets[i]..topo.offsets[i + 1]] {
-                let flux = edge_volume_flux[edge_idx as usize] * f64::from(sign);
-                if flux >= 0.0 {
-                    outflow += flux;
-                } else {
-                    inflow_flux += (-flux) * q[j as usize];
-                }
-            }
-            let one_minus_et = 1.0 - land_et_fraction[i];
-            let a0 = outflow + one_minus_et * (k_bg[i] + k_oro[i]) * moisture_column_kg_m2 * area;
-            let a_sat = one_minus_et
-                * (moisture_column_kg_m2 * area / SUPERSATURATION_CONDENSATION_SECONDS);
-            let a_evap = evap_coeff[i] * area;
-            let q_thresh = CONDENSATION_RELATIVE_HUMIDITY_THRESHOLD * q_sat_air[i];
-            let q_new =
-                solve_cell_moisture_root(a0, a_sat, q_thresh, a_evap, q_sat_sst[i], inflow_flux)
-                    .clamp(0.0, P4_MAX_SPECIFIC_HUMIDITY_KG_KG);
-            let denom_scale = q[i].abs().max(q_new.abs()).max(1.0e-7);
-            max_rel_delta = max_rel_delta.max((q_new - q[i]).abs() / denom_scale);
-            q[i] = q_new;
-        }
-        if max_rel_delta < MOISTURE_RELATIVE_TOLERANCE && sweep >= 15 {
-            let mut evap_sum = 0.0_f64;
-            let mut precip_sum = 0.0_f64;
-            for i in 0..n {
-                let qi = q[i];
-                let q_thresh = CONDENSATION_RELATIVE_HUMIDITY_THRESHOLD * q_sat_air[i];
-                let p_kg = (k_bg[i] + k_oro[i]) * moisture_column_kg_m2 * qi
-                    + ((qi - q_thresh).max(0.0) / SUPERSATURATION_CONDENSATION_SECONDS)
-                        * moisture_column_kg_m2;
-                let e_kg =
-                    evap_coeff[i] * (q_sat_sst[i] - qi).max(0.0) + land_et_fraction[i] * p_kg;
-                evap_sum += e_kg * topo.areas_m2[i];
-                precip_sum += p_kg * topo.areas_m2[i];
-            }
-            let scale = evap_sum.max(precip_sum);
-            if scale == 0.0
-                || (evap_sum - precip_sum).abs() / scale < MOISTURE_GLOBAL_CLOSURE_TOLERANCE
-            {
-                break;
-            }
-        }
-    }
-
-    // Diagnose final evaporation, total precipitation, and orographic share in mm/day.
-    let mut humidity = Vec::with_capacity(n);
-    let mut evaporation_mm_day = Vec::with_capacity(n);
-    let mut precipitation_mm_day = Vec::with_capacity(n);
-    let mut orographic_mm_day = Vec::with_capacity(n);
-    let mut evap_area_sum = 0.0_f64;
-    let mut precip_area_sum = 0.0_f64;
-    for i in 0..n {
-        let qi = q[i];
-        let q_thresh = CONDENSATION_RELATIVE_HUMIDITY_THRESHOLD * q_sat_air[i];
-        let p_bg_kg = k_bg[i] * moisture_column_kg_m2 * qi;
-        let p_sat_kg = ((qi - q_thresh).max(0.0) / SUPERSATURATION_CONDENSATION_SECONDS)
-            * moisture_column_kg_m2;
-        let p_oro_kg = k_oro[i] * moisture_column_kg_m2 * qi;
-        let p_total_kg = p_bg_kg + p_sat_kg + p_oro_kg;
-        let e_ocean_kg = evap_coeff[i] * (q_sat_sst[i] - qi).max(0.0);
-        let e_land_kg = land_et_fraction[i] * p_total_kg;
-        let e_total_kg = e_ocean_kg + e_land_kg;
-
-        let p_mm = p_total_kg * MEAN_SOLAR_DAY_SECONDS;
-        let p_oro_mm = (p_oro_kg * MEAN_SOLAR_DAY_SECONDS).min(p_mm);
-        let e_mm = e_total_kg * MEAN_SOLAR_DAY_SECONDS;
-
-        humidity.push(qi as f32);
-        evaporation_mm_day.push(e_mm as f32);
-        precipitation_mm_day.push(p_mm as f32);
-        orographic_mm_day.push(p_oro_mm as f32);
-        evap_area_sum += e_mm * topo.areas_m2[i];
-        precip_area_sum += p_mm * topo.areas_m2[i];
-    }
-
-    Ok(MonthSolution {
-        air_temp_c,
-        sst_c,
-        olr_w_m2,
-        near_wind,
-        upper_wind,
-        shear,
-        ocean_current,
-        humidity,
-        evaporation_mm_day,
-        precipitation_mm_day,
-        orographic_mm_day,
-        mean_evap_mm_day: evap_area_sum / topo.total_area_m2,
-        mean_precip_mm_day: precip_area_sum / topo.total_area_m2,
-        mean_asr_w_m2: mean_asr_sum / topo.total_area_m2,
-        mean_olr_w_m2: mean_olr_sum / topo.total_area_m2,
-    })
-}
-
-/// Solves the strictly increasing piecewise-linear cell moisture balance:
-/// `a0 * q + a_sat * max(0, q - q_thresh) - a_evap * max(0, q_sst - q) = inflow_flux`.
-fn solve_cell_moisture_root(
-    a0: f64,
-    a_sat: f64,
-    q_thresh: f64,
-    a_evap: f64,
-    q_sst: f64,
-    inflow_flux: f64,
-) -> f64 {
-    let eval = |q: f64| {
-        a0 * q + a_sat * (q - q_thresh).max(0.0) - a_evap * (q_sst - q).max(0.0) - inflow_flux
-    };
-    if eval(0.0) >= 0.0 {
-        return 0.0;
-    }
-    let (b1, b2) = if q_thresh <= q_sst {
-        (q_thresh, q_sst)
-    } else {
-        (q_sst, q_thresh)
-    };
-    // Segment 1: [0, b1] — below both thresholds (evaporation active, supersaturation inactive).
-    if eval(b1) >= 0.0 {
-        let denom = a0 + a_evap;
-        return if denom > 0.0 {
-            (inflow_flux + a_evap * q_sst) / denom
-        } else {
-            0.0
-        };
-    }
-    // Segment 2: [b1, b2] — above the smaller threshold only.
-    if eval(b2) >= 0.0 {
-        if q_thresh <= q_sst {
-            let denom = a0 + a_sat + a_evap;
-            return (inflow_flux + a_sat * q_thresh + a_evap * q_sst) / denom;
-        }
-        return if a0 > 0.0 { inflow_flux / a0 } else { b1 };
-    }
-    // Segment 3: [b2, inf) — above both thresholds (evaporation inactive, supersaturation active).
-    let denom = a0 + a_sat;
-    if denom > 0.0 {
-        (inflow_flux + a_sat * q_thresh) / denom
-    } else {
-        b2
-    }
-}
-
-fn project_tangent(vector: [f64; 3], radial: [f64; 3]) -> [f64; 3] {
-    let r = dot(vector, radial);
-    [
-        vector[0] - r * radial[0],
-        vector[1] - r * radial[1],
-        vector[2] - r * radial[2],
-    ]
-}
-
-fn rotate_right(east: f64, north: f64, angle_rad: f64) -> (f64, f64) {
-    let (sin, cos) = angle_rad.sin_cos();
-    (east * cos + north * sin, -east * sin + north * cos)
+struct MonthOutputs {
+    winds: wind::MonthWinds,
+    ocean_current: Vec<[f32; 3]>,
+    moist: moisture::MonthMoistureSolution,
 }
 
 fn diagnostic_forcing_fingerprint(
@@ -1033,7 +389,7 @@ fn diagnostic_forcing_fingerprint(
     spec: &ClimateSpec,
 ) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"sekai.diagnostic-seasonal-forcing.v1\0");
+    hasher.update(b"sekai.diagnostic-seasonal-forcing.v2\0");
     hasher.update(&surface_ref.fingerprint());
     hasher.update(&terrain_fingerprint);
     hasher.update(&spec.schema_version.to_le_bytes());
@@ -1050,7 +406,7 @@ fn diagnostic_input_fingerprint(
     quality_profile: NaturalQualityProfile,
 ) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"sekai.diagnostic-seasonal-input.v1\0");
+    hasher.update(b"sekai.diagnostic-seasonal-input.v2\0");
     hasher.update(&grid_fingerprint);
     hasher.update(&forcing_fingerprint);
     hasher.update(&model_fingerprint);
@@ -1103,8 +459,6 @@ mod tests {
             let [x, y, z] = cell.centroid.components();
             let lat_deg = z.asin().to_degrees();
             let lon_deg = y.atan2(x).to_degrees();
-            // One continent with a north-south mountain ridge around lon 0° to test
-            // thermal-wind shear, monsoons, and orographic rain shadows.
             let is_land = lat_deg.abs() < 65.0 && lon_deg.abs() < 50.0;
             if is_land {
                 let ridge = (-(lon_deg / 12.0).powi(2)).exp();
@@ -1174,23 +528,74 @@ mod tests {
         assert_eq!(snapshot.work_face_resolution(), None);
         snapshot.validate_against(&surface).unwrap();
 
+        // Honest solver telemetry: real iterations and tight converged residual.
+        let solve_rep = snapshot.solve_report();
+        assert!(solve_rep.linear_iterations() >= 10);
+        assert!(solve_rep.final_residual() <= 1.0e-6);
+
+        // Tight physical TOA and E/P closure.
         let budget = snapshot.budget_report();
         assert!(
-            budget.toa_net_radiation_global_mean_w_m2().abs() < 5.0,
-            "TOA net should close tightly: {}",
+            budget.toa_net_radiation_global_mean_w_m2().abs() < 0.05,
+            "converged EBM TOA net must close tightly: {}",
             budget.toa_net_radiation_global_mean_w_m2()
         );
         assert!(
-            budget.evaporation_precipitation_relative_imbalance() < 0.05,
-            "E/P imbalance must stay below 5%: {}",
+            budget.evaporation_precipitation_relative_imbalance() < 1.0e-6,
+            "E/P imbalance must close below 1e-6: {}",
             budget.evaporation_precipitation_relative_imbalance()
         );
-        assert!(budget.precipitation_global_mean_mm_day() > 0.5);
+        assert!(budget.precipitation_global_mean_mm_day() > 1.0);
+
+        // Check smooth equatorial thermal-wind shear (no sign-flip discontinuity at equator).
+        let shear = snapshot
+            .fields()
+            .vertical_wind_shear_m_s()
+            .unwrap()
+            .values();
+        let mut max_eq_jump = 0.0_f64;
+        for edge in surface.edges() {
+            let a = edge.cells[0].raw() as usize;
+            let b = edge.cells[1].raw() as usize;
+            let la = surface.cells()[a].centroid.components()[2]
+                .asin()
+                .to_degrees();
+            let lb = surface.cells()[b].centroid.components()[2]
+                .asin()
+                .to_degrees();
+            if la * lb <= 0.0 {
+                for m in 0..CLIMATE_MONTH_COUNT {
+                    let da = f64::from(shear[a][m][0] - shear[b][m][0]);
+                    let db = f64::from(shear[a][m][1] - shear[b][m][1]);
+                    let dc = f64::from(shear[a][m][2] - shear[b][m][2]);
+                    max_eq_jump = max_eq_jump.max((da * da + db * db + dc * dc).sqrt());
+                }
+            }
+        }
+        assert!(
+            max_eq_jump < 16.0,
+            "equatorial thermal-wind shear must be continuous: max_eq_jump={max_eq_jump:.2} m/s"
+        );
+
+        // Non-zero physically derived height anomaly and geostrophic SSH.
+        let max_ssh = snapshot
+            .fields()
+            .monthly_sea_surface_height_anomaly_m()
+            .values()
+            .iter()
+            .flat_map(|row| row.iter())
+            .fold(0.0_f32, |acc, &v| acc.max(v.abs()));
+        assert!(
+            max_ssh > 0.05 && max_ssh < 6.0,
+            "Stommel geostrophic SSH must be non-trivial and physical: max_ssh={max_ssh}"
+        );
 
         for required in [
             "evaporation-precipitation-relative-imbalance",
             "toa-net-radiation-global-mean-w-m2",
             "ocean-current-land-leakage-max-m-s",
+            "ocean-gyre-circulation-fraction",
+            "sea-surface-height-max-absolute-m",
             "low-latitude-easterly-fraction",
             "midlatitude-westerly-fraction",
             "seasonal-hemisphere-phase-fraction",
@@ -1274,8 +679,262 @@ mod tests {
             .sum::<f64>()
             / 12.0;
         assert!(
-            mean_eady > 0.05 && mean_eady.is_finite(),
-            "mid-latitude thermal-wind Eady rate must be positive: {mean_eady}"
+            mean_eady > 0.15 && mean_eady.is_finite(),
+            "mid-latitude thermal-wind Eady rate must be physically strong: {mean_eady}"
         );
+    }
+
+    #[test]
+    #[ignore = "Release census probe across canonical Atlas seeds 42 and 27276201"]
+    fn diagnostic_seasonal_climate_quality_census() {
+        use crate::generators::natural::{AtlasTerrainGenerator, AtlasTerrainRequest};
+        use crate::world::natural::climatological_annual_total_mm;
+        use crate::world::spatial::{canonical_east_north_basis, dot};
+
+        for (seed, profile) in [
+            (42u32, NaturalQualityProfile::Draft),
+            (27_276_201u32, NaturalQualityProfile::Standard),
+        ] {
+            let mut req = AtlasTerrainRequest::default();
+            req.author.seed = seed;
+            req.quality = profile;
+            let cancel = BuildCancellation::new();
+            let t0 = std::time::Instant::now();
+            let pub_snap = AtlasTerrainGenerator::generate(&req, &cancel).unwrap();
+            let elapsed_ms = t0.elapsed().as_millis();
+            let snap = &pub_snap.snapshot;
+            let surface = snap.surface();
+            let climate = snap.climate();
+            let fields = climate.fields();
+            let budget = climate.budget_report();
+            let solve = climate.solve_report();
+            let cells = surface.cells();
+
+            let mut eq_t_sum = 0.0_f64;
+            let mut eq_a = 0.0_f64;
+            let mut pole_t_sum = 0.0_f64;
+            let mut pole_a = 0.0_f64;
+            let mut land_amp_sum = 0.0_f64;
+            let mut land_amp_a = 0.0_f64;
+            let mut ocean_amp_sum = 0.0_f64;
+            let mut ocean_amp_a = 0.0_f64;
+            let mut n80_olr_jan = 0.0_f64;
+            let mut n80_olr_jul = 0.0_f64;
+            let mut n80_a = 0.0_f64;
+            let mut land_p_vals = Vec::new();
+            let mut land_p_sum = 0.0_f64;
+            let mut land_oro_sum = 0.0_f64;
+            let mut land_et_sum = 0.0_f64;
+            let mut land_a = 0.0_f64;
+            let mut land_dry_250 = 0.0_f64;
+            let mut ferrel_v_n = 0.0_f64;
+            let mut ferrel_a_n = 0.0_f64;
+            let mut ferrel_v_s = 0.0_f64;
+            let mut ferrel_a_s = 0.0_f64;
+            let mut jan_total_ke = 0.0_f64;
+            let mut jan_zonal_u = [0.0_f64; 18];
+            let mut jan_zonal_v = [0.0_f64; 18];
+            let mut jan_zonal_a = [0.0_f64; 18];
+            let mut jul_zonal_u = [0.0_f64; 18];
+            let mut jul_zonal_v = [0.0_f64; 18];
+            let mut jul_zonal_a = [0.0_f64; 18];
+
+            let air = fields.monthly_air_temperature_c().values();
+            let olr = fields.monthly_outgoing_longwave_w_m2().values();
+            let precip = fields.monthly_precipitation_mm_day().values();
+            let oro = fields.monthly_orographic_precipitation_mm_day().values();
+            let evap = fields.monthly_evaporation_mm_day().values();
+            let wind = fields.near_surface_wind_m_s().values();
+            let shear = fields.vertical_wind_shear_m_s().unwrap().values();
+            let ssh = fields.monthly_sea_surface_height_anomaly_m().values();
+
+            for (i, cell) in cells.iter().enumerate() {
+                let a = cell.area.get();
+                let lat = cell.centroid.components()[2].asin().to_degrees();
+                let (east, north) = canonical_east_north_basis(cell.centroid);
+                let is_land = snap.fields().land_ocean().get(i).unwrap() == LandOceanKind::Land;
+                let ann_t: f64 = air[i].iter().map(|&v| f64::from(v)).sum::<f64>() / 12.0;
+                let t_sl_ann = ann_t
+                    + if is_land {
+                        0.0065 * f64::from(snap.fields().exposed_elevation_m()[i].max(0.0))
+                    } else {
+                        0.0
+                    };
+                if lat.abs() <= 10.0 {
+                    eq_t_sum += t_sl_ann * a;
+                    eq_a += a;
+                }
+                if lat.abs() >= 75.0 {
+                    pole_t_sum += t_sl_ann * a;
+                    pole_a += a;
+                }
+                if lat >= 80.0 {
+                    n80_olr_jan += f64::from(olr[i][0]) * a;
+                    n80_olr_jul += f64::from(olr[i][6]) * a;
+                    n80_a += a;
+                }
+                if (40.0..=60.0).contains(&lat.abs()) {
+                    let t_min = air[i].iter().copied().fold(f32::INFINITY, f32::min);
+                    let t_max = air[i].iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    let amp = f64::from(t_max - t_min);
+                    if is_land {
+                        land_amp_sum += amp * a;
+                        land_amp_a += a;
+                    } else {
+                        ocean_amp_sum += amp * a;
+                        ocean_amp_a += a;
+                    }
+                }
+                if is_land {
+                    let p_yr = climatological_annual_total_mm(&precip[i]);
+                    let oro_yr = climatological_annual_total_mm(&oro[i]);
+                    let et_yr = climatological_annual_total_mm(&evap[i]);
+                    land_p_vals.push(p_yr);
+                    land_p_sum += p_yr * a;
+                    land_oro_sum += oro_yr * a;
+                    land_et_sum += et_yr * a;
+                    land_a += a;
+                    if p_yr < 250.0 {
+                        land_dry_250 += a;
+                    }
+                }
+                let ann_v: f64 = wind[i]
+                    .iter()
+                    .map(|w| dot(w.map(f64::from), north))
+                    .sum::<f64>()
+                    / 12.0;
+                if (40.0..=50.0).contains(&lat) {
+                    ferrel_v_n += ann_v * a;
+                    ferrel_a_n += a;
+                }
+                if (-50.0..=-40.0).contains(&lat) {
+                    ferrel_v_s += ann_v * a;
+                    ferrel_a_s += a;
+                }
+                let b = (((lat + 90.0) / 10.0).floor() as isize).clamp(0, 17) as usize;
+                let u_jan = dot(wind[i][0].map(f64::from), east);
+                let v_jan = dot(wind[i][0].map(f64::from), north);
+                jan_zonal_u[b] += u_jan * a;
+                jan_zonal_v[b] += v_jan * a;
+                jan_zonal_a[b] += a;
+                jan_total_ke += (u_jan * u_jan + v_jan * v_jan) * a;
+                let u_jul = dot(wind[i][6].map(f64::from), east);
+                let v_jul = dot(wind[i][6].map(f64::from), north);
+                jul_zonal_u[b] += u_jul * a;
+                jul_zonal_v[b] += v_jul * a;
+                jul_zonal_a[b] += a;
+            }
+            let mut jan_nz_ke = 0.0;
+            let mut jul_nz_ke = 0.0;
+            let mut jul_total_ke = 0.0;
+            for (i, cell) in cells.iter().enumerate() {
+                let a = cell.area.get();
+                let lat = cell.centroid.components()[2].asin().to_degrees();
+                let (east, north) = canonical_east_north_basis(cell.centroid);
+                let b = (((lat + 90.0) / 10.0).floor() as isize).clamp(0, 17) as usize;
+                let u_jan = dot(wind[i][0].map(f64::from), east) - jan_zonal_u[b] / jan_zonal_a[b];
+                let v_jan = dot(wind[i][0].map(f64::from), north) - jan_zonal_v[b] / jan_zonal_a[b];
+                jan_nz_ke += (u_jan * u_jan + v_jan * v_jan) * a;
+                let u_jul_raw = dot(wind[i][6].map(f64::from), east);
+                let v_jul_raw = dot(wind[i][6].map(f64::from), north);
+                jul_total_ke += (u_jul_raw * u_jul_raw + v_jul_raw * v_jul_raw) * a;
+                let u_jul = u_jul_raw - jul_zonal_u[b] / jul_zonal_a[b];
+                let v_jul = v_jul_raw - jul_zonal_v[b] / jul_zonal_a[b];
+                jul_nz_ke += (u_jul * u_jul + v_jul * v_jul) * a;
+            }
+
+            let mut max_eq_shear_jump = 0.0_f64;
+            for edge in surface.edges() {
+                let a = edge.cells[0].raw() as usize;
+                let b = edge.cells[1].raw() as usize;
+                let la = cells[a].centroid.components()[2].asin().to_degrees();
+                let lb = cells[b].centroid.components()[2].asin().to_degrees();
+                if la * lb <= 0.0 {
+                    for m in 0..12 {
+                        let d0 = f64::from(shear[a][m][0] - shear[b][m][0]);
+                        let d1 = f64::from(shear[a][m][1] - shear[b][m][1]);
+                        let d2 = f64::from(shear[a][m][2] - shear[b][m][2]);
+                        max_eq_shear_jump =
+                            max_eq_shear_jump.max((d0 * d0 + d1 * d1 + d2 * d2).sqrt());
+                    }
+                }
+            }
+            let max_ssh = ssh
+                .iter()
+                .flat_map(|r| r.iter())
+                .fold(0.0_f32, |acc, &v| acc.max(v.abs()));
+
+            land_p_vals.sort_by(f64::total_cmp);
+            let q = |f: f64| land_p_vals[((land_p_vals.len() - 1) as f64 * f) as usize];
+            let runoff_mean_m3_s: f64 =
+                snap.runoff_budget().monthly_runoff_m3_s.iter().sum::<f64>() / 12.0;
+            let runoff_mm_yr = runoff_mean_m3_s * 365.0 * 86_400.0 * 1000.0 / land_a;
+
+            let mut biome_area = std::collections::BTreeMap::new();
+            for (i, cell) in cells.iter().enumerate() {
+                if snap.fields().land_ocean().get(i).unwrap() == LandOceanKind::Land {
+                    let b = snap.vegetation.categories[i];
+                    *biome_area.entry(format!("cat{b}")).or_insert(0.0_f64) += cell.area.get();
+                }
+            }
+            let biome_str: Vec<String> = biome_area
+                .iter()
+                .map(|(k, v)| format!("{k}={:.1}%", 100.0 * v / land_a))
+                .collect();
+            let non_pass: Vec<String> = snap
+                .climate_quality()
+                .metrics()
+                .iter()
+                .filter(|m| m.status() != crate::world::natural::QualityMetricStatus::Pass)
+                .map(|m| format!("{}={:?}", m.id().name(), m.status()))
+                .collect();
+
+            println!(
+                "=== CENSUS seed={seed} profile={profile:?} total_ms={elapsed_ms} ===\n\
+                 solve: krylov_iters={} newton_passes={} final_res={:.2e}\n\
+                 radiation: ASR={:.2} OLR={:.2} TOA_net={:+.5} W/m2 albedo={:.4} 80N_OLR_Jan={:.1} Jul={:.1}\n\
+                 thermal: eq_sl={:.1}C pole_sl={:.1}C dT={:.1}K | 40-60 amp land={:.1}K ocean={:.1}K\n\
+                 wind: nonzonal_Jan={:.1}% Jul={:.1}% | Ferrel_v N={:+.2} S={:+.2} m/s | eq_shear_jump={:.2} m/s\n\
+                 ocean: max_ssh={:.3}m | quality_non_pass={:?}\n\
+                 hydro: E={:.4} P={:.4} imbal={:.2e} | land_P mean={:.0} p25={:.0} p50={:.0} p95={:.0} max={:.0} mm/yr\n\
+                 hydro2: land<250mm={:.1}% oro_share={:.1}% land_ET={:.0}mm/yr runoff={:.0}mm/yr rivers={}\n\
+                 biomes: {}",
+                solve.linear_iterations(),
+                solve.fast_substeps(),
+                solve.final_residual(),
+                budget.absorbed_shortwave_global_mean_w_m2(),
+                budget.outgoing_longwave_global_mean_w_m2(),
+                budget.toa_net_radiation_global_mean_w_m2(),
+                budget.planetary_albedo_global_mean(),
+                n80_olr_jan / n80_a.max(1.0),
+                n80_olr_jul / n80_a.max(1.0),
+                eq_t_sum / eq_a.max(1.0),
+                pole_t_sum / pole_a.max(1.0),
+                eq_t_sum / eq_a.max(1.0) - pole_t_sum / pole_a.max(1.0),
+                land_amp_sum / land_amp_a.max(1.0),
+                ocean_amp_sum / ocean_amp_a.max(1.0),
+                100.0 * jan_nz_ke / jan_total_ke.max(1.0),
+                100.0 * jul_nz_ke / jul_total_ke.max(1.0),
+                ferrel_v_n / ferrel_a_n.max(1.0),
+                ferrel_v_s / ferrel_a_s.max(1.0),
+                max_eq_shear_jump,
+                max_ssh,
+                non_pass,
+                budget.evaporation_global_mean_mm_day(),
+                budget.precipitation_global_mean_mm_day(),
+                budget.evaporation_precipitation_relative_imbalance(),
+                land_p_sum / land_a,
+                q(0.25),
+                q(0.50),
+                q(0.95),
+                q(1.0),
+                100.0 * land_dry_250 / land_a,
+                100.0 * land_oro_sum / land_p_sum.max(1.0),
+                land_et_sum / land_a,
+                runoff_mm_yr,
+                snap.rivers().len(),
+                biome_str.join(", "),
+            );
+        }
     }
 }

@@ -1,6 +1,10 @@
 # Atlas 配方与来源兼容
 
-## Atlas 当前态阶段 12 的快速诊断气候（草稿／标准）
+## Atlas 当前态阶段 13 的快速诊断气候（R1 内核重构，草稿／标准）
+
+草稿与标准档在 Atlas 来源 Voronoi 格网上求解重构后的 `DiagnosticSeasonalV1`（二层 Galerkin 预条件 BiCGSTAB 严格收敛的周期傅里叶季节能量平衡、Sellers/North 冰雪反照率、Stommel 风驱海洋环流与离散无散海洋热输运、纬向异常驱动的 Lindzen–Nigam 季风、连续赤道热成风、Semismooth Newton 迎风+涡动扩散水汽平衡、Bolton-LCL Smith–Barstad 地形降水漂移与 Priestley–Taylor / Budyko–Fu 蒸散径流闭合），高档保留 C2 流体精算。`ATLAS_CURRENT_VERSION` 升至 13，`diagnostic_seasonal_model_fingerprint` 升至 `v2`，阶段 12 及更早版本的配方经现有流程提示升级副本。[快速诊断气候规格](superpowers/specs/2026-11-30-atlas-diagnostic-climate-design.md)
+
+## Atlas 当前态阶段 12 的快速诊断气候（初版，已被阶段 13 取代）
 
 草稿与标准档在 Atlas 来源 Voronoi 格网上直接求解 `DiagnosticSeasonalV1`（North 扩散季节能量平衡、Gill/Ekman 诊断风、Holton–Hakim 热成风垂直切变、Smith–Barstad 迎风有限体积水汽输运与背风雨影），高档保留 C2 流体精算。站点导出 V2 标明 `climate_profile: "diagnostic_seasonal_v1"` 与热成风 Eady 近似方法。`ATLAS_CURRENT_VERSION` 升至 12，保存为阶段 11 及更早版本的配方经现有流程提示升级副本。[快速诊断气候规格](superpowers/specs/2026-11-30-atlas-diagnostic-climate-design.md)
 

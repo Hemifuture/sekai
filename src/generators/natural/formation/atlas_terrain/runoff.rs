@@ -10,7 +10,8 @@ use crate::generators::natural::hydrology::{
 };
 use crate::world::natural::atlas_terrain::AtlasSiteBody;
 use crate::world::natural::{
-    formation_runoff_fraction, AtlasRiverSegment, AtlasRunoffBudget, GlobalCirculationSnapshot,
+    budyko_fu_evaporation_fraction, formation_runoff_fraction, priestley_taylor_pet_mm_day,
+    AtlasRiverSegment, AtlasRunoffBudget, ClimateModelProfile, GlobalCirculationSnapshot,
     HydroErosionSpec, CLIMATE_MONTH_COUNT, MEAN_SOLAR_DAY_SECONDS,
 };
 use crate::world::spatial::{central_angle, SphericalSurfaceSnapshot};
@@ -127,6 +128,9 @@ pub(super) fn build_current_runoff(
     let n = receiver.len();
     let order = upstream_to_downstream_order(&receiver, Some(cancellation))?;
     let precipitation = climate.fields().monthly_precipitation_mm_day().values();
+    let air_temp = climate.fields().monthly_air_temperature_c().values();
+    let asr = climate.fields().monthly_absorbed_shortwave_w_m2().values();
+    let use_budyko_fu = climate.profile() == ClimateModelProfile::DiagnosticSeasonalV1;
     let mut discharge = vec![[0.0; 1]; n];
     let mut annual_discharge_sum = vec![0.0; n];
     let mut budget = AtlasRunoffBudget {
@@ -142,11 +146,21 @@ pub(super) fn build_current_runoff(
         for (cell, slot) in discharge.iter_mut().enumerate() {
             let dry_area =
                 surface.cells()[cell].area.get() * f64::from(geometry.fields.dry_fraction[cell]);
-            let runoff = dry_runoff_rate_m3_s(
-                precipitation[cell][m],
-                dry_area,
-                geometry.fields.relative_permeability[cell],
-            );
+            let runoff = if use_budyko_fu {
+                let p_mm = f64::from(precipitation[cell][m]);
+                let pet_mm = priestley_taylor_pet_mm_day(
+                    f64::from(air_temp[cell][m]),
+                    f64::from(asr[cell][m]),
+                );
+                let runoff_fraction = (1.0 - budyko_fu_evaporation_fraction(pet_mm, p_mm)).max(0.0);
+                p_mm / 1000.0 / MEAN_SOLAR_DAY_SECONDS * dry_area * runoff_fraction
+            } else {
+                dry_runoff_rate_m3_s(
+                    precipitation[cell][m],
+                    dry_area,
+                    geometry.fields.relative_permeability[cell],
+                )
+            };
             budget.monthly_runoff_m3_s[m] += runoff;
             *slot = [runoff];
         }
