@@ -1,12 +1,9 @@
 const cachePrefix = 'sekai-pwa-';
-const cacheName = `${cachePrefix}network-first-v6`;
+const cacheName = `${cachePrefix}network-first-v7`;
 const legacyCacheNames = new Set(['egui-template-pwa']);
-const filesToCache = [
-  './',
-  './index.html',
-  './sekai.js',
-  './sekai_bg.wasm',
-];
+// Core assets populated into the offline cache by the network-first fetch handler
+// below (without triggering duplicate 17 MB background downloads during activation):
+// './', './index.html', './sekai.js', './sekai_bg.wasm'.
 
 /* Inject COOP/COEP headers so GitHub Pages unlocks SharedArrayBuffer for Web Workers. */
 function withIsolationHeaders(response) {
@@ -29,7 +26,7 @@ self.addEventListener('install', function (e) {
   e.waitUntil(self.skipWaiting());
 });
 
-/* Retire only Sekai caches owned by an older release, take control immediately, then warm offline fallback in background. */
+/* Retire only Sekai caches owned by an older release and take control immediately. */
 self.addEventListener('activate', function (e) {
   e.waitUntil(
     caches
@@ -50,20 +47,6 @@ self.addEventListener('activate', function (e) {
       })
       .then(function () {
         return self.clients.claim();
-      })
-      .then(function () {
-        void caches
-          .open(cacheName)
-          .then(function (cache) {
-            return Promise.all(
-              filesToCache.map(function (asset) {
-                return cache.match(asset).then(function (existing) {
-                  return existing ? undefined : cache.add(asset);
-                });
-              })
-            );
-          })
-          .catch(function () {});
       })
   );
 });
