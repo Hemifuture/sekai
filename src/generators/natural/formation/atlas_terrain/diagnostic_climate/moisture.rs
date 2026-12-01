@@ -1,29 +1,37 @@
-//! Conservative upwind + transient-eddy diffusive finite-volume moisture balance
-//! solved by Semismooth Newton (Hintermüller, Ito & Kunisch 2002) with 2-level
-//! Galerkin-preconditioned BiCGSTAB, Sundqvist (1978) / Trenberth (1998) subgrid
-//! condensation, SSOT large-scale saturation condensation, Bolton-LCL Smith &
-//! Barstad (2004) orographic condensation + hydrometeor fallout advection, and
-//! Priestley–Taylor / Budyko–Fu land evapotranspiration.
+//! Conservative upwind + baroclinicity-weighted, terrain-blocked eddy-diffusive
+//! finite-volume moisture balance solved by exact Semismooth Newton (Hintermüller,
+//! Ito & Kunisch 2002) with 2-level Galerkin-preconditioned BiCGSTAB:
+//! - Boundary-layer convergence ascent condensation `w_conv = H_BL max(0, -div u)`
+//!   (Kuo 1965; Lindzen & Nigam 1987; Holton & Hakim 2013 §2.5)
+//! - Smooth column-RH sub-monthly condensation `RH^p / tau_res`
+//!   (`p = DIAGNOSTIC_COLUMN_RH_PRECIP_EXPONENT`; Bretherton, Peters & Back 2004;
+//!   Trenberth 1998)
+//! - SSOT large-scale saturation condensation (`RH > 0.70`, 4 h; Molteni 2003)
+//! - Elevation-aware Bolton-LCL Smith & Barstad (2004) orographic condensation
+//!   with conservative hydrometeor conversion/fallout advection (`tau_c + tau_f = 2000 s`)
+//! - Priestley–Taylor radiative-energy-bounded bulk ocean evaporation
+//!   (Large & Pond 1982; Fairall et al. 2003; Priestley & Taylor 1972)
+//! - Exact tangent-linearized Priestley–Taylor / Budyko–Fu land evapotranspiration
+//!   matching `runoff.rs` identically (`E_land + R = f_dry * P`).
 
 use super::super::{check_cancelled, AtlasGenerationError};
 use super::topology::{LinearSolveStats, RealGraphMatrix, VoronoiTopology};
 use crate::engine::BuildCancellation;
 use crate::world::natural::{
-    budyko_fu_evaporation_fraction, lcl_adjusted_orographic_condensation_kg_m2_s,
-    priestley_taylor_pet_mm_day, saturation_specific_humidity_kg_kg,
-    BULK_MOISTURE_TRANSFER_COEFFICIENT, DIAGNOSTIC_EDDY_MOISTURE_DIFFUSIVITY_M2_S,
-    DIAGNOSTIC_LINEAR_RELATIVE_TOLERANCE, DIAGNOSTIC_MOISTURE_NEWTON_MAX_PASSES,
-    DIAGNOSTIC_MONTHLY_MEAN_WIND_FLOOR_M_S, DIAGNOSTIC_SMITH_BARSTAD_FALLOUT_SECONDS,
-    DIAGNOSTIC_SUBGRID_CONDENSATION_RH_THRESHOLD, DIAGNOSTIC_VAPOR_RESIDENCE_SECONDS,
+    bolton_lcl_height_m, budyko_fu_evaporation_and_slope, budyko_fu_evaporation_fraction,
+    priestley_taylor_pet_mm_day, saturation_specific_humidity_kg_kg, ATMOSPHERE_COLUMN_DEPTH_M,
+    BULK_MOISTURE_TRANSFER_COEFFICIENT, DIAGNOSTIC_COLUMN_RH_PRECIP_EXPONENT,
+    DIAGNOSTIC_EDDY_MOISTURE_DIFFUSIVITY_M2_S, DIAGNOSTIC_FALLOUT_MAX_SWEEPS,
+    DIAGNOSTIC_LINEAR_RELATIVE_TOLERANCE, DIAGNOSTIC_MOISTURE_INEXACT_TOL,
+    DIAGNOSTIC_MOISTURE_NEWTON_MAX_PASSES, DIAGNOSTIC_MONTHLY_MEAN_WIND_FLOOR_M_S,
+    DIAGNOSTIC_PRIESTLEY_TAYLOR_ALPHA, DIAGNOSTIC_SMITH_BARSTAD_FALLOUT_SECONDS,
+    DIAGNOSTIC_VAPOR_RESIDENCE_SECONDS, HELD_SUAREZ_BOUNDARY_LAYER_TOP_SIGMA,
     MEAN_SOLAR_DAY_SECONDS, P4_LARGE_SCALE_CONDENSATION_RELATIVE_HUMIDITY,
     P4_LARGE_SCALE_CONDENSATION_RELAXATION_SECONDS, P4_MAX_SPECIFIC_HUMIDITY_KG_KG,
     P4_REFERENCE_AIR_DENSITY_KG_M3, REFERENCE_SURFACE_RELATIVE_HUMIDITY,
-    SEAWATER_SATURATION_VAPOR_PRESSURE_FRACTION,
+    SEAWATER_SATURATION_VAPOR_PRESSURE_FRACTION, WATER_VAPORIZATION_LATENT_HEAT_J_KG,
 };
 use crate::world::spatial::dot;
-
-/// Inexact-Newton inner tolerance while the active set is still settling (Eisenstat & Walker 1996).
-const MOISTURE_INEXACT_NEWTON_TOL: f64 = 1.0e-4;
 
 /// Converged monthly hydrological state on the source Voronoi mesh.
 pub(super) struct MonthMoistureSolution {
@@ -40,9 +48,11 @@ pub(super) struct MonthMoistureSolution {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn solve_month_moisture(
     topo: &VoronoiTopology,
+    orography_m: &[f64],
     air_temp_c: &[f32],
     sst_c: &[f32],
     asr_w_m2: &[f64],
+    annual_asr_w_m2: &[f64],
     ocean_fraction: &[f64],
     dry_fraction: &[f64],
     near_wind_f64: &[[f64; 3]],
@@ -53,15 +63,21 @@ pub(super) fn solve_month_moisture(
 ) -> Result<MonthMoistureSolution, AtlasGenerationError> {
     let n = topo.areas_m2.len();
     let e_count = topo.edge_lengths_m.len();
+    let h_vapor_m = moisture_column_kg_m2 / P4_REFERENCE_AIR_DENSITY_KG_M3;
+    let h_bl_m = (1.0 - HELD_SUAREZ_BOUNDARY_LAYER_TOP_SIGMA) * ATMOSPHERE_COLUMN_DEPTH_M;
 
+    // Conservative edge moisture transport: upwind advection + baroclinicity-weighted,
+    // terrain-blocked transient-eddy diffusion (symmetric in `(a, b)` -> exact conservation).
     let mut edge_adv_flux = vec![0.0_f64; e_count];
     let mut edge_diff_cond = vec![0.0_f64; e_count];
     let mut edge_cloud_adv = vec![0.0_f64; e_count];
     let diff_prefactor = moisture_column_kg_m2 * DIAGNOSTIC_EDDY_MOISTURE_DIFFUSIVITY_M2_S;
     for e in 0..e_count {
         let [a, b] = topo.edge_cells[e];
-        let ua = near_wind_f64[a as usize];
-        let ub = near_wind_f64[b as usize];
+        let a_u = a as usize;
+        let b_u = b as usize;
+        let ua = near_wind_f64[a_u];
+        let ub = near_wind_f64[b_u];
         let u_mid = [
             0.5 * (ua[0] + ub[0]),
             0.5 * (ua[1] + ub[1]),
@@ -70,7 +86,12 @@ pub(super) fn solve_month_moisture(
         let un = dot(u_mid, topo.edge_normals[e]);
         edge_cloud_adv[e] = topo.edge_lengths_m[e] * un;
         edge_adv_flux[e] = moisture_column_kg_m2 * edge_cloud_adv[e];
-        edge_diff_cond[e] = diff_prefactor * topo.edge_geom_factor[e];
+
+        let lat_mid = 0.5 * (topo.cell_lat_rad[a_u] + topo.cell_lat_rad[b_u]);
+        let baroclinicity = (2.0 * lat_mid).sin().powi(2);
+        let dz = (orography_m[a_u] - orography_m[b_u]).abs();
+        let barrier = (-dz / h_vapor_m).exp();
+        edge_diff_cond[e] = diff_prefactor * baroclinicity * barrier * topo.edge_geom_factor[e];
     }
 
     let mut base_diag = vec![0.0_f64; n];
@@ -93,22 +114,27 @@ pub(super) fn solve_month_moisture(
         base_diag[i] = d;
     }
 
-    let mut q_sub_thresh = Vec::with_capacity(n);
+    // Boundary-layer convergence vertical velocity `w_conv = H_BL * max(0, -div u)`.
+    let div_u = topo.divergence_tangent(near_wind_f64);
+
+    let mut q_sat_air = Vec::with_capacity(n);
     let mut q_sat_thresh = Vec::with_capacity(n);
     let mut q_sat_sea = Vec::with_capacity(n);
     let mut evap_coeff = Vec::with_capacity(n);
+    let mut e_ocean_cap = Vec::with_capacity(n);
     let mut w_oro = Vec::with_capacity(n);
+    let mut w_conv = Vec::with_capacity(n);
     let mut pet_mm_day = Vec::with_capacity(n);
     let mut q = Vec::with_capacity(n);
-    let mut land_et_fraction = Vec::with_capacity(n);
-    let mut k_oro_rate = vec![0.0_f64; n];
+    let mut et_slope = vec![0.0_f64; n];
+    let mut et_rhs_kg = vec![0.0_f64; n];
 
     for i in 0..n {
         let t_air = f64::from(air_temp_c[i]);
         let qs_air = saturation_specific_humidity_kg_kg(t_air);
         let qs_sea = SEAWATER_SATURATION_VAPOR_PRESSURE_FRACTION
             * saturation_specific_humidity_kg_kg(f64::from(sst_c[i]));
-        q_sub_thresh.push(DIAGNOSTIC_SUBGRID_CONDENSATION_RH_THRESHOLD * qs_air);
+        q_sat_air.push(qs_air);
         q_sat_thresh.push(P4_LARGE_SCALE_CONDENSATION_RELATIVE_HUMIDITY * qs_air);
         q_sat_sea.push(qs_sea);
 
@@ -120,28 +146,40 @@ pub(super) fn solve_month_moisture(
                 * P4_REFERENCE_AIR_DENSITY_KG_M3
                 * bulk_speed,
         );
+        // Radiative energy ceiling on open-ocean latent heat flux
+        // (`<= DIAGNOSTIC_PRIESTLEY_TAYLOR_ALPHA * max(ASR_m, ASR_ann) / L_v`;
+        // Priestley & Taylor 1972 upper bound with seasonal ocean heat storage
+        // discharge represented by `max(ASR_m, ASR_ann)`). Inactive on Earth-like
+        // climates (~11 mm/day tropical ceiling) and bounds +30 K warm extremes.
+        let avail_rad = asr_w_m2[i].max(annual_asr_w_m2[i]).max(1.0);
+        e_ocean_cap.push(
+            ocean_fraction[i] * moisture_scale * DIAGNOSTIC_PRIESTLEY_TAYLOR_ALPHA * avail_rad
+                / WATER_VAPORIZATION_LATENT_HEAT_J_KG,
+        );
+
         w_oro.push(dot(near_wind_f64[i], topo.terrain_gradient[i]).max(0.0));
+        w_conv.push(h_bl_m * (-div_u[i]).max(0.0));
         pet_mm_day.push(priestley_taylor_pet_mm_day(t_air, asr_w_m2[i]));
         q.push((REFERENCE_SURFACE_RELATIVE_HUMIDITY * qs_air).min(P4_MAX_SPECIFIC_HUMIDITY_KG_KG));
-        land_et_fraction.push(0.5 * dry_fraction[i]);
     }
 
-    let mut sub_active = vec![false; n];
     let mut sat_active = vec![false; n];
     let mut evap_active = vec![true; n];
+    let mut evap_capped = vec![false; n];
     for i in 0..n {
-        sub_active[i] = q[i] > q_sub_thresh[i];
         sat_active[i] = q[i] > q_sat_thresh[i];
         evap_active[i] = evap_coeff[i] > 0.0 && q[i] < q_sat_sea[i];
+        evap_capped[i] = evap_active[i] && evap_coeff[i] * (q_sat_sea[i] - q[i]) > e_ocean_cap[i];
     }
 
-    // Sundqvist (1978) fractional subgrid condensation above RH_0 = 0.45 normalized by
-    // `(1 - RH_0)` so turnover at saturation equals the exact Trenberth (1998) residence time.
-    let inv_tau_sub = 1.0
-        / (DIAGNOSTIC_VAPOR_RESIDENCE_SECONDS
-            * (1.0 - DIAGNOSTIC_SUBGRID_CONDENSATION_RH_THRESHOLD));
+    let inv_tau_res = 1.0 / DIAGNOSTIC_VAPOR_RESIDENCE_SECONDS;
     let inv_tau_sat = 1.0 / P4_LARGE_SCALE_CONDENSATION_RELAXATION_SECONDS;
+    let bg_scale = moisture_column_kg_m2 * inv_tau_res;
+    let sat_scale = moisture_column_kg_m2 * inv_tau_sat;
+    let p_exp = DIAGNOSTIC_COLUMN_RH_PRECIP_EXPONENT;
     let max_passes = DIAGNOSTIC_MOISTURE_NEWTON_MAX_PASSES as usize;
+
+    let mut k_oro_kg = vec![0.0_f64; n];
     let mut total_stats = LinearSolveStats::default();
     let mut newton_passes = 0u64;
     let mut tight_converged = false;
@@ -150,38 +188,105 @@ pub(super) fn solve_month_moisture(
         check_cancelled(cancellation)?;
         newton_passes = (pass + 1) as u64;
 
-        if pass < 5 {
-            for i in 0..n {
-                let qi = q[i];
-                if w_oro[i] > 0.0 && qi > 1.0e-12 {
-                    let s_oro = lcl_adjusted_orographic_condensation_kg_m2_s(
-                        qi,
-                        f64::from(air_temp_c[i]),
-                        w_oro[i],
-                        wind_speed[i],
-                        topo.areas_m2[i],
-                    );
-                    k_oro_rate[i] = (s_oro / (moisture_column_kg_m2 * qi)).max(0.0);
+        // Exact tangent Newton linearization of the convex background & convergence
+        // sinks (`S_bg = bg_scale * RH^p * q`, `S_conv = rho * w_conv * RH * q`),
+        // piecewise-linear saturation sink, and concave Budyko–Fu land recycling
+        // `E_land(P)`. Every LHS diagonal addition and RHS shift is strictly
+        // nonnegative, preserving the M-matrix property and `q >= 0` unconditionally.
+        let mut dp_non_oro_dq = vec![0.0_f64; n];
+        let mut rhs_non_oro_kg = vec![0.0_f64; n];
+        let mut p_non_oro_cur = vec![0.0_f64; n];
+        let mut s_oro_cur = vec![0.0_f64; n];
+
+        for i in 0..n {
+            let qi = q[i];
+            let qs = q_sat_air[i];
+            let (s_bg, ds_bg, rhs_bg) = if qs > 0.0 && qi < qs {
+                let rh = (qi / qs).clamp(0.0, 1.0);
+                let k = bg_scale * rh.powi(p_exp);
+                let s = k * qi;
+                (s, f64::from(p_exp + 1) * k, f64::from(p_exp) * s)
+            } else {
+                (bg_scale * qi, bg_scale, 0.0)
+            };
+
+            let c_conv = P4_REFERENCE_AIR_DENSITY_KG_M3 * w_conv[i];
+            let (s_conv, ds_conv, rhs_conv) = if c_conv > 0.0 {
+                if qs > 0.0 && qi < qs {
+                    let rh = (qi / qs).clamp(0.0, 1.0);
+                    let k = c_conv * rh;
+                    let s = k * qi;
+                    (s, 2.0 * k, s)
                 } else {
-                    k_oro_rate[i] = 0.0;
+                    (c_conv * qi, c_conv, 0.0)
                 }
-                if dry_fraction[i] > 0.0 {
-                    let p_sub_kg =
-                        (qi - q_sub_thresh[i]).max(0.0) * inv_tau_sub * moisture_column_kg_m2;
-                    let p_sat_kg =
-                        (qi - q_sat_thresh[i]).max(0.0) * inv_tau_sat * moisture_column_kg_m2;
-                    let p_oro_kg = k_oro_rate[i] * moisture_column_kg_m2 * qi;
-                    let p_mm = (p_sub_kg + p_sat_kg + p_oro_kg) * MEAN_SOLAR_DAY_SECONDS;
-                    let target_et =
-                        dry_fraction[i] * budyko_fu_evaporation_fraction(pet_mm_day[i], p_mm);
-                    land_et_fraction[i] = if pass == 0 {
-                        target_et
-                    } else {
-                        0.5 * land_et_fraction[i] + 0.5 * target_et
+            } else {
+                (0.0, 0.0, 0.0)
+            };
+
+            let (s_sat, ds_sat, rhs_sat) = if sat_active[i] {
+                (
+                    sat_scale * (qi - q_sat_thresh[i]).max(0.0),
+                    sat_scale,
+                    sat_scale * q_sat_thresh[i],
+                )
+            } else {
+                (0.0, 0.0, 0.0)
+            };
+
+            p_non_oro_cur[i] = s_bg + s_conv + s_sat;
+            dp_non_oro_dq[i] = ds_bg + ds_conv + ds_sat;
+            rhs_non_oro_kg[i] = rhs_bg + rhs_conv + rhs_sat;
+
+            // Update Bolton-LCL orographic saturation fraction from current `q`
+            // (freezes only in late passes if a cell sits on a LCL kink).
+            if pass < 8 && !tight_converged {
+                k_oro_kg[i] = if w_oro[i] > 0.0 && qi > 1.0e-12 && wind_speed[i] > 0.0 {
+                    let sat_frac = match bolton_lcl_height_m(qi, f64::from(air_temp_c[i])) {
+                        Some(0.0) => 1.0,
+                        Some(lcl_m) => {
+                            let uplift_m = (w_oro[i] / wind_speed[i]) * topo.areas_m2[i].sqrt();
+                            let z_base = orography_m[i].max(0.0);
+                            let z_top = z_base + uplift_m;
+                            if z_base >= lcl_m {
+                                1.0
+                            } else if z_top <= lcl_m || uplift_m <= 0.0 {
+                                0.0
+                            } else {
+                                ((z_top - lcl_m) / uplift_m).clamp(0.0, 1.0)
+                            }
+                        }
+                        None => 0.0,
                     };
+                    P4_REFERENCE_AIR_DENSITY_KG_M3 * w_oro[i] * sat_frac
                 } else {
-                    land_et_fraction[i] = 0.0;
-                }
+                    0.0
+                };
+            }
+            s_oro_cur[i] = k_oro_kg[i] * qi;
+        }
+        let p_oro_cur = advect_orographic_fallout(topo, &edge_cloud_adv, &s_oro_cur);
+
+        // Exact tangent Newton linearization of concave Budyko–Fu:
+        // `E_land(P) ≈ s * P_non_oro + (E_land(P_k) - s * P_k) + s * P_oro_k`,
+        // where slope `s = dry * dE/dP in [0, 1]` and intercept `c >= 0` strictly.
+        let mut max_et_delta = 0.0_f64;
+        for i in 0..n {
+            if dry_fraction[i] > 0.0 {
+                let p_total_kg = p_non_oro_cur[i] + p_oro_cur[i];
+                let p_total_mm = p_total_kg * MEAN_SOLAR_DAY_SECONDS;
+                let (ratio, d_edp) = budyko_fu_evaporation_and_slope(pet_mm_day[i], p_total_mm);
+                let s = dry_fraction[i] * d_edp;
+                let e_cur_kg = dry_fraction[i] * ratio * p_total_kg;
+                let intercept_kg = (e_cur_kg - s * p_total_kg).max(0.0);
+                let next_rhs = intercept_kg + s * p_oro_cur[i];
+                let scale = et_rhs_kg[i].max(next_rhs).max(1.0e-10);
+                max_et_delta = max_et_delta.max((next_rhs - et_rhs_kg[i]).abs() / scale);
+                et_slope[i] = s;
+                et_rhs_kg[i] = next_rhs;
+            } else {
+                et_slope[i] = 0.0;
+                et_rhs_kg[i] = 0.0;
             }
         }
 
@@ -189,20 +294,12 @@ pub(super) fn solve_month_moisture(
         let mut rhs = vec![0.0_f64; n];
         for i in 0..n {
             let area = topo.areas_m2[i];
-            let one_minus_et = (1.0 - land_et_fraction[i]).max(0.0);
-            let mut d = base_diag[i] + one_minus_et * k_oro_rate[i] * moisture_column_kg_m2 * area;
-            let mut b = 0.0_f64;
-            if sub_active[i] {
-                let c_sub = one_minus_et * moisture_column_kg_m2 * area * inv_tau_sub;
-                d += c_sub;
-                b += c_sub * q_sub_thresh[i];
-            }
-            if sat_active[i] {
-                let c_sat = one_minus_et * moisture_column_kg_m2 * area * inv_tau_sat;
-                d += c_sat;
-                b += c_sat * q_sat_thresh[i];
-            }
-            if evap_active[i] {
+            let one_minus_s = (1.0 - et_slope[i]).max(0.0);
+            let mut d = base_diag[i] + (one_minus_s * dp_non_oro_dq[i] + k_oro_kg[i]) * area;
+            let mut b = area * (et_rhs_kg[i] + one_minus_s * rhs_non_oro_kg[i]);
+            if evap_capped[i] {
+                b += e_ocean_cap[i] * area;
+            } else if evap_active[i] {
                 let c_evap = evap_coeff[i] * area;
                 d += c_evap;
                 b += c_evap * q_sat_sea[i];
@@ -215,11 +312,11 @@ pub(super) fn solve_month_moisture(
             diag,
             off: off.clone(),
         };
-        let is_tight_pass = tight_converged || pass >= 4 || pass + 1 == max_passes;
+        let is_tight_pass = tight_converged || pass >= 6;
         let tol = if is_tight_pass {
             DIAGNOSTIC_LINEAR_RELATIVE_TOLERANCE
         } else {
-            MOISTURE_INEXACT_NEWTON_TOL
+            DIAGNOSTIC_MOISTURE_INEXACT_TOL
         };
         let (q_next, stats) = topo.solve_real_bicgstab(
             &mat,
@@ -230,7 +327,6 @@ pub(super) fn solve_month_moisture(
             "moisture-newton",
             cancellation,
         )?;
-        // Record true final residual only on tight passes so solve_report reflects converged accuracy.
         if is_tight_pass {
             total_stats.merge(stats);
         } else {
@@ -239,38 +335,48 @@ pub(super) fn solve_month_moisture(
         }
 
         let mut flips = 0usize;
+        let mut max_q_rel = 0.0_f64;
         for i in 0..n {
             let qi = q_next[i].clamp(0.0, P4_MAX_SPECIFIC_HUMIDITY_KG_KG);
+            let scale = q[i].abs().max(qi.abs()).max(1.0e-7);
+            max_q_rel = max_q_rel.max((qi - q[i]).abs() / scale);
             q[i] = qi;
-            let new_sub = qi > q_sub_thresh[i];
+
             let new_sat = qi > q_sat_thresh[i];
             let new_evap = evap_coeff[i] > 0.0 && qi < q_sat_sea[i];
-            if new_sub != sub_active[i] || new_sat != sat_active[i] || new_evap != evap_active[i] {
+            let new_cap = new_evap && evap_coeff[i] * (q_sat_sea[i] - qi) > e_ocean_cap[i];
+            if new_sat != sat_active[i] || new_evap != evap_active[i] || new_cap != evap_capped[i] {
                 flips += 1;
-                sub_active[i] = new_sub;
                 sat_active[i] = new_sat;
                 evap_active[i] = new_evap;
+                evap_capped[i] = new_cap;
             }
         }
-        if flips == 0 && is_tight_pass {
-            break;
-        }
-        if flips == 0 && pass >= 3 {
+        if flips == 0 && max_q_rel < 1.0e-7 && max_et_delta < 1.0e-6 {
+            if is_tight_pass {
+                break;
+            }
             tight_converged = true;
         }
     }
 
+    // Diagnose final moisture fluxes directly from the converged `q` with exact
+    // post-fallout Budyko–Fu closure.
     let mut s_oro_kg = vec![0.0_f64; n];
     let mut p_non_oro_kg = vec![0.0_f64; n];
     for i in 0..n {
         let qi = q[i];
-        let p_sub = (qi - q_sub_thresh[i]).max(0.0) * inv_tau_sub * moisture_column_kg_m2;
-        let p_sat = (qi - q_sat_thresh[i]).max(0.0) * inv_tau_sat * moisture_column_kg_m2;
-        p_non_oro_kg[i] = p_sub + p_sat;
-        s_oro_kg[i] = k_oro_rate[i] * moisture_column_kg_m2 * qi;
+        let rh = if q_sat_air[i] > 0.0 {
+            (qi / q_sat_air[i]).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let p_bg = bg_scale * rh.powi(p_exp) * qi;
+        let p_conv = P4_REFERENCE_AIR_DENSITY_KG_M3 * w_conv[i] * rh * qi;
+        let p_sat = (qi - q_sat_thresh[i]).max(0.0) * sat_scale;
+        p_non_oro_kg[i] = p_bg + p_conv + p_sat;
+        s_oro_kg[i] = k_oro_kg[i] * qi;
     }
-
-    // Smith & Barstad (2004) conservative upwind hydrometeor conversion & fallout advection.
     let p_oro_kg_vec = advect_orographic_fallout(topo, &edge_cloud_adv, &s_oro_kg);
 
     let mut humidity = Vec::with_capacity(n);
@@ -282,15 +388,17 @@ pub(super) fn solve_month_moisture(
 
     for i in 0..n {
         let qi = q[i];
-        let p_vapor_sink_kg = p_non_oro_kg[i] + s_oro_kg[i];
         let p_total_kg = p_non_oro_kg[i] + p_oro_kg_vec[i];
-        let e_ocean_kg = evap_coeff[i] * (q_sat_sea[i] - qi).max(0.0);
-        let e_land_kg = land_et_fraction[i] * p_vapor_sink_kg;
-        let e_total_kg = e_ocean_kg + e_land_kg;
-
         let p_mm = p_total_kg * MEAN_SOLAR_DAY_SECONDS;
         let p_oro_mm = (p_oro_kg_vec[i] * MEAN_SOLAR_DAY_SECONDS).min(p_mm);
-        let e_mm = e_total_kg * MEAN_SOLAR_DAY_SECONDS;
+
+        let e_ocean_kg = (evap_coeff[i] * (q_sat_sea[i] - qi).max(0.0)).min(e_ocean_cap[i]);
+        let e_land_kg = if dry_fraction[i] > 0.0 {
+            dry_fraction[i] * budyko_fu_evaporation_fraction(pet_mm_day[i], p_mm) * p_total_kg
+        } else {
+            0.0
+        };
+        let e_mm = (e_ocean_kg + e_land_kg) * MEAN_SOLAR_DAY_SECONDS;
 
         humidity.push(qi as f32);
         evaporation_mm_day.push(e_mm as f32);
@@ -323,7 +431,7 @@ fn advect_orographic_fallout(
     for i in 0..n {
         wc[i] = s_oro_kg[i] * DIAGNOSTIC_SMITH_BARSTAD_FALLOUT_SECONDS;
     }
-    for sweep in 0..64 {
+    for sweep in 0..DIAGNOSTIC_FALLOUT_MAX_SWEEPS {
         let mut max_delta = 0.0_f64;
         let reverse = sweep % 2 == 1;
         for step in 0..n {

@@ -1,6 +1,10 @@
 # Atlas 配方与来源兼容
 
-## Atlas 当前态阶段 13 的快速诊断气候（R1 内核重构，草稿／标准）
+## Atlas 当前态阶段 14 的快速诊断气候（R2 水文与闭合修订，草稿／标准）
+
+草稿与标准档继续在 Atlas 来源 Voronoi 格网上求解 `DiagnosticSeasonalV1`，并在阶段 13 基础上完成 R2 水文修订：季节偏离驱动的 Held–Suarez 摩擦季风（消除赤道大陆年均反照率冷高压偏置）、边界层辐合抬升凝结（Kuo 1965 / Lindzen & Nigam 1987）、光滑列相对湿度凝结（Bretherton, Peters & Back 2004）、中纬斜压加权与地形阻隔涡动水汽扩散、海拔感知 Bolton-LCL Smith–Barstad 地形降水漂移、Priestley–Taylor 辐射上限约束的海洋蒸发、以及精确切线 Semismooth Newton Budyko–Fu 逐格闭合（`E_land + R = f_dry P` 至 `~1e-11`）。全部结果相关常数与限幅纳入 `diagnostic_seasonal_model_fingerprint`（`v3`），`ATLAS_CURRENT_VERSION` 升至 14，阶段 13 及更早版本的配方经现有流程提示升级副本。[快速诊断气候规格](superpowers/specs/2026-11-30-atlas-diagnostic-climate-design.md)
+
+## Atlas 当前态阶段 13 的快速诊断气候（R1 内核重构，已被阶段 14 取代）
 
 草稿与标准档在 Atlas 来源 Voronoi 格网上求解重构后的 `DiagnosticSeasonalV1`（二层 Galerkin 预条件 BiCGSTAB 严格收敛的周期傅里叶季节能量平衡、Sellers/North 冰雪反照率、Stommel 风驱海洋环流与离散无散海洋热输运、纬向异常驱动的 Lindzen–Nigam 季风、连续赤道热成风、Semismooth Newton 迎风+涡动扩散水汽平衡、Bolton-LCL Smith–Barstad 地形降水漂移与 Priestley–Taylor / Budyko–Fu 蒸散径流闭合），高档保留 C2 流体精算。`ATLAS_CURRENT_VERSION` 升至 13，`diagnostic_seasonal_model_fingerprint` 升至 `v2`，阶段 12 及更早版本的配方经现有流程提示升级副本。[快速诊断气候规格](superpowers/specs/2026-11-30-atlas-diagnostic-climate-design.md)
 

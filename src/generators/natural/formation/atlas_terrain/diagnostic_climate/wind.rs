@@ -8,15 +8,17 @@ use super::topology::{project_tangent, VoronoiTopology};
 use crate::world::natural::{
     ATMOSPHERE_COLUMN_DEPTH_M, CELSIUS_TO_KELVIN_OFFSET_K, DIAGNOSTIC_FERREL_MERIDIONAL_PEAK_M_S,
     DIAGNOSTIC_HADLEY_MERIDIONAL_PEAK_M_S, DIAGNOSTIC_ITCZ_DECLINATION_SHIFT_FACTOR,
-    DIAGNOSTIC_MONSOON_RAYLEIGH_FRICTION_S_INV, DIAGNOSTIC_POLAR_EASTERLY_ZONAL_PEAK_M_S,
-    DIAGNOSTIC_POLAR_MERIDIONAL_PEAK_M_S, DIAGNOSTIC_THERMAL_WIND_REG_LAT_DEG,
+    DIAGNOSTIC_MONSOON_RAYLEIGH_FRICTION_S_INV, DIAGNOSTIC_MONSOON_WIND_CAP_M_S,
+    DIAGNOSTIC_POLAR_EASTERLY_ZONAL_PEAK_M_S, DIAGNOSTIC_POLAR_MERIDIONAL_PEAK_M_S,
+    DIAGNOSTIC_SHEAR_CAP_M_S, DIAGNOSTIC_THERMAL_WIND_REG_LAT_DEG,
     DIAGNOSTIC_TRADE_WIND_ZONAL_PEAK_M_S, DIAGNOSTIC_WESTERLY_ZONAL_PEAK_M_S,
-    EARTH_ROTATION_RATE_RAD_S, HELD_SUAREZ_BOUNDARY_LAYER_TOP_SIGMA, STANDARD_GRAVITY_M_S2,
+    DIAGNOSTIC_ZONAL_BAND_COUNT, EARTH_ROTATION_RATE_RAD_S, HELD_SUAREZ_BOUNDARY_LAYER_TOP_SIGMA,
+    STANDARD_GRAVITY_M_S2,
 };
 use crate::world::spatial::dot;
 
-/// Number of 5-degree latitude bands used for area-weighted zonal-mean temperature `[T_sl]`.
-const ZONAL_BAND_COUNT: usize = 36;
+/// Number of latitude bands used for area-weighted zonal-mean temperature `[T_sl]`.
+const ZONAL_BAND_COUNT: usize = DIAGNOSTIC_ZONAL_BAND_COUNT;
 
 /// Diagnosed monthly atmospheric flow and hydrostatic height anomaly fields.
 pub(super) struct MonthWinds {
@@ -52,19 +54,28 @@ pub(super) fn planetary_belt_wind(topo: &VoronoiTopology, declination_rad: f64) 
     wind
 }
 
-/// Diagnoses near-surface winds (planetary belts + zonal-anomaly thermal monsoon),
+/// Diagnoses near-surface winds (planetary belts + seasonal land–sea thermal monsoon),
 /// hydrostatic height anomaly, and smooth equatorial thermal-wind vertical shear.
 pub(super) fn diagnose_month_winds(
     topo: &VoronoiTopology,
     t_sl: &[f64],
+    t_sl_annual: &[f64],
     declination_rad: f64,
     layer_separation_m: f64,
 ) -> MonthWinds {
     let n = topo.areas_m2.len();
-    let zonal_mean = zonal_mean_profile(topo, t_sl);
+    // Seasonal departure from annual mean `(T_sl(m) - T_sl_ann)` minus its zonal mean:
+    // isolates genuine summer-heat-low / winter-cold-high land–sea monsoon forcing
+    // without a permanent cold-high bias on equatorial continents from snow-free land albedo.
+    let mut t_seasonal = Vec::with_capacity(n);
+    for i in 0..n {
+        t_seasonal.push(t_sl[i] - t_sl_annual[i]);
+    }
+    let zonal_seasonal = zonal_mean_profile(topo, &t_seasonal);
     let mut t_anom = Vec::with_capacity(n);
     for i in 0..n {
-        t_anom.push(t_sl[i] - interpolate_zonal_profile(&zonal_mean, topo.cell_lat_rad[i]));
+        t_anom
+            .push(t_seasonal[i] - interpolate_zonal_profile(&zonal_seasonal, topo.cell_lat_rad[i]));
     }
     let grad_t_sl = topo.gradient_tangent(t_sl);
     let grad_t_anom = topo.gradient_tangent(&t_anom);
@@ -108,8 +119,8 @@ pub(super) fn diagnose_month_winds(
         let mut mon_n = mon_coeff * (eps * ga_n - f_cor * ga_e);
         // Guard against extreme authored terrain spikes violating the 200 m/s wind contract.
         let mon_speed = mon_e.hypot(mon_n);
-        if mon_speed > 35.0 {
-            let s = 35.0 / mon_speed;
+        if mon_speed > DIAGNOSTIC_MONSOON_WIND_CAP_M_S {
+            let s = DIAGNOSTIC_MONSOON_WIND_CAP_M_S / mon_speed;
             mon_e *= s;
             mon_n *= s;
         }
@@ -141,8 +152,8 @@ pub(super) fn diagnose_month_winds(
         let mut sh_e = tw_coeff * (-gt_n);
         let mut sh_n = tw_coeff * gt_e;
         let sh_mag = sh_e.hypot(sh_n);
-        if sh_mag > 120.0 {
-            let s = 120.0 / sh_mag;
+        if sh_mag > DIAGNOSTIC_SHEAR_CAP_M_S {
+            let s = DIAGNOSTIC_SHEAR_CAP_M_S / sh_mag;
             sh_e *= s;
             sh_n *= s;
         }

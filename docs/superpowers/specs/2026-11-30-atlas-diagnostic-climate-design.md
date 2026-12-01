@@ -1,7 +1,7 @@
 # Atlas 快速诊断气候（`DiagnosticSeasonalV1`）设计规格
 
 日期：2026-11-30
-状态：阶段 13（R1 修订落地：响应双代理内核审查全部 P0 与高杠杆 P1 项，完成实测验证；第二步海岸分级待确认后推进）。
+状态：阶段 14（R2 修订落地：完成第二轮双代理复审提出的水汽/水文 4 项 P1 与全部 P2 收口，待 Opus 5.5 high 终审确认后推进第二步海岸分级）。
 上位：`AGENTS.md`「产品边界：最终态与科学近似」「出处纪律」「验收纪律」；`2026-11-03-world-truth-scope-design.md`（单层真值、纯呈现 LOD）。
 
 ## 1. 目标与档位分工
@@ -16,9 +16,9 @@ Sekai 是面向游戏的幻想世界地图生成器，产品是可复现、可�
 
 `DiagnosticSeasonalV1` 直接在 Atlas 来源格网（默认约 34,031 格，平均格距约 122 km）上求解，跳过立方球 `ClimateWorkDomainBuilder` 与气候边细床采样。求解核拆分为五个正交算子模块（`topology` / `ocean` / `ebm` / `wind` / `moisture`），便于后续向气候–地形双向耦合或更高阶海洋环流演化。
 
-## 2. 物理过程、方程与出处（R1 修订）
+## 2. 物理过程、方程与出处（R2 修订）
 
-全部物理常量归口 `src/world/natural/global_circulation.rs`（DRY / SSOT）并全部进入 `diagnostic_seasonal_model_fingerprint`（`v2`），无未引出处经验高斯或事后直方图修形。
+全部物理常量与结果相关上限/求解器参数归口 `src/world/natural/global_circulation.rs`（DRY / SSOT）并全部进入 `diagnostic_seasonal_model_fingerprint`（`v3`），无未引出处经验高斯、无未入指纹硬编码限幅，也无事后直方图修形。
 
 ### 2.1 Stommel 风驱海洋环流与离散无散海洋热输运（`ocean.rs`）
 
@@ -41,48 +41,53 @@ Sekai 是面向游戏的幻想世界地图生成器，产品是可复现、可�
 ### 2.3 三圈行星风带、Lindzen–Nigam 热力季风与连续赤道热成风（`wind.rs`）
 
 - **三圈行星风带与极地锁锚**：采用 $\cos^2\phi$ 热带包络施加季节 ITCZ 偏移 $\phi_{\text{eff}} = \phi - 0.5\delta(m)\cos^2\phi$（Vallis 2017 §14），保持极地东风带锚定两极；风速峰值取自 Peixoto & Oort (1992) Fig. 7.13 与 Holton & Hakim (2013) §10。
-- **纬向异常驱动的 Lindzen–Nigam / Held–Suarez 季风**：先求面积加权纬向均温 $[T_{sl}](\phi)$，仅以**纬向热力异常** $T'_{sl} = T_{sl} - [T_{sl}](\phi)$ 驱动季风（消除对行星经向梯度的重复计数，完整保留费雷尔极向气流）：
-  $$\mathbf{u}_{\text{mon}} = \frac{g H_T}{T_K (\epsilon^2 + f^2)}\Big(\epsilon \nabla T'_{sl} - f (\hat{\mathbf{k}} \times \nabla T'_{sl})\Big)$$
-  其中有效热力边界层厚度 $H_T = \tfrac{1}{2}(1 - \sigma_b) H_{\text{atm}}$ 复用 SSOT `HELD_SUAREZ_BOUNDARY_LAYER_TOP_SIGMA` 与 `ATMOSPHERE_COLUMN_DEPTH_M`，阻尼率 `DIAGNOSTIC_MONSOON_RAYLEIGH_FRICTION_S_INV` 取 Lindzen & Nigam (1987) Table 1（$\epsilon^{-1} = 0.5\,\text{day}$）。同时由静力关系 $h' = -(H_T / T_K) T'_{sl}$ 发布真实下层大气位势高度异常（不再填伪零）。
+- **季节偏离驱动的 Lindzen–Nigam / Held–Suarez 季风**：先求面积加权纬向季节异常 $\tilde{T}_{sl}(m) = (T_{sl}(m) - \bar{T}_{sl}) - [T_{sl}(m) - \bar{T}_{sl}](\phi)$，仅以**季节性海陆热力反差**驱动季风（既避免对行星经向梯度的重复计数，也消除无雪陆地反照率高于海洋导致的赤道大陆虚构年均冷高压偏置，完整保留费雷尔极向气流与热带季风向岸辐合）：
+  $$\mathbf{u}_{\text{mon}} = \frac{g H_T}{T_K (\epsilon^2 + f^2)}\Big(\epsilon \nabla \tilde{T}_{sl} - f (\hat{\mathbf{k}} \times \nabla \tilde{T}_{sl})\Big)$$
+  其中有效热力边界层厚度 $H_T = \tfrac{1}{2}(1 - \sigma_b) H_{\text{atm}}$ 复用 SSOT `HELD_SUAREZ_BOUNDARY_LAYER_TOP_SIGMA` 与 `ATMOSPHERE_COLUMN_DEPTH_M`，边界层瑞利摩擦率 `DIAGNOSTIC_MONSOON_RAYLEIGH_FRICTION_S_INV` 复用 SSOT `HELD_SUAREZ_SURFACE_FRICTION_RATE_S_INV`（Held & Suarez 1994，$\epsilon^{-1} = 1\,\text{day}$）。同时由静力关系 $h' = -(H_T / T_K) \tilde{T}_{sl}$ 发布真实下层大气位势高度异常（不再填伪零）。
 - **连续奇对称热成风切变（供 Voxim 站点 Eady 增长率）**：采用 Gill (1980) 摩擦阻尼赤道正则形式（Holton & Hakim 2013 §3.4）：
   $$\Delta \mathbf{u}_{\text{thermal}} = \frac{g\,\Delta z}{T_K}\frac{f}{f^2 + f_0^2}(\hat{\mathbf{k}} \times \nabla T_{sl}), \qquad f_0 = 2\Omega \sin 10^\circ$$
   层中心距 $\Delta z$ 直接读取 `ClimateLayerLayout`；该公式在赤道光滑过零、无符号跳变，满足 `upper_wind = near + shear` 精确 `f32` 恒等。站点 Eady 增长率继续调用同一生产算子 `eady_growth_rate_per_day`（Lindzen & Farrell 1980）。
 
-### 2.4 Semismooth Newton 保守水汽输运、Bolton-LCL 地形雨与 Budyko–Fu 蒸散/径流（`moisture.rs` & `runoff.rs`）
+### 2.4 精确切线 Semismooth Newton 保守水汽输运、辐合抬升与 Budyko–Fu 精确闭合（`moisture.rs` & `runoff.rs`）
 
-- **零纬度高斯经验因子**：完全移除初版纬度高斯降水乘子。在 Voronoi 格网上以 Semismooth Newton（Hintermüller, Ito & Kunisch 2002）+ 不精确牛顿容差（Eisenstat & Walker 1996）+ 二层 BiCGSTAB 求解迎风平流与中纬瞬变涡动扩散（`DIAGNOSTIC_EDDY_MOISTURE_DIFFUSIVITY_M2_S`，Peixoto & Oort 1992 §12.3）的保守有限体积水汽平衡。
-- **海洋蒸发与陆面 Budyko–Fu 闭合**：海洋蒸发复用 Large & Pond (1982) `BULK_MOISTURE_TRANSFER_COEFFICIENT`、Fairall et al. (2003) COARE 海水活度 `SEAWATER_SATURATION_VAPOR_PRESSURE_FRACTION` 与 Esbensen & Reynolds (1981) 月均风速下界 `DIAGNOSTIC_MONTHLY_MEAN_WIND_FLOOR_M_S`。陆面采用 Priestley & Taylor (1972) 平衡潜在蒸散（Wild et al. 2015 地表净辐射与 Stefan–Boltzmann 长波缩放）及 Budyko (1974) / Fu (1981) 曲线（Zhang et al. 2004，$\omega = 2.6$）；`runoff.rs` 对 `DiagnosticSeasonalV1` 复用同一 `priestley_taylor_pet_mm_day` 与 `budyko_fu_evaporation_fraction`，保证陆地逐格 $E_{\text{land}} + R = f_{\text{dry}} P$ 精确闭合且荒漠不虚生大河。
-- **凝结与地形雨漂移**：
-  - 次网格对流/锋面凝结：仅在 $\text{RH} > 0.45$（Sundqvist 1978）启动，按 $(1 - \text{RH}_0)$ 归一化至 Trenberth (1998) 8.5 天周转时间；
-  - 大尺度饱和凝结：直接复用 SSOT `P4_LARGE_SCALE_CONDENSATION_RELATIVE_HUMIDITY`（0.70）与 `P4_LARGE_SCALE_CONDENSATION_RELAXATION_SECONDS`（4 h）；
-  - 地形凝结与水凝物沉降漂移：直接复用 SSOT Bolton-LCL 算子 `lcl_adjusted_orographic_condensation_kg_m2_s`（消除无出处 650 m 尺度高），并以 Smith & Barstad (2004, Table 1) 转换与沉降时标 $\tau_c + \tau_f = 2{,}000\,\text{s}$ 做保守迎风沉降平流，保持 $\sum A_i P_{\text{oro},i} = \sum A_i S_{\text{oro},i}$ 严格守恒。
+- **零纬度高斯经验因子，斜压加权与地形阻隔涡动扩散**：完全移除初版纬度高斯降水乘子。在 Voronoi 格网上以精确切线 Semismooth Newton（Hintermüller, Ito & Kunisch 2002）+ 不精确牛顿容差（Eisenstat & Walker 1996）+ 二层 BiCGSTAB 求解迎风平流与瞬变涡动扩散的保守有限体积水汽平衡。边扩散导度按中纬斜压性 $\sin^2(2\phi)$ 与水汽标高地形阻隔 $\exp(-|\Delta z| / H_w)$（$H_w = M_q / \rho_0$，`DIAGNOSTIC_EDDY_MOISTURE_DIFFUSIVITY_M2_S`，Peixoto & Oort 1992 §12.3）对称加权，避免平流背风面雨影被各向同性扩散抹平，同时严格保持全球质量守恒。
+- **能量受限的海洋蒸发与陆面 Budyko–Fu 精确逐格闭合**：海洋蒸发复用 Large & Pond (1982) `BULK_MOISTURE_TRANSFER_COEFFICIENT`、Fairall et al. (2003) COARE 海水活度 `SEAWATER_SATURATION_VAPOR_PRESSURE_FRACTION` 与 Esbensen & Reynolds (1981) 月均风速下界 `DIAGNOSTIC_MONTHLY_MEAN_WIND_FLOOR_M_S`，并受 Priestley & Taylor (1972) 辐射能量上限 `DIAGNOSTIC_PRIESTLEY_TAYLOR_ALPHA * max(ASR_m, ASR_ann) / L_v` 约束（地球态下不触发，防止 +30 K 极端暖世界蒸发失控）。陆面采用 Priestley & Taylor (1972) 平衡潜在蒸散（Wild et al. 2015 地表净辐射与 Stefan–Boltzmann 长波缩放）及 Budyko (1974) / Fu (1981) 曲线（Zhang et al. 2004，$\omega = 2.6$）；求解核对凹函数 `budyko_fu_evaporation_and_slope` 与凸凝结项全部实施精确切线牛顿线性化（严格保持 M 矩阵与非负右端项），`runoff.rs` 对 `DiagnosticSeasonalV1` 复用同一 `priestley_taylor_pet_mm_day` 与 `budyko_fu_evaporation_fraction`，使全球 `E == P` 闭合至 $\sim 10^{-8}$ 且纯干格元气候–径流账本 $E_{\text{land}} + R = f_{\text{dry}} P$ 精确闭合至 $\sim 10^{-11}$。
+- **四项协同凝结与地形雨漂移**：
+  - 边界层辐合抬升凝结（ITCZ / 季风槽主源）：由有限体积水平风散度得 $w_{\text{conv}} = H_{\text{BL}} \max(0, -\nabla \cdot \mathbf{u})$（$H_{\text{BL}} = (1 - \sigma_b) H_{\text{atm}}$，Kuo 1965；Lindzen & Nigam 1987；Holton & Hakim 2013 §2.5），凝结通量 $\rho_0 w_{\text{conv}} \cdot \text{RH} \cdot q$；
+  - 光滑整层相对湿度次网格凝结：$\text{RH}^{p} / \tau_{\text{res}}$（`p = DIAGNOSTIC_COLUMN_RH_PRECIP_EXPONENT`，Bretherton, Peters & Back 2004；Trenberth 1998），消除硬阈值 $\text{RH}_0 = 0.45$ 造成的大面积 `< 10 mm/yr` 死寂荒漠；
+  - 大尺度饱和凝结：直接复用 SSOT `P4_LARGE_SCALE_CONDENSATION_RELATIVE_HUMIDITY`（0.70）与 `P4_LARGE_SCALE_CONDENSATION_RELAXATION_SECONDS`（4 h，Molteni 2003）；
+  - 海拔感知 Bolton-LCL 地形凝结与水凝物漂移：复用抽离为 SSOT 的 `bolton_lcl_height_m`（Bolton 1980），按抬升段 $[z_{\text{base}}, z_{\text{base}} + \Delta z_{\text{cell}}]$ 超过 LCL 的比例计算饱和凝结份额（消除 122 km 粗格元上单格抬升不足 LCL 的分辨率失真），再以 Smith & Barstad (2004, Table 1) 转换与沉降时标 $\tau_c + \tau_f = 2{,}000\,\text{s}$ 做保守迎风沉降平流，保持 $\sum A_i P_{\text{oro},i} = \sum A_i S_{\text{oro},i}$ 严格守恒。
 
 ## 3. 产物身份、诚实报告与实测数据（先测后钉）
 
-- **版本与身份**：`ATLAS_CURRENT_VERSION` 升至 `13`，`diagnostic_seasonal_model_fingerprint` 升至 `v2` 并哈希全部物理常数、布局与求解器上限；`ClimateLayerLayout::for_profile(DiagnosticSeasonalV1)` 删除未使用的 6 天交换条目。
-- **诚实求解与账本报告**：`ClimateSolveReport` 记录真实 Krylov 迭代次数、Newton 外层轮次与最大真实相对残差（且快照校验强制 `linear_iterations > 0`）；`ClimateBudgetReport` 写入实测水分与能量闭合相对误差并强制满足 `< 1e-6` / `< 1e-5` 门禁。
+- **版本与身份**：`ATLAS_CURRENT_VERSION` 升至 `14`，`diagnostic_seasonal_model_fingerprint` 升至 `v3` 并哈希全部物理常数、布局、风速/切变/洋流/SSH 限幅及求解器迭代/容差参数；`ClimateLayerLayout::for_profile(DiagnosticSeasonalV1)` 删除未使用的 6 天交换条目。
+- **诚实求解与账本报告**：`ClimateSolveReport` 记录真实 Krylov 迭代次数（取消 `.max(1)` 掩盖）、Newton 外层轮次与最大真实相对残差（线性求解严格校验真实相对残差 $\le \text{tol}$，取消 `10×` 放宽，且快照校验强制 `linear_iterations > 0`）；`ClimateBudgetReport` 写入实测水分与能量闭合相对误差并强制满足 `< 1e-6` / `< 1e-5` 门禁。
 - **站点气候导出 V2**：`SiteClimatologyInputs::climate_spacing_m()` 作为唯一事实源同时驱动 `SiteFootprint::new` 与 `recommend_site_anchors`，并校验 `source.climate_profile == inputs.climate.profile()`。
 - **质量评估器**：`evaluate_diagnostic_climate_quality_for_atlas_cancellable` 核查全部 23 项适用指标（新增 `ocean-gyre-circulation-fraction` 与 `sea-surface-height-max-absolute-m`，仅跳过 C2 专属温跃层与立方球接缝指标）。
 
-### 同机 Release 实测（阶段 13，34,031 来源格）
+### 同机 Release 实测（阶段 14，34,031 来源格）
 
-| 指标 | Seed 42 (Draft) | Seed 27276201 (Standard) |
-|---|---|---|
-| 诊断气候耗时 / 总生成耗时 | **1.30 s** / 5.94 s（海岸连通占 3.5 s） | ~1.3 s / 4.91 s |
-| Krylov 迭代 / 最大真实相对残差 | 514 / `9.99e-8` | 533 / `9.66e-8` |
-| ASR / OLR / **TOA 净辐射** | 228.99 / 228.99 / **`-1.38e-8 W/m²`** | 229.08 / 229.08 / **`+0.00000 W/m²`** |
-| 行星反照率 / 80–90°N OLR (Jan / Jul) | 0.339 / 107.1 / 127.7 W/m² | 0.332 / 116.0 / 134.3 W/m² |
-| 全球 E = P / 相对不平衡 | 2.391 mm/day / **`1.78e-9`** | 2.197 mm/day / **`4.07e-10`** |
-| 海平面年均温（赤道 / 极地 / ΔT） | +25.3 °C / −16.0 °C / **41.3 K** | +23.8 °C / −11.8 °C / **35.5 K** |
-| 40–60° 季节振幅（陆 / 海） | **16.1 K / 5.4 K**（3.0× 大陆性） | **14.8 K / 4.5 K**（3.3× 大陆性） |
-| 月非纬向季风动能占比（Jan / Jul） | **19.7% / 18.4%** | **24.9% / 19.2%** |
-| 40–50° 费雷尔经向风（N / S） | **+1.55 / −1.55 m/s**（双半球极向） | **+1.54 / −1.54 m/s** |
-| 赤道相邻热成风切变最大跳变 | **5.02 m/s** | **5.62 m/s** |
-| 最大地转 SSH 异常 | **0.720 m** | **1.205 m** |
-| 陆地降水（均 / p50 / p95 / max） | 630 / 208 / 2,684 / 14,891 mm/yr | 624 / 161 / 2,439 / 20,902 mm/yr |
-| 地形雨占陆地降水比 / 陆地径流 / 河流 | 6.9% / 475 mm/yr / 4,064 条 | 4.1% / 429 mm/yr / 4,256 条 |
-| 潜在植被带（苔原 / 寒温带林 / 热带雨林） | 10.2% / 8.3% / 3.9%（9 类齐全） | 8.5% / 7.0% / 5.4%（9 类齐全） |
-| 23 项气候质量门 | 22/23 Pass（单连通洋盆软指标建议 1 条） | **23/23 全部 Pass** |
+| 指标 | Seed 42 (Draft) | Seed 27276201 (Standard) | Seed 1 (Draft) |
+|---|---|---|---|
+| 诊断气候耗时 / 总生成耗时 | **2.12 s** / 6.96 s（海岸占 3.65 s） | ~1.9 s / **5.49 s** | ~1.9 s / **5.60 s** |
+| Krylov 迭代 / 最大真实相对残差 | 564 / `9.99e-8` | 596 / `9.99e-8` | 621 / `9.88e-8` |
+| ASR / OLR / **TOA 净辐射** | 228.99 / 228.99 / **`-1.38e-8 W/m²`** | 229.08 / 229.08 / **`+0.00000 W/m²`** | 230.69 / 230.69 / **`-0.00000 W/m²`** |
+| 行星反照率 / 80–90°N OLR (Jan / Jul) | 0.339 / 107.1 / 127.7 W/m² | 0.332 / 116.0 / 134.3 W/m² | 0.330 / 111.2 / 130.7 W/m² |
+| 全球 E = P / 相对不平衡 | 2.623 mm/day / **`4.27e-9`** | 2.445 mm/day / **`2.80e-8`** | 2.562 mm/day / **`2.42e-8`** |
+| **纯干格元气候–径流账本相对差** | **`3.35e-11`** | **`1.25e-10`** | **`6.36e-11`** |
+| 海平面年均温（赤道 / 极地 / ΔT） | +25.3 °C / −16.0 °C / **41.3 K** | +23.8 °C / −11.8 °C / **35.5 K** | +24.7 °C / −12.7 °C / **37.3 K** |
+| 40–60° 季节振幅（陆 / 海） | **16.1 K / 5.4 K** | **14.8 K / 4.5 K** | **17.9 K / 4.8 K** |
+| 月非纬向季风动能占比（Jan / Jul） | **16.4% / 15.1%** | **16.8% / 15.0%** | **18.4% / 16.6%** |
+| 40–50° 费雷尔经向风（N / S） | **+1.56 / −1.56 m/s** | **+1.56 / −1.56 m/s** | **+1.56 / −1.56 m/s** |
+| 赤道相邻热成风切变最大跳变 | **5.02 m/s** | **5.62 m/s** | **8.00 m/s** |
+| 最大地转 SSH 异常 | **0.720 m** | **1.205 m** | **1.263 m** |
+| 陆地降水（均 / p25 / p50 / p95） | **916 / 95 / 445 / 3,449 mm/yr** | **1,038 / 135 / 612 / 3,366 mm/yr** | **888 / 77 / 370 / 3,310 mm/yr** |
+| 热带陆地降水（`\|lat\| <= 15°`） | **2,374 mm/yr** | **1,995 mm/yr** | **2,123 mm/yr** |
+| 极干（`< 10`） / 干旱（`< 250 mm/yr`）占比 | **8.3% / 38.8%** | **5.5% / 33.6%** | **7.8% / 43.7%** |
+| 地形雨占比 / 地形响应 / 背风雨影干燥度 | 18.9% / **0.068** / **0.189** | 21.4% / **0.085** / **0.229** | 13.7% / **0.044** / **0.123** |
+| 河流条数 / Whittaker 外推占比 | 4,814 条 / 19.8% | 5,786 条 / 18.4% | 4,700 条 / 19.2% |
+| 潜在植被带（苔原 / 热带雨林 / 副热带荒漠） | 12.2% / **9.1%** / 11.1%（9 类齐全） | 11.0% / **11.5%** / 11.3%（9 类齐全） | 13.0% / **11.8%** / 14.5%（9 类齐全） |
+| 23 项气候质量门 | 22/23 Pass（单盆地洋流软指标 1 条） | **23/23 全部 Pass** | 22/23 Pass（地形响应已 Pass） |
 
 ## 4. UI 接入与验收步骤
 
@@ -98,6 +103,6 @@ Sekai 是面向游戏的幻想世界地图生成器，产品是可复现、可�
 - **辐射、冰雪反照率与二维周期季节能量平衡**：Budyko (1969), *Tellus* 21, 611–619；Sellers (1969), *J. Appl. Meteorol.* 8, 392–400；North (1975), *J. Atmos. Sci.* 32, 2033–2043；North & Coakley (1979), *J. Atmos. Sci.* 36, 1189–1204；North, Cahalan & Coakley (1981), *Rev. Geophys.* 19, 91–121；North, Mengel & Short (1983), *J. Geophys. Res.* 88, 6576–6586；Trenberth & Caron (2001), *J. Climate* 14, 3433–3443；Perovich et al. (2002), *J. Geophys. Res.* 107；Wild et al. (2015), *Clim. Dyn.* 44。
 - **风驱海洋环流与表层漂流**：Stommel (1948), *Trans. AGU* 29(2), 202–206；Large & Yeager (2004), NCAR/TN-460+STR；Vallis (2017), *Atmospheric and Oceanic Fluid Dynamics* (2nd ed.), §2.12 & §14.1。
 - **三圈风带、热力季风、热成风与 Eady 增长率**：Gill (1980), *Q. J. R. Meteorol. Soc.* 106, 447–462；Lindzen & Farrell (1980), *J. Atmos. Sci.* 37(7), 1648–1654；Lindzen & Nigam (1987), *J. Atmos. Sci.* 44, 2418–2436；Peixoto & Oort (1992), *Physics of Climate*；Held & Suarez (1994), *Bull. Amer. Meteorol. Soc.* 75, 1825–1830；Holton & Hakim (2013), *An Introduction to Dynamic Meteorology* (5th ed.), §3.4 & §10。
-- **水汽输运、凝结、地形降水与陆面蒸散**：Priestley & Taylor (1972), *Mon. Wea. Rev.* 100, 81–92；Budyko (1974), *Climate and Life*；Sundqvist (1978), *Q. J. R. Meteorol. Soc.* 104, 677–690；Bolton (1980), *Mon. Wea. Rev.* 108, 1046–1053；Esbensen & Reynolds (1981), *J. Phys. Oceanogr.* 11, 457–465；Fu (1981), *Sci. Atmos. Sin.* 5, 23–31；Large & Pond (1982), *J. Phys. Oceanogr.* 12, 464–482；Trenberth (1998), *J. Climate* 11, 3076–3096；LeVeque (2002), *Finite Volume Methods for Hyperbolic Problems*；Fairall et al. (2003), *J. Climate* 16, 571–591；Molteni (2003), *Clim. Dyn.* 20, 175–191；Smith & Barstad (2004), *J. Atmos. Sci.* 61, 1377–1391；Zhang et al. (2004), *Water Resour. Res.* 40, W02502。
+- **水汽输运、凝结、地形降水与陆面蒸散**：Kuo (1965), *J. Atmos. Sci.* 22, 40–63；Priestley & Taylor (1972), *Mon. Wea. Rev.* 100, 81–92；Budyko (1974), *Climate and Life*；Bolton (1980), *Mon. Wea. Rev.* 108, 1046–1053；Esbensen & Reynolds (1981), *J. Phys. Oceanogr.* 11, 457–465；Fu (1981), *Sci. Atmos. Sin.* 5, 23–31；Large & Pond (1982), *J. Phys. Oceanogr.* 12, 464–482；Trenberth (1998), *J. Climate* 11, 3076–3096；LeVeque (2002), *Finite Volume Methods for Hyperbolic Problems*；Fairall et al. (2003), *J. Climate* 16, 571–591；Molteni (2003), *Clim. Dyn.* 20, 175–191；Bretherton, Peters & Back (2004), *J. Climate* 17, 1517–1528；Smith & Barstad (2004), *J. Atmos. Sci.* 61, 1377–1391；Zhang et al. (2004), *Water Resour. Res.* 40, W02502。
 - **线性与半光滑求解器**：van der Vorst (1992), *SIAM J. Sci. Stat. Comput.* 13, 631–644（BiCGSTAB）；Eisenstat & Walker (1996), *SIAM J. Optim.* 6, 377–399（不精确牛顿）；Hintermüller, Ito & Kunisch (2002), *SIAM J. Optim.* 13, 865–888（半光滑牛顿 / 原始对偶有效集）。
 - **潜在植被带与最陡下降汇流**：Whittaker (1975) / Ricklefs (2008) / Navarro et al. (2025)；O'Callaghan & Mark (1984)。

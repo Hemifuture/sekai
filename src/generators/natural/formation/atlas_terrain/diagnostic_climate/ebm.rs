@@ -27,6 +27,8 @@ use crate::world::natural::{
 
 /// Result of the converged periodic seasonal EBM across all 12 climatological months.
 pub(super) struct EbmSolution {
+    /// Annual-mean sea-level equivalent temperature `T_sl_ann(i)` in `°C`.
+    pub(super) t_sl_annual: Vec<f64>,
     /// Sea-level equivalent temperature `T_sl(m, i)` in `°C`, month-major `[12][n]`.
     pub(super) t_sl_by_month: Vec<Vec<f64>>,
     /// Elevation-adjusted near-surface air temperature in `°C`, month-major `[12][n]`.
@@ -35,6 +37,8 @@ pub(super) struct EbmSolution {
     pub(super) sst_c_by_month: Vec<Vec<f32>>,
     /// Absorbed shortwave radiation in `W m^-2`, month-major `[12][n]`.
     pub(super) asr_by_month: Vec<Vec<f64>>,
+    /// Annual-mean absorbed shortwave radiation per cell in `W m^-2`.
+    pub(super) annual_asr: Vec<f64>,
     /// Consistent linearized OLR in `W m^-2`, month-major `[12][n]`.
     pub(super) olr_by_month: Vec<Vec<f32>>,
     /// Settled annual surface albedo including snow/ice feedback.
@@ -259,10 +263,12 @@ pub(super) fn solve_periodic_ebm(
     }
 
     Ok(EbmSolution {
+        t_sl_annual: t_annual,
         t_sl_by_month,
         air_temp_c_by_month,
         sst_c_by_month,
         asr_by_month,
+        annual_asr,
         olr_by_month,
         surface_albedo: surface_albedo.into_iter().map(|v| v as f32).collect(),
         planetary_albedo_global_mean: (planetary_albedo_area_sum / topo.total_area_m2)

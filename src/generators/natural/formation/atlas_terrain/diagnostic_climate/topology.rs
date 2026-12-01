@@ -288,6 +288,29 @@ impl VoronoiTopology {
         grad
     }
 
+    /// Finite-volume surface divergence `nabla . F` via Gauss's theorem on Voronoi cells.
+    pub(super) fn divergence_tangent(&self, vector_field: &[[f64; 3]]) -> Vec<f64> {
+        let n = self.areas_m2.len();
+        let mut div = vec![0.0_f64; n];
+        for i in 0..n {
+            let vi = vector_field[i];
+            let mut acc = 0.0_f64;
+            for &(j, edge_idx, sign) in &self.neighbors[self.offsets[i]..self.offsets[i + 1]] {
+                let vj = vector_field[j as usize];
+                let v_mid = [
+                    0.5 * (vi[0] + vj[0]),
+                    0.5 * (vi[1] + vj[1]),
+                    0.5 * (vi[2] + vj[2]),
+                ];
+                let e = edge_idx as usize;
+                let un = dot(v_mid, self.edge_normals[e]) * f64::from(sign);
+                acc += un * self.edge_lengths_m[e];
+            }
+            div[i] = acc / self.areas_m2[i];
+        }
+        div
+    }
+
     /// Finite-volume surface curl `(nabla x F) . r_hat` via Stokes' theorem on Voronoi cells.
     pub(super) fn curl_radial(&self, vector_field: &[[f64; 3]]) -> Vec<f64> {
         let n = self.areas_m2.len();
@@ -444,7 +467,7 @@ impl VoronoiTopology {
             true_sq += d * d;
         }
         let true_res = true_sq.sqrt() / b_norm;
-        if !true_res.is_finite() || true_res > rel_tol * 10.0 {
+        if !true_res.is_finite() || true_res > rel_tol {
             return Err(AtlasGenerationError::Geometry(format!(
                 "diagnostic {label} linear solve failed to converge: rel_res={true_res:.3e} (iter={iterations}, last_krylov={rel_res:.3e})"
             )));
@@ -566,7 +589,7 @@ impl VoronoiTopology {
             true_sq += rhs[i].sub(ax[i]).norm_sq();
         }
         let true_res = true_sq.sqrt() / b_norm;
-        if !true_res.is_finite() || true_res > DIAGNOSTIC_LINEAR_RELATIVE_TOLERANCE * 10.0 {
+        if !true_res.is_finite() || true_res > DIAGNOSTIC_LINEAR_RELATIVE_TOLERANCE {
             return Err(AtlasGenerationError::Geometry(format!(
                 "diagnostic {label} complex linear solve failed to converge: rel_res={true_res:.3e} (iter={iterations}, last_krylov={rel_res:.3e})"
             )));

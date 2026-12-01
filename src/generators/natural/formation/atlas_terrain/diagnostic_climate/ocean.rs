@@ -7,10 +7,11 @@ use super::topology::{project_tangent, LinearSolveStats, RealGraphMatrix, Vorono
 use crate::engine::BuildCancellation;
 use crate::world::natural::{
     neutral_surface_momentum_transfer_velocity_m_s, ClimateLayerLayout, ClimateLayerRole,
-    ClimateModelProfile, DIAGNOSTIC_LINEAR_RELATIVE_TOLERANCE,
+    ClimateModelProfile, DIAGNOSTIC_LINEAR_RELATIVE_TOLERANCE, DIAGNOSTIC_OCEAN_CURRENT_CAP_M_S,
     DIAGNOSTIC_OCEAN_EKMAN_DEFLECTION_RAD, DIAGNOSTIC_OCEAN_EKMAN_DRIFT_RATIO,
-    DIAGNOSTIC_STOMMEL_BOTTOM_FRICTION_S_INV, DIAGNOSTIC_STOMMEL_GYRE_DEPTH_M,
-    EARTH_ROTATION_RATE_RAD_S, P4_REFERENCE_AIR_DENSITY_KG_M3, STANDARD_GRAVITY_M_S2,
+    DIAGNOSTIC_SSH_CAP_M, DIAGNOSTIC_STOMMEL_BOTTOM_FRICTION_S_INV,
+    DIAGNOSTIC_STOMMEL_GYRE_DEPTH_M, EARTH_ROTATION_RATE_RAD_S, P4_REFERENCE_AIR_DENSITY_KG_M3,
+    STANDARD_GRAVITY_M_S2,
 };
 use crate::world::spatial::{cross, dot};
 
@@ -164,7 +165,8 @@ pub(super) fn solve_stommel_gyre(
             let u = project_tangent(cross(topo.cell_radial[i], grad_psi[i]), topo.cell_radial[i]);
             geostrophic_current_m_s.push(u);
             let f_cor = 2.0 * EARTH_ROTATION_RATE_RAD_S * topo.cell_lat_rad[i].sin();
-            let ssh = (f_cor / STANDARD_GRAVITY_M_S2 * psi[i]).clamp(-5.5, 5.5);
+            let ssh = (f_cor / STANDARD_GRAVITY_M_S2 * psi[i])
+                .clamp(-DIAGNOSTIC_SSH_CAP_M, DIAGNOSTIC_SSH_CAP_M);
             ssh_anomaly_m.push(ssh as f32);
         }
     }
@@ -212,7 +214,11 @@ pub(super) fn surface_current_with_ekman(
         ];
         let u = project_tangent(raw, radial);
         let speed = (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt();
-        let scale = if speed > 15.0 { 15.0 / speed } else { 1.0 };
+        let scale = if speed > DIAGNOSTIC_OCEAN_CURRENT_CAP_M_S {
+            DIAGNOSTIC_OCEAN_CURRENT_CAP_M_S / speed
+        } else {
+            1.0
+        };
         current.push([
             (u[0] * scale) as f32,
             (u[1] * scale) as f32,

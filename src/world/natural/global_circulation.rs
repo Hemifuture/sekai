@@ -247,24 +247,34 @@ pub(crate) const DIAGNOSTIC_POLAR_EASTERLY_ZONAL_PEAK_M_S: f64 = 4.0;
 pub(crate) const DIAGNOSTIC_HADLEY_MERIDIONAL_PEAK_M_S: f64 = 2.5;
 pub(crate) const DIAGNOSTIC_FERREL_MERIDIONAL_PEAK_M_S: f64 = 1.8;
 pub(crate) const DIAGNOSTIC_POLAR_MERIDIONAL_PEAK_M_S: f64 = 1.2;
-/// Boundary-layer Rayleigh damping rate (`s^-1`) in the Lindzen & Nigam (1987,
-/// *JAS* 44, Table 1, `epsilon^-1 = 0.5 day`) Ekman thermal-low momentum balance.
+/// Boundary-layer Rayleigh damping rate (`s^-1`) in the Ekman thermal-low
+/// momentum balance, directly reusing Held & Suarez (1994, *BAMS* 75, p. 1826)
+/// surface friction (`1 / 1 day`).
 pub(crate) const DIAGNOSTIC_MONSOON_RAYLEIGH_FRICTION_S_INV: f64 =
-    2.0 * HELD_SUAREZ_SURFACE_FRICTION_RATE_S_INV;
+    HELD_SUAREZ_SURFACE_FRICTION_RATE_S_INV;
+/// Safety ceilings and numerical discretisation parameters hashed into the
+/// `DiagnosticSeasonalV1` model identity.
+pub(crate) const DIAGNOSTIC_ZONAL_BAND_COUNT: usize = 36;
+pub(crate) const DIAGNOSTIC_MONSOON_WIND_CAP_M_S: f64 = 35.0;
+pub(crate) const DIAGNOSTIC_SHEAR_CAP_M_S: f64 = 120.0;
+pub(crate) const DIAGNOSTIC_OCEAN_CURRENT_CAP_M_S: f64 = 15.0;
+pub(crate) const DIAGNOSTIC_SSH_CAP_M: f64 = 5.5;
+pub(crate) const DIAGNOSTIC_MOISTURE_INEXACT_TOL: f64 = 1.0e-4;
+pub(crate) const DIAGNOSTIC_FALLOUT_MAX_SWEEPS: u32 = 64;
 /// Equatorial Rossby regularization latitude (`deg`) for frictionally damped
 /// thermal wind `f / (f^2 + f_0^2)` (Gill 1980, *QJRMS* 106; Holton & Hakim 2013 §3.4).
 pub(crate) const DIAGNOSTIC_THERMAL_WIND_REG_LAT_DEG: f64 = 10.0;
-/// Monthly-mean subgrid synoptic/convective condensation onset relative humidity
-/// (Sundqvist 1978, *QJRMS* 104, 677–690): arid air below 0.45 RH produces zero
-/// background precipitation, while transient wet days above 0.45 condense on the
-/// Trenberth (1998) vapor residence timescale.
-pub(crate) const DIAGNOSTIC_SUBGRID_CONDENSATION_RH_THRESHOLD: f64 = 0.45;
+/// Exponent `n = 2` for smooth column-RH subgrid precipitation scaling
+/// `P_bg = (M_q q / tau_res) * RH^n` (Bretherton, Peters & Back 2004, *J. Climate*
+/// 17, 1517–1528: smooth moisture-pickup without a zero-rain desert cliff).
+pub(crate) const DIAGNOSTIC_COLUMN_RH_PRECIP_EXPONENT: i32 = 2;
 /// Global mean atmospheric water-vapor residence timescale (`s`, ~8.5 days;
 /// Trenberth 1998, *J. Climate* 11, 3076–3096).
 pub(crate) const DIAGNOSTIC_VAPOR_RESIDENCE_SECONDS: f64 = 8.5 * MEAN_SOLAR_DAY_SECONDS;
-/// Midlatitude synoptic transient-eddy moisture diffusivity `K_q` (`m^2 s^-1`;
-/// Peixoto & Oort 1992 §12.3; Vallis 2017 §13.3).
-pub(crate) const DIAGNOSTIC_EDDY_MOISTURE_DIFFUSIVITY_M2_S: f64 = 1.5e6;
+/// Peak midlatitude synoptic transient-eddy moisture diffusivity `K_q0` (`m^2 s^-1`)
+/// modulated by baroclinicity `sin^2(2*lat)` and damped across mountain barriers
+/// by `exp(-|dz| / H_w)` (Peixoto & Oort 1992 §12.3; Frierson et al. 2006).
+pub(crate) const DIAGNOSTIC_EDDY_MOISTURE_DIFFUSIVITY_M2_S: f64 = 4.0e5;
 /// Monthly-mean scalar-vs-vector surface wind speed floor (`m s^-1`) for bulk
 /// ocean evaporation (Esbensen & Reynolds 1981, *JPO* 11, 457–465).
 pub(crate) const DIAGNOSTIC_MONTHLY_MEAN_WIND_FLOOR_M_S: f64 = 2.5;
@@ -282,7 +292,7 @@ pub(crate) const DIAGNOSTIC_WILD_SURFACE_NET_LONGWAVE_W_M2: f64 = 56.0;
 pub(crate) const DIAGNOSTIC_BUDYKO_FU_OMEGA: f64 = 2.6;
 /// Maximum Semismooth Newton (Hintermüller, Ito & Kunisch 2002) active-set passes
 /// for the conservative finite-volume moisture balance per month.
-pub(crate) const DIAGNOSTIC_MOISTURE_NEWTON_MAX_PASSES: u32 = 12;
+pub(crate) const DIAGNOSTIC_MOISTURE_NEWTON_MAX_PASSES: u32 = 16;
 
 /// Priestley & Taylor (1972) equilibrium potential evapotranspiration (`mm day^-1`)
 /// using Bolton (1980) saturation vapor-pressure slope and Wild et al. (2015)
@@ -329,23 +339,41 @@ pub(crate) fn priestley_taylor_pet_mm_day(
 /// Budyko (1974) / Fu (1981) water-energy evapotranspiration ratio `E / P` in `[0, 1]`
 /// (Zhang et al. 2004, *WRR* 40, Eq. 8, `omega = 2.6`).
 pub(crate) fn budyko_fu_evaporation_fraction(pet_mm_day: f64, precipitation_mm_day: f64) -> f64 {
+    budyko_fu_evaporation_and_slope(pet_mm_day, precipitation_mm_day).0
+}
+
+/// Returns `(E / P, dE / dP)` for the concave Budyko (1974) / Fu (1981) curve
+/// (`omega = 2.6`). Both outputs lie in `[0, 1]`, and by concavity
+/// `E(P) - (dE/dP) * P >= 0` for all `P >= 0, PET >= 0`.
+pub(crate) fn budyko_fu_evaporation_and_slope(
+    pet_mm_day: f64,
+    precipitation_mm_day: f64,
+) -> (f64, f64) {
     if !pet_mm_day.is_finite() || !precipitation_mm_day.is_finite() || pet_mm_day <= 0.0 {
-        return 0.0;
+        return (0.0, 0.0);
     }
     if precipitation_mm_day <= 0.0 {
-        return 1.0;
+        return (1.0, 1.0);
     }
     let aridity = pet_mm_day / precipitation_mm_day;
     let omega = DIAGNOSTIC_BUDYKO_FU_OMEGA;
-    let ratio = if aridity <= 1.0 {
-        1.0 + aridity - (1.0 + aridity.powf(omega)).powf(1.0 / omega)
+    let (ratio, p_share) = if aridity <= 1.0 {
+        let a_pow = aridity.powf(omega);
+        (
+            1.0 + aridity - (1.0 + a_pow).powf(1.0 / omega),
+            1.0 / (1.0 + a_pow),
+        )
     } else {
         // Cancellation-free form for large aridity `phi >> 1`:
         // 1 + phi - phi * (1 + phi^-omega)^(1/omega) = 1 - phi * expm1(ln(1 + phi^-omega) / omega).
         let inv_pow = aridity.powf(-omega);
-        1.0 - aridity * (inv_pow.ln_1p() / omega).exp_m1()
+        (
+            1.0 - aridity * (inv_pow.ln_1p() / omega).exp_m1(),
+            inv_pow / (1.0 + inv_pow),
+        )
     };
-    ratio.clamp(0.0, 1.0)
+    let slope = (1.0 - p_share.powf(1.0 - 1.0 / omega)).clamp(0.0, 1.0);
+    (ratio.clamp(0.0, 1.0), slope)
 }
 
 /// Identity of the fast seasonal diagnostic climate model (`DiagnosticSeasonalV1`).
@@ -356,7 +384,7 @@ pub(crate) fn budyko_fu_evaporation_fraction(pet_mm_day: f64, precipitation_mm_d
 /// wind, and Smith & Barstad (2004) + Budyko–Fu finite-volume water cycle.
 pub(crate) fn diagnostic_seasonal_model_fingerprint() -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"sekai.diagnostic-seasonal-climate.v2\0");
+    hasher.update(b"sekai.diagnostic-seasonal-climate.v3\0");
     hasher.update(&(CLIMATE_MONTH_COUNT as u64).to_le_bytes());
     hasher.update(
         &ClimateLayerLayout::canonical(ClimateModelProfile::DiagnosticSeasonalV1).fingerprint(),
@@ -366,6 +394,9 @@ pub(crate) fn diagnostic_seasonal_model_fingerprint() -> [u8; 32] {
     hasher.update(&[DIAGNOSTIC_ALBEDO_PICARD_PASSES]);
     hasher.update(&DIAGNOSTIC_LINEAR_MAX_ITERATIONS.to_le_bytes());
     hasher.update(&DIAGNOSTIC_MOISTURE_NEWTON_MAX_PASSES.to_le_bytes());
+    hasher.update(&(DIAGNOSTIC_ZONAL_BAND_COUNT as u64).to_le_bytes());
+    hasher.update(&DIAGNOSTIC_COLUMN_RH_PRECIP_EXPONENT.to_le_bytes());
+    hasher.update(&DIAGNOSTIC_FALLOUT_MAX_SWEEPS.to_le_bytes());
     for value in [
         CLIMATE_OROGRAPHIC_LAPSE_RATE_C_PER_M,
         P4_OPEN_OCEAN_SURFACE_ALBEDO,
@@ -379,12 +410,14 @@ pub(crate) fn diagnostic_seasonal_model_fingerprint() -> [u8; 32] {
         STEFAN_BOLTZMANN_CONSTANT_W_M2_K4,
         EARTH_GRAY_GREENHOUSE_OFFSET_K,
         MARINE_ATMOSPHERIC_SHORTWAVE_SHARE,
+        CERES_EBAF_SURFACE_UP_LONGWAVE_GLOBAL_MEAN_W_M2,
         REFERENCE_SURFACE_RELATIVE_HUMIDITY,
         EARTH_ROTATION_RATE_RAD_S,
         DIAGNOSTIC_EBM_MERIDIONAL_DIFFUSIVITY_W_M2_K,
         DIAGNOSTIC_SNOW_ICE_ALBEDO_ONSET_C,
         DIAGNOSTIC_SNOW_ICE_ALBEDO_FULL_C,
         DIAGNOSTIC_LINEAR_RELATIVE_TOLERANCE,
+        DIAGNOSTIC_MOISTURE_INEXACT_TOL,
         DIAGNOSTIC_STOMMEL_BOTTOM_FRICTION_S_INV,
         DIAGNOSTIC_STOMMEL_GYRE_DEPTH_M,
         DIAGNOSTIC_OCEAN_EKMAN_DRIFT_RATIO,
@@ -397,8 +430,11 @@ pub(crate) fn diagnostic_seasonal_model_fingerprint() -> [u8; 32] {
         DIAGNOSTIC_FERREL_MERIDIONAL_PEAK_M_S,
         DIAGNOSTIC_POLAR_MERIDIONAL_PEAK_M_S,
         DIAGNOSTIC_MONSOON_RAYLEIGH_FRICTION_S_INV,
+        DIAGNOSTIC_MONSOON_WIND_CAP_M_S,
+        DIAGNOSTIC_SHEAR_CAP_M_S,
+        DIAGNOSTIC_OCEAN_CURRENT_CAP_M_S,
+        DIAGNOSTIC_SSH_CAP_M,
         DIAGNOSTIC_THERMAL_WIND_REG_LAT_DEG,
-        DIAGNOSTIC_SUBGRID_CONDENSATION_RH_THRESHOLD,
         DIAGNOSTIC_VAPOR_RESIDENCE_SECONDS,
         DIAGNOSTIC_EDDY_MOISTURE_DIFFUSIVITY_M2_S,
         DIAGNOSTIC_MONTHLY_MEAN_WIND_FLOOR_M_S,
@@ -1298,6 +1334,51 @@ pub fn raw_orographic_condensation_kg_m2_s(
         * upslope_velocity_m_s.max(0.0)
 }
 
+/// Bolton (1980, Eq. 15) lifting condensation level height above the parcel's
+/// starting level, in metres; returns `None` when inputs are non-finite or out
+/// of the physical saturation domain.
+pub(crate) fn bolton_lcl_height_m(specific_humidity_kg_kg: f64, temperature_c: f64) -> Option<f64> {
+    if !specific_humidity_kg_kg.is_finite()
+        || !temperature_c.is_finite()
+        || specific_humidity_kg_kg <= 0.0
+    {
+        return None;
+    }
+    let saturation = saturation_specific_humidity_kg_kg(temperature_c);
+    if saturation <= 0.0 {
+        return None;
+    }
+    if specific_humidity_kg_kg >= saturation {
+        return Some(0.0);
+    }
+    let humidity = specific_humidity_kg_kg.min(P4_MAX_SPECIFIC_HUMIDITY_KG_KG);
+    let vapor_pressure_pa = humidity * P4_LOWER_LAYER_REFERENCE_PRESSURE_PA
+        / (WATER_VAPOR_TO_DRY_AIR_MOLAR_MASS_RATIO
+            + (1.0 - WATER_VAPOR_TO_DRY_AIR_MOLAR_MASS_RATIO) * humidity);
+    let logarithmic_pressure_ratio =
+        (vapor_pressure_pa / BOLTON_SATURATION_REFERENCE_VAPOR_PRESSURE_PA).ln();
+    let dewpoint_denominator = BOLTON_SATURATION_EXPONENT_COEFFICIENT - logarithmic_pressure_ratio;
+    if !logarithmic_pressure_ratio.is_finite() || dewpoint_denominator <= 0.0 {
+        return None;
+    }
+    let dewpoint_k = BOLTON_DEWPOINT_OFFSET_C * logarithmic_pressure_ratio / dewpoint_denominator
+        + CELSIUS_TO_KELVIN_OFFSET_K;
+    let temperature_k = temperature_c + CELSIUS_TO_KELVIN_OFFSET_K;
+    if dewpoint_k <= BOLTON_LCL_TEMPERATURE_OFFSET_K || temperature_k <= 0.0 {
+        return None;
+    }
+    let lcl_denominator = 1.0 / (dewpoint_k - BOLTON_LCL_TEMPERATURE_OFFSET_K)
+        + (temperature_k / dewpoint_k).ln() / BOLTON_LCL_LOG_COEFFICIENT_K;
+    if !lcl_denominator.is_finite() || lcl_denominator <= 0.0 {
+        return None;
+    }
+    let lcl_temperature_k = 1.0 / lcl_denominator + BOLTON_LCL_TEMPERATURE_OFFSET_K;
+    Some(
+        (temperature_k - lcl_temperature_k).max(0.0) * P4_DRY_AIR_SPECIFIC_HEAT_CAPACITY_J_KG_K
+            / STANDARD_GRAVITY_M_S2,
+    )
+}
+
 /// Integrates the raw Smith upslope source only after a parcel reaches its LCL.
 ///
 /// Smith & Barstad (2004), DOI
@@ -1337,35 +1418,12 @@ pub fn lcl_adjusted_orographic_condensation_kg_m2_s(
         specific_humidity_kg_kg.min(saturation),
         upslope_velocity_m_s,
     );
-    if specific_humidity_kg_kg >= saturation {
+    let Some(lcl_height_m) = bolton_lcl_height_m(specific_humidity_kg_kg, temperature_c) else {
+        return 0.0;
+    };
+    if lcl_height_m == 0.0 {
         return raw_source;
     }
-
-    let humidity = specific_humidity_kg_kg.min(P4_MAX_SPECIFIC_HUMIDITY_KG_KG);
-    let vapor_pressure_pa = humidity * P4_LOWER_LAYER_REFERENCE_PRESSURE_PA
-        / (WATER_VAPOR_TO_DRY_AIR_MOLAR_MASS_RATIO
-            + (1.0 - WATER_VAPOR_TO_DRY_AIR_MOLAR_MASS_RATIO) * humidity);
-    let logarithmic_pressure_ratio =
-        (vapor_pressure_pa / BOLTON_SATURATION_REFERENCE_VAPOR_PRESSURE_PA).ln();
-    let dewpoint_denominator = BOLTON_SATURATION_EXPONENT_COEFFICIENT - logarithmic_pressure_ratio;
-    if !logarithmic_pressure_ratio.is_finite() || dewpoint_denominator <= 0.0 {
-        return 0.0;
-    }
-    let dewpoint_k = BOLTON_DEWPOINT_OFFSET_C * logarithmic_pressure_ratio / dewpoint_denominator
-        + CELSIUS_TO_KELVIN_OFFSET_K;
-    let temperature_k = temperature_c + CELSIUS_TO_KELVIN_OFFSET_K;
-    if dewpoint_k <= BOLTON_LCL_TEMPERATURE_OFFSET_K || temperature_k <= 0.0 {
-        return 0.0;
-    }
-    let lcl_denominator = 1.0 / (dewpoint_k - BOLTON_LCL_TEMPERATURE_OFFSET_K)
-        + (temperature_k / dewpoint_k).ln() / BOLTON_LCL_LOG_COEFFICIENT_K;
-    if !lcl_denominator.is_finite() || lcl_denominator <= 0.0 {
-        return 0.0;
-    }
-    let lcl_temperature_k = 1.0 / lcl_denominator + BOLTON_LCL_TEMPERATURE_OFFSET_K;
-    let lcl_height_m = (temperature_k - lcl_temperature_k).max(0.0)
-        * P4_DRY_AIR_SPECIFIC_HEAT_CAPACITY_J_KG_K
-        / STANDARD_GRAVITY_M_S2;
     let uplift_m = upslope_velocity_m_s / horizontal_wind_speed_m_s * resolved_cell_area_m2.sqrt();
     let saturated_path_fraction = ((uplift_m - lcl_height_m) / uplift_m).clamp(0.0, 1.0);
     raw_source * saturated_path_fraction

@@ -152,6 +152,7 @@ pub(super) fn solve(
         let winds = wind::diagnose_month_winds(
             &topo,
             &ebm_sol.t_sl_by_month[m],
+            &ebm_sol.t_sl_annual,
             declinations[m],
             layer_separation_m,
         );
@@ -163,9 +164,11 @@ pub(super) fn solve(
         );
         let moist = moisture::solve_month_moisture(
             &topo,
+            &orography_m,
             &ebm_sol.air_temp_c_by_month[m],
             &ebm_sol.sst_c_by_month[m],
             &ebm_sol.asr_by_month[m],
+            &ebm_sol.annual_asr,
             &ocean_fraction,
             &dry_fraction,
             &winds.near_wind_f64,
@@ -301,7 +304,7 @@ pub(super) fn solve(
         1,
         CLIMATE_MONTH_COUNT as u64,
         total_moisture_passes.max(CLIMATE_MONTH_COUNT as u64),
-        linear_stats.iterations.max(1),
+        linear_stats.iterations,
         linear_stats.initial_residual,
         linear_stats.final_residual,
         0.0,
@@ -694,6 +697,7 @@ mod tests {
         for (seed, profile) in [
             (42u32, NaturalQualityProfile::Draft),
             (27_276_201u32, NaturalQualityProfile::Standard),
+            (1u32, NaturalQualityProfile::Draft),
         ] {
             let mut req = AtlasTerrainRequest::default();
             req.author.seed = seed;
@@ -726,7 +730,12 @@ mod tests {
             let mut land_oro_sum = 0.0_f64;
             let mut land_et_sum = 0.0_f64;
             let mut land_a = 0.0_f64;
+            let mut land_dry_10 = 0.0_f64;
             let mut land_dry_250 = 0.0_f64;
+            let mut trop_land_p = 0.0_f64;
+            let mut trop_land_a = 0.0_f64;
+            let mut dry_p_minus_e_m3_s = 0.0_f64;
+            let mut extrap_land_a = 0.0_f64;
             let mut ferrel_v_n = 0.0_f64;
             let mut ferrel_a_n = 0.0_f64;
             let mut ferrel_v_s = 0.0_f64;
@@ -794,9 +803,26 @@ mod tests {
                     land_oro_sum += oro_yr * a;
                     land_et_sum += et_yr * a;
                     land_a += a;
+                    if p_yr < 10.0 {
+                        land_dry_10 += a;
+                    }
                     if p_yr < 250.0 {
                         land_dry_250 += a;
                     }
+                    if lat.abs() <= 15.0 {
+                        trop_land_p += p_yr * a;
+                        trop_land_a += a;
+                    }
+                    if snap.vegetation.extrapolated[i] {
+                        extrap_land_a += a;
+                    }
+                }
+                let dry_f = f64::from(snap.fields().dry_fraction()[i]);
+                if dry_f > 0.0 && f64::from(snap.fields().ocean_fraction()[i]) == 0.0 {
+                    // Pure dry cell: climate evap == E_land, so dry*P - E_land == runoff.
+                    let p_mean = precip[i].iter().map(|&v| f64::from(v)).sum::<f64>() / 12.0;
+                    let e_mean = evap[i].iter().map(|&v| f64::from(v)).sum::<f64>() / 12.0;
+                    dry_p_minus_e_m3_s += (p_mean * dry_f - e_mean) / 1000.0 / 86_400.0 * a;
                 }
                 let ann_v: f64 = wind[i]
                     .iter()
@@ -889,6 +915,40 @@ mod tests {
                 .map(|m| format!("{}={:?}", m.id().name(), m.status()))
                 .collect();
 
+            let metric_val = |name: &str| {
+                snap.climate_quality()
+                    .metrics()
+                    .iter()
+                    .find(|m| m.id().name() == name)
+                    .and_then(|m| m.value())
+                    .unwrap_or(f64::NAN)
+            };
+            let oro_resp = metric_val("orographic-precipitation-response");
+            let lee_dry = metric_val("orographic-rain-shadow-leeward-drying");
+            // Exact climate-vs-runoff check over pure dry cells (no ocean evap ambiguity):
+            let mut pure_dry_routed_m3_s = 0.0_f64;
+            for (i, cell) in cells.iter().enumerate() {
+                let dry_f = f64::from(snap.fields().dry_fraction()[i]);
+                if dry_f > 0.0 && f64::from(snap.fields().ocean_fraction()[i]) == 0.0 {
+                    let dry_area = cell.area.get() * dry_f;
+                    let mut cell_r = 0.0;
+                    for m in 0..12 {
+                        let p_mm = f64::from(precip[i][m]);
+                        let pet_mm = crate::world::natural::priestley_taylor_pet_mm_day(
+                            f64::from(air[i][m]),
+                            f64::from(fields.monthly_absorbed_shortwave_w_m2().values()[i][m]),
+                        );
+                        let rf = (1.0
+                            - crate::world::natural::budyko_fu_evaporation_fraction(pet_mm, p_mm))
+                        .max(0.0);
+                        cell_r += p_mm / 1000.0 / 86_400.0 * dry_area * rf / 12.0;
+                    }
+                    pure_dry_routed_m3_s += cell_r;
+                }
+            }
+            let ledger_rel_gap =
+                (dry_p_minus_e_m3_s - pure_dry_routed_m3_s).abs() / pure_dry_routed_m3_s.max(1.0);
+
             println!(
                 "=== CENSUS seed={seed} profile={profile:?} total_ms={elapsed_ms} ===\n\
                  solve: krylov_iters={} newton_passes={} final_res={:.2e}\n\
@@ -896,8 +956,9 @@ mod tests {
                  thermal: eq_sl={:.1}C pole_sl={:.1}C dT={:.1}K | 40-60 amp land={:.1}K ocean={:.1}K\n\
                  wind: nonzonal_Jan={:.1}% Jul={:.1}% | Ferrel_v N={:+.2} S={:+.2} m/s | eq_shear_jump={:.2} m/s\n\
                  ocean: max_ssh={:.3}m | quality_non_pass={:?}\n\
-                 hydro: E={:.4} P={:.4} imbal={:.2e} | land_P mean={:.0} p25={:.0} p50={:.0} p95={:.0} max={:.0} mm/yr\n\
-                 hydro2: land<250mm={:.1}% oro_share={:.1}% land_ET={:.0}mm/yr runoff={:.0}mm/yr rivers={}\n\
+                 hydro: E={:.4} P={:.4} imbal={:.2e} | land_P mean={:.0} p25={:.0} p50={:.0} p95={:.0} max={:.0} trop={:.0} mm/yr\n\
+                 hydro2: land<10mm={:.1}% land<250mm={:.1}% oro_share={:.1}% oro_resp={:.3} lee_dry={:.3} ledger_gap={:.2e}\n\
+                 hydro3: land_ET={:.0}mm/yr runoff={:.0}mm/yr rivers={} extrap={:.1}%\n\
                  biomes: {}",
                 solve.linear_iterations(),
                 solve.fast_substeps(),
@@ -928,11 +989,17 @@ mod tests {
                 q(0.50),
                 q(0.95),
                 q(1.0),
+                trop_land_p / trop_land_a.max(1.0),
+                100.0 * land_dry_10 / land_a,
                 100.0 * land_dry_250 / land_a,
                 100.0 * land_oro_sum / land_p_sum.max(1.0),
+                oro_resp,
+                lee_dry,
+                ledger_rel_gap,
                 land_et_sum / land_a,
                 runoff_mm_yr,
                 snap.rivers().len(),
+                100.0 * extrap_land_a / land_a,
                 biome_str.join(", "),
             );
         }
