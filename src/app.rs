@@ -818,6 +818,7 @@ pub struct TemplateApp {
         Option<std::sync::Arc<(Vec<crate::view::AmplifiedMapVertex>, Vec<u32>)>>,
     world_build: Option<PendingWorldBuild>,
     pending_open_build: Option<PendingOpenBuild>,
+    pending_rebuild: Option<(u64, authoring::RecipeId)>,
     published_world_token: Option<BuildToken>,
     render_state: Option<RenderState>,
     spherical_presentation: SphericalPresentationResource,
@@ -986,6 +987,7 @@ impl Default for TemplateApp {
             formation_geometry: None,
             world_build: None,
             pending_open_build: None,
+            pending_rebuild: None,
             published_world_token: None,
             render_state: None,
             spherical_presentation: SphericalPresentationResource::default(),
@@ -1739,9 +1741,19 @@ impl TemplateApp {
         &mut self,
         origin: Option<build_metrics::OpenTiming>,
     ) {
-        if self.world_build.is_some() {
+        if let Some(pending) = &self.world_build {
+            // If an earlier worker is still unwinding after cancellation or an
+            // author edit, remember the rebuild intent instead of dropping the
+            // click so the new recipe starts automatically once that worker exits.
+            if origin.is_none()
+                && (pending.cancellation.is_cancelled() || !self.authoring.accepts(pending.token))
+            {
+                let stamp = self.authoring.capture_save();
+                self.pending_rebuild = Some((stamp.epoch, stamp.recipe_id));
+            }
             return;
         }
+        self.pending_rebuild = None;
         if procedural_coast_unsupported(
             self.authoring.draft().formation_spec.preset,
             self.authoring.draft().world_pipeline,
@@ -2015,7 +2027,9 @@ impl TemplateApp {
             ui.add(egui::Spinner::new());
             ui.label(format!(
                 "{} · {}…已用 {:.0} 秒",
-                if pending.cancellation.is_cancelled() {
+                if pending.cancellation.is_cancelled() && self.pending_rebuild.is_some() {
+                    "正在等待旧构建退出后重建"
+                } else if pending.cancellation.is_cancelled() {
                     "正在取消"
                 } else {
                     "正在生成世界"
@@ -2067,6 +2081,12 @@ impl TemplateApp {
             intent.epoch != stamp.epoch || intent.recipe_id != stamp.recipe_id
         }) {
             self.pending_open_build = None;
+        }
+        if self
+            .pending_rebuild
+            .is_some_and(|(epoch, recipe_id)| epoch != stamp.epoch || recipe_id != stamp.recipe_id)
+        {
+            self.pending_rebuild = None;
         }
         if let Some(pending) = &mut self.world_build {
             if !self.authoring.accepts(pending.token) || pending.cancellation.is_cancelled() {
@@ -2215,6 +2235,7 @@ impl TemplateApp {
         }
         self.authoring.invalidate_build();
         self.pending_open_build = None;
+        self.pending_rebuild = None;
         if let Some(pending) = &self.world_build {
             pending.cancellation.cancel();
         }
@@ -2234,6 +2255,23 @@ impl TemplateApp {
         }
         self.pending_open_build = None;
         self.request_spherical_world_build_observed(intent.timing);
+        true
+    }
+
+    fn try_start_pending_rebuild(&mut self) -> bool {
+        let Some((epoch, recipe_id)) = self.pending_rebuild else {
+            return false;
+        };
+        let stamp = self.authoring.capture_save();
+        if epoch != stamp.epoch || recipe_id != stamp.recipe_id {
+            self.pending_rebuild = None;
+            return false;
+        }
+        if self.world_build.is_some() {
+            return false;
+        }
+        self.pending_rebuild = None;
+        self.request_spherical_world_build();
         true
     }
 
@@ -3324,6 +3362,9 @@ impl eframe::App for TemplateApp {
                     // auto IDs and pending text survive status changes.
                     #[cfg(not(target_arch = "wasm32"))]
                     self.show_project_status(ui, ctx);
+                    if let Some(status) = self.spherical_runtime_error.as_deref() {
+                        ui.colored_label(egui::Color32::LIGHT_RED, status);
+                    }
 
                     self.spherical_presentation.read_resource(|current| {
                         let Some(presentation) = current.as_ref() else {
@@ -3402,10 +3443,6 @@ impl eframe::App for TemplateApp {
                             self.spherical_canvas_state.field_state().selected_entity(),
                         );
                     });
-                    if let Some(status) = self.spherical_runtime_error.as_deref() {
-                        ui.separator();
-                        ui.colored_label(egui::Color32::LIGHT_RED, status);
-                    }
                     // A pending detail rebuild is visible state, not a
                     // mystery: under heavy load (a world rebuild solving on
                     // this process's cores, or another program saturating
@@ -3450,6 +3487,7 @@ impl eframe::App for TemplateApp {
         self.poll_world_build(ctx);
         self.poll_amplified_detail(ctx);
         self.try_start_open_build();
+        self.try_start_pending_rebuild();
 
         self.show_active_canvas_after_actions(ctx, std::mem::take(&mut spherical_actions));
     }
@@ -3474,6 +3512,7 @@ impl TemplateApp {
         if focused || pointer_down {
             if focused || editing != *self.authoring.draft() {
                 self.pending_open_build = None;
+                self.pending_rebuild = None;
                 self.input_edit = Some(editing);
             }
         } else {
@@ -3491,6 +3530,7 @@ impl TemplateApp {
                 Ok(false) => {}
                 Err(error) => {
                     self.pending_open_build = None;
+                    self.pending_rebuild = None;
                     self.input_edit = Some(editing);
                     self.spherical_runtime_error = Some(error.to_string());
                 }
@@ -8025,6 +8065,87 @@ mod phase_a_tests {
         }
         assert!(!app.try_start_open_build());
         assert!(!app.authoring.accepts(token));
+    }
+
+    #[test]
+    fn rebuild_request_while_cancelling_starts_after_old_worker_exits() {
+        let mut app = TemplateApp::default();
+        let mut inputs = app.authoring.draft().clone();
+        inputs.world_pipeline = WorldPipeline::LegacyFoundation;
+        inputs.spherical_space_spec.target_cell_count = 162;
+        app.authoring = AuthoringSession::new(inputs).unwrap();
+        let old_token = app.authoring.begin_build();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let (sent, observed) = std::sync::mpsc::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let (_, mut pending) = prepare_pending_world_build(
+            WorldPipeline::LegacyFoundation,
+            MemoryStageCache::new(),
+            receiver,
+            (old_token, crate::engine::BuildCancellation::for_build()),
+            false,
+        );
+        pending.worker = Some(std::thread::spawn(move || {
+            sender
+                .send(WorldBuildCompletion {
+                    token: old_token,
+                    result: Err("cancelled".into()),
+                    stage_cache: MemoryStageCache::new(),
+                    formation_geometry: None,
+                    amplified: None,
+                })
+                .unwrap();
+            sent.send(()).unwrap();
+            blocked.recv().unwrap();
+        }));
+        observed
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        app.world_build = Some(pending);
+
+        // Simulate clicking "新种子并重建" while the old worker is still exiting:
+        // finish_author_input commits the new seed and cancels the old worker,
+        // then RetryBuild requests a rebuild while self.world_build is still Some.
+        let mut edited = app.authoring.draft().clone();
+        edited.world_seed = edited.world_seed.wrapping_add(1);
+        app.finish_author_input(edited, false, false, false);
+        assert!(app
+            .world_build
+            .as_ref()
+            .expect("old worker still unwinding")
+            .cancellation
+            .is_cancelled());
+        app.request_spherical_world_build();
+        let stamp = app.authoring.capture_save();
+        assert_eq!(app.pending_rebuild, Some((stamp.epoch, stamp.recipe_id)));
+        assert!(!app.try_start_pending_rebuild());
+
+        release.send(()).unwrap();
+        let context = egui::Context::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while app.world_build.is_some() {
+            let _ = context.run(egui::RawInput::default(), |ctx| app.poll_world_build(ctx));
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert!(app.try_start_pending_rebuild());
+        assert!(app.pending_rebuild.is_none());
+        let new_token = app
+            .world_build
+            .as_ref()
+            .expect("queued rebuild must start automatically")
+            .token;
+        assert_ne!(new_token, old_token);
+        assert!(app.authoring.accepts(new_token));
+
+        // Cleanly cancel and join the spawned test worker before exit.
+        app.cancel_world_build();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.world_build.is_some() {
+            let _ = context.run(egui::RawInput::default(), |ctx| app.poll_world_build(ctx));
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
     }
 }
 

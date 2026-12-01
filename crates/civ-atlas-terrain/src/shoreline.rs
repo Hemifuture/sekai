@@ -94,6 +94,7 @@ impl Detail {
         let SampleSource {
             base,
             cover,
+            xyz,
             valleys,
             scale,
             zoom,
@@ -101,9 +102,11 @@ impl Detail {
         let f = raster::frame([xy[0], xy[1].clamp(0.5 / scale, HEIGHT as f64 - 0.5 / scale)]);
         let [clon, slon, cl, sl] = f;
         let q = raster::direction(f);
-        let (t, w) = cover.locate(xy, q).ok_or(TerrainError::InvalidOutput {
-            field: "fine coverage",
-        })?;
+        let (t, w) = cover
+            .locate_direction(xy, q, xyz)
+            .ok_or(TerrainError::InvalidOutput {
+                field: "fine coverage",
+            })?;
         let [lake, amp, cw, rug0, ice] = base.fields(t, w);
         let r = WIDTH as f64 / std::f64::consts::TAU;
         let p = q.map(|v| v * r);
@@ -273,6 +276,7 @@ impl Detail {
 pub(crate) struct SampleSource<'a> {
     pub base: &'a RasterBase,
     pub cover: &'a Coverage,
+    pub xyz: &'a [f32],
     pub valleys: &'a Valleys,
     pub scale: f64,
     pub zoom: bool,

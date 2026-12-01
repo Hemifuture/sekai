@@ -210,6 +210,7 @@ impl TemplateApp {
     fn clear_project_publication(&mut self) {
         self.input_edit = None;
         self.author_input_error = None;
+        self.pending_rebuild = None;
         self.spherical_presentation
             .with_resource(|published| *published = None);
         self.published_world_token = None;

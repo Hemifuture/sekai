@@ -102,6 +102,7 @@ impl FineSource {
             &SampleSource {
                 base: &base,
                 cover: &cover,
+                xyz: &terrain.mesh.xyz,
                 valleys: &valleys,
                 scale: 1.,
                 zoom: false,
@@ -363,6 +364,7 @@ impl FineTerrain {
             &SampleSource {
                 base: &self.source.base,
                 cover: &self.source.cover,
+                xyz: &self.source.terrain.mesh.xyz,
                 valleys: &self.valleys,
                 scale,
                 zoom: true,
@@ -514,6 +516,7 @@ mod tests {
             &SampleSource {
                 base: &source.base,
                 cover: &source.cover,
+                xyz: &source.terrain.mesh.xyz,
                 valleys: &main_valleys,
                 scale: 1.,
                 zoom: false,
@@ -651,6 +654,7 @@ mod tests {
                                 &SampleSource {
                                     base: &source.base,
                                     cover: &source.cover,
+                                    xyz: &source.terrain.mesh.xyz,
                                     valleys: &fine.valleys,
                                     scale: 4.,
                                     zoom: true,
@@ -908,5 +912,60 @@ mod tests {
             eprintln!("lake star {scale:?}: {support_samples} canonical pixels, raw ocean {ocean_intersections}, whole ocean {whole_intersections}");
             eprintln!("A3b {scale:?}: land-to-negative {}, negative-to-land {}, xy bounds {affected_bounds:?}, sites {affected_sites:?}, changed raw {changed_raw:?}, changed bed {changed_bed:?}, max star delta {max_delta}",sign_changes[0],sign_changes[1]);
         }
+    }
+
+    #[test]
+    fn fine_coverage_resolves_rounded_raster_directions_on_boundary_seeds() {
+        // Seeds 2226896486 and 7 have source vertices where f32-rounded raster::frame
+        // directions fall on shared triangle boundaries and fail raw dot-product tests.
+        // Detail::sample must fall back to Shewchuk's exact orient3d via locate_direction.
+        let mut raw_dot_misses = 0usize;
+        for seed in [2226896486_u32, 7] {
+            let mesh = crate::mesh::build_mesh(
+                WIDTH as f64,
+                HEIGHT as f64,
+                crate::mesh::sphere_spacing(WIDTH as f64, 36000),
+                &mut crate::random::Mulberry32::new(crate::random::sub_seed(seed, "mesh")),
+                &|| false,
+            )
+            .expect("mesh");
+            let cover = Coverage::new(&mesh, &|| false).expect("coverage");
+            for i in 0..mesh.n {
+                let direction = std::array::from_fn(|j| f64::from(mesh.xyz[3 * i + j]));
+                let xy = coordinates(direction).expect("coordinates");
+                let clamped = [xy[0], xy[1].clamp(0.5 / 4.0, HEIGHT as f64 - 0.5 / 4.0)];
+                let q = crate::raster::direction(crate::raster::frame(clamped));
+                if cover.locate(xy, q).is_none() {
+                    raw_dot_misses += 1;
+                }
+                assert!(
+                    cover.locate_direction(xy, q, &mesh.xyz).is_some(),
+                    "seed {seed} node {i} must resolve via exact orient3d fallback"
+                );
+            }
+        }
+        assert!(
+            raw_dot_misses > 0,
+            "regression seeds must exercise the raw dot-product boundary gap"
+        );
+    }
+
+    #[test]
+    fn fine_terrain_samples_all_source_vertices_on_boundary_seed() {
+        let params = crate::TerrainParams {
+            seed: 2226896486,
+            ..Default::default()
+        };
+        let terrain = Arc::new(crate::generate_terrain(&params, &|| false).expect("terrain"));
+        let fine = FineTerrain::new(Arc::clone(&terrain), FineScale::Four, &|| false)
+            .expect("fine terrain");
+        let centres: Vec<[f64; 3]> = (0..terrain.mesh.n)
+            .map(|i| std::array::from_fn(|j| f64::from(terrain.mesh.xyz[3 * i + j])))
+            .collect();
+        let samples = fine
+            .sample_located_surface_batch(&centres, &|| false)
+            .expect("all source vertices must sample without fine coverage failure");
+        assert_eq!(samples.len(), terrain.mesh.n);
+        assert!(samples.iter().all(|s| s.bed_elevation_m.is_finite()));
     }
 }

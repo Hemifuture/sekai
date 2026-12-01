@@ -342,12 +342,11 @@ impl RasterBase {
             check_cancel(cancel)?;
             for (x, sample) in row.iter_mut().enumerate() {
                 let xy = [x as f64 + 0.5, y as f64 + 0.5];
-                let (t, w) =
-                    cover
-                        .locate(xy, direction(frame(xy)))
-                        .ok_or(TerrainError::InvalidOutput {
-                            field: "sphere coverage",
-                        })?;
+                let (t, w) = cover
+                    .locate_direction(xy, direction(frame(xy)), &m.xyz)
+                    .ok_or(TerrainError::InvalidOutput {
+                        field: "sphere coverage",
+                    })?;
                 let a = w[0] as f32 as f64;
                 let b = w[1] as f32 as f64;
                 let c = 1. - a - b;
