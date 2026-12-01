@@ -23,15 +23,23 @@ jobs:
         with:
           components: rust-src
           targets: wasm32-unknown-unknown
-      - name: Configure nightly build-std for multithreaded WASM
-        run: |
-          mkdir -p .cargo
-          printf '[unstable]\nbuild-std = ["std", "panic_abort"]\n' > .cargo/config.toml
       - uses: Swatinem/rust-cache@v2
       - name: Download and install Trunk binary
         run: wget -qO- https://github.com/trunk-rs/trunk/releases/latest/download/trunk-x86_64-unknown-linux-gnu.tar.gz | tar -xzf-
       - name: Build
-        run: ./trunk build --release --public-url $public_url
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          REAL_CARGO="$(command -v cargo)"
+          cat <<EOF > "$RUNNER_TEMP/bin/cargo"
+          #!/usr/bin/env bash
+          if [ "\$1" = "build" ]; then
+            shift
+            exec "$REAL_CARGO" build -Z build-std=std,panic_abort "\$@"
+          fi
+          exec "$REAL_CARGO" "\$@"
+          EOF
+          chmod +x "$RUNNER_TEMP/bin/cargo"
+          PATH="$RUNNER_TEMP/bin:$PATH" ./trunk build --release --public-url "$public_url"
         env:
           public_url: "https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}"
       - name: Deploy
