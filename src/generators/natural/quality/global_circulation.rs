@@ -371,7 +371,7 @@ pub(crate) fn evaluate_diagnostic_climate_quality_for_atlas_cancellable(
     }
 
     let (gyre_fraction, gyre_samples) =
-        basin_gyre_circulation(surface, terrain, current, Some(cancellation))?;
+        subtropical_gyre_circulation(surface, terrain, current, Some(cancellation))?;
     let orographic =
         orographic_neighbor_response(surface, terrain, lower, precipitation, Some(cancellation))?;
     let (orographic_fraction, orographic_samples) = orographic_precipitation_fraction(
@@ -1282,6 +1282,154 @@ fn pair_order(left: &(f64, f64), right: &(f64, f64)) -> std::cmp::Ordering {
     left.0.total_cmp(&right.0)
 }
 
+/// Evaluates wind-driven subtropical ocean gyre circulation on the Voronoi mesh
+/// via discrete Stokes' theorem radial relative vorticity and subtropical zonal
+/// shear (Sverdrup 1947; Stommel 1948; Vallis 2017 §14.1.2).
+///
+/// Unlike single-axis global-component circulation (whose axis collapses onto
+/// the poles whenever Earth-like oceans connect through the Southern Ocean,
+/// cancelling the westward equatorial branch against the eastward midlatitude
+/// drift), checking both (1) majority anticyclonic subtropical relative
+/// vorticity (`curl_r(u) * sign(lat) < 0` in `15°..=45°`) and (2) westward
+/// equatorward flank (`10°..=25°`) paired with eastward poleward return flow
+/// (`35°..=55°`) detects real gyres on any basin topology while strictly
+/// rejecting uniform ambient flow and solid-body eastward/westward rotation.
+fn subtropical_gyre_circulation(
+    surface: &SphericalSurfaceSnapshot,
+    terrain: ClimateQualityTerrain<'_>,
+    current: &[[[f32; 3]; 12]],
+    cancellation: Option<&BuildCancellation>,
+) -> Result<(f64, u32), QualityBuildError> {
+    let ocean = terrain
+        .land_ocean()
+        .raw_values()
+        .iter()
+        .map(|kind| *kind == LandOceanKind::Ocean.raw())
+        .collect::<Vec<_>>();
+    subtropical_gyre_circulation_for_mask(surface, &ocean, current, cancellation)
+}
+
+fn subtropical_gyre_circulation_for_mask(
+    surface: &SphericalSurfaceSnapshot,
+    ocean: &[bool],
+    current: &[[[f32; 3]; 12]],
+    cancellation: Option<&BuildCancellation>,
+) -> Result<(f64, u32), QualityBuildError> {
+    let cells = surface.cells();
+    let edges = surface.edges();
+    let n = cells.len();
+    if n == 0 || ocean.len() != n || current.len() != n {
+        return Ok((0.0, 1));
+    }
+
+    let mut lat_deg = Vec::with_capacity(n);
+    let mut east_basis = Vec::with_capacity(n);
+    for cell in cells {
+        lat_deg.push(
+            cell.centroid.components()[2]
+                .clamp(-1.0, 1.0)
+                .asin()
+                .to_degrees(),
+        );
+        east_basis.push(canonical_east_north_basis(cell.centroid).0);
+    }
+
+    let mut active = 0_u32;
+    let mut total = 0_u32;
+    let mut circ = vec![0.0_f64; n];
+
+    for month in 0..12 {
+        check_quality_cancelled(cancellation)?;
+        circ.fill(0.0);
+        for (edge_idx, edge) in edges.iter().enumerate() {
+            if edge_idx % 1024 == 0 {
+                check_quality_cancelled(cancellation)?;
+            }
+            let a = edge.cells[0].raw() as usize;
+            let b = edge.cells[1].raw() as usize;
+            if !ocean[a] && !ocean[b] {
+                continue;
+            }
+            let u_mid = if ocean[a] && ocean[b] {
+                let ua = current[a][month];
+                let ub = current[b][month];
+                [
+                    0.5 * (f64::from(ua[0]) + f64::from(ub[0])),
+                    0.5 * (f64::from(ua[1]) + f64::from(ub[1])),
+                    0.5 * (f64::from(ua[2]) + f64::from(ub[2])),
+                ]
+            } else {
+                // No-slip / Dirichlet coastline boundary contributes zero tangential flow.
+                [0.0; 3]
+            };
+            let t_ccw = cross(
+                edge.midpoint.components(),
+                edge.normal_from_first.components(),
+            );
+            let flux = edge.length.get() * dot(u_mid, t_ccw);
+            if ocean[a] {
+                circ[a] += flux;
+            }
+            if ocean[b] {
+                circ[b] -= flux;
+            }
+        }
+
+        for hemi in [-1.0_f64, 1.0_f64] {
+            let mut sub_count = 0_usize;
+            let mut sub_area = 0.0_f64;
+            let mut anticyc_area = 0.0_f64;
+            let mut speed_scale = 0.0_f64;
+            let mut eq_u_sum = 0.0_f64;
+            let mut eq_area = 0.0_f64;
+            let mut mid_u_sum = 0.0_f64;
+            let mut mid_area = 0.0_f64;
+
+            for i in 0..n {
+                if !ocean[i] {
+                    continue;
+                }
+                let hlat = lat_deg[i] * hemi;
+                if hlat <= 0.0 {
+                    continue;
+                }
+                let area = cells[i].area.get();
+                let vel = current[i][month].map(f64::from);
+                let ue = dot(vel, east_basis[i]);
+                if (10.0..=25.0).contains(&hlat) {
+                    eq_u_sum += ue * area;
+                    eq_area += area;
+                } else if (35.0..=55.0).contains(&hlat) {
+                    mid_u_sum += ue * area;
+                    mid_area += area;
+                }
+                if (15.0..=45.0).contains(&hlat) {
+                    sub_count += 1;
+                    sub_area += area;
+                    speed_scale += area * norm(vel);
+                    let zeta = circ[i] / area.max(1.0);
+                    if zeta * hemi < 0.0 {
+                        anticyc_area += area;
+                    }
+                }
+            }
+            if sub_count < 3 || sub_area <= 0.0 {
+                continue;
+            }
+            total += 1;
+            let shear_ok = eq_area > 0.0
+                && mid_area > 0.0
+                && (eq_u_sum / eq_area) < 0.0
+                && (mid_u_sum / mid_area) > 0.0;
+            let anticyc_frac = anticyc_area / sub_area;
+            if speed_scale > 0.0 && shear_ok && anticyc_frac >= 0.55 {
+                active += 1;
+            }
+        }
+    }
+    Ok((fraction(active, total), total.max(1)))
+}
+
 fn basin_gyre_circulation(
     surface: &SphericalSurfaceSnapshot,
     terrain: ClimateQualityTerrain<'_>,
@@ -1959,6 +2107,66 @@ mod tests {
             fraction < 0.20,
             "uniform flow produced gyre fraction {fraction}"
         );
+    }
+
+    #[test]
+    fn subtropical_gyre_rejects_uniform_and_solid_body_flows_and_accepts_gyres() {
+        let surface = surface();
+        let all_ocean = vec![true; surface.cells().len()];
+
+        // 1. Uniform ambient flow (pure gradient -> zero radial curl).
+        let ambient_flow: Vec<[[f32; 3]; 12]> = surface
+            .cells()
+            .iter()
+            .map(|cell| {
+                let r = cell.centroid.components();
+                let a = [1.0_f64, 0.0, 0.0];
+                let d = dot(a, r);
+                let t = std::array::from_fn(|k| (a[k] - d * r[k]) as f32);
+                [t; 12]
+            })
+            .collect();
+        let (f_amb, _) =
+            subtropical_gyre_circulation_for_mask(&surface, &all_ocean, &ambient_flow, None)
+                .unwrap();
+        assert_eq!(f_amb, 0.0);
+
+        // 2. Solid-body eastward and westward rotation (must both be rejected).
+        for sign in [1.0_f64, -1.0_f64] {
+            let solid_body: Vec<[[f32; 3]; 12]> = surface
+                .cells()
+                .iter()
+                .map(|cell| {
+                    let lat = cell.centroid.components()[2].clamp(-1.0, 1.0).asin();
+                    let (east, _) = canonical_east_north_basis(cell.centroid);
+                    let speed = sign * lat.cos();
+                    let t = east.map(|c| (c * speed) as f32);
+                    [t; 12]
+                })
+                .collect();
+            let (f_sb, _) =
+                subtropical_gyre_circulation_for_mask(&surface, &all_ocean, &solid_body, None)
+                    .unwrap();
+            assert_eq!(f_sb, 0.0, "solid-body flow sign={sign} must score 0");
+        }
+
+        // 3. Textbook subtropical anticyclonic gyre shear (westward trades 10-25 deg,
+        //    eastward westerlies 35-55 deg -> anticyclonic curl in 15-45 deg).
+        let gyre_flow: Vec<[[f32; 3]; 12]> = surface
+            .cells()
+            .iter()
+            .map(|cell| {
+                let lat = cell.centroid.components()[2].clamp(-1.0, 1.0).asin();
+                let (east, _) = canonical_east_north_basis(cell.centroid);
+                let speed = -(3.0 * lat.abs()).cos(); // negative near equator, positive at 45 deg
+                let t = east.map(|c| (c * speed) as f32);
+                [t; 12]
+            })
+            .collect();
+        let (f_gyre, samples) =
+            subtropical_gyre_circulation_for_mask(&surface, &all_ocean, &gyre_flow, None).unwrap();
+        assert_eq!(samples, 24);
+        assert!(f_gyre >= 0.9, "anticyclonic gyre must pass: {f_gyre}");
     }
 
     #[test]

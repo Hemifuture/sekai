@@ -24,7 +24,7 @@ pub const ATLAS_TERRAIN_MODEL_VERSION: u32 = 6;
 /// lifting (computing sea-level LCL from uncooled `T_sl` before comparing
 /// against `[z_base, z_top]`) and bounds open-ocean evaporation by SSOT
 /// Priestley–Taylor surface net radiation without scaling by `moisture_scale`.
-pub const ATLAS_CURRENT_VERSION: u32 = 15;
+pub const ATLAS_CURRENT_VERSION: u32 = 16;
 /// Measured Atlas Standard C2 face resolution (2026-11-20 work-grid comparisons).
 pub(crate) const ATLAS_STANDARD_CLIMATE_FACE_RESOLUTION: u16 = 16;
 /// Keep the measured Standard FAS grid independently of the fine work resolution.

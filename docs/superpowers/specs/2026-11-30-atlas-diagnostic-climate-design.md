@@ -60,10 +60,10 @@ Sekai 是面向游戏的幻想世界地图生成器，产品是可复现、可�
 
 ## 3. 产物身份、诚实报告与实测数据（先测后钉）
 
-- **版本与身份**：`ATLAS_CURRENT_VERSION` 升至 `15`，`diagnostic_seasonal_model_fingerprint` 升至 `v4` 并哈希全部物理常数、布局、风速/切变/洋流/SSH 限幅及求解器迭代/容差参数；`ClimateLayerLayout::for_profile(DiagnosticSeasonalV1)` 删除未使用的 6 天交换条目。
+- **版本与身份**：`ATLAS_CURRENT_VERSION` 升至 `16`（阶段 16 修订 `ocean-gyre-circulation-fraction` 诊断评估器；气候求解核指纹 `diagnostic_seasonal_model_fingerprint` 保持 `v4` 不变并哈希全部物理常数、布局、风速/切变/洋流/SSH 限幅及求解器迭代/容差参数）；`ClimateLayerLayout::for_profile(DiagnosticSeasonalV1)` 删除未使用的 6 天交换条目。
 - **诚实求解与账本报告**：`ClimateSolveReport` 记录真实 Krylov 迭代次数（取消 `.max(1)` 掩盖）、Newton 外层轮次与最大真实相对残差（线性求解严格校验真实相对残差 $\le \text{tol}$，取消 `10×` 放宽，且快照校验强制 `linear_iterations > 0`）；`ClimateBudgetReport` 写入实测水分与能量闭合相对误差并强制满足 `< 1e-6` / `< 1e-5` 门禁。
 - **站点气候导出 V2**：`SiteClimatologyInputs::climate_spacing_m()` 作为唯一事实源同时驱动 `SiteFootprint::new` 与 `recommend_site_anchors`，并校验 `source.climate_profile == inputs.climate.profile()`。
-- **质量评估器**：`evaluate_diagnostic_climate_quality_for_atlas_cancellable` 核查全部 23 项适用指标（新增 `ocean-gyre-circulation-fraction` 与 `sea-surface-height-max-absolute-m`，仅跳过 C2 专属温跃层与立方球接缝指标）。
+- **质量评估器（阶段 16 修订）**：`evaluate_diagnostic_climate_quality_for_atlas_cancellable` 核查全部 23 项适用指标（仅跳过 C2 专属温跃层与立方球接缝指标）。其中 `ocean-gyre-circulation-fraction` 改用基于球面离散 Stokes 定理径向涡度与副热带纬向风切变的 `subtropical_gyre_circulation`（Sverdrup 1947；Stommel 1948；Vallis 2017 §14.1.2）：逐月逐半球检查副热带海洋（`15°–45°`）反气旋涡度面积占比（$\zeta_r \cdot \operatorname{sign}(\phi) < 0$，占比 $\ge 55\%$）以及赤道侧西向流（`10°–25°`）与中纬东向回流（`35°–55°`）并存；修复旧 `basin_gyre_circulation` 在全球连通大洋上将环流轴坍缩至极点（`±75°..±89°`）、导致东西两支互相抵消而误报 `0.0–0.125` 的几何缺陷，同时严格拒绝均匀环境流与刚体东西向旋转。
 
 ### 同机 Release 实测（阶段 15，34,031 来源格）
 
