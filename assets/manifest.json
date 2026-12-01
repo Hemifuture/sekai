@@ -1,6 +1,6 @@
 {
-  "name": "egui Template PWA",
-  "short_name": "egui-template-pwa",
+  "name": "Sekai - World Generator",
+  "short_name": "Sekai",
   "icons": [
     {
       "src": "./assets/icon-256.png",

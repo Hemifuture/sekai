@@ -968,4 +968,23 @@ mod tests {
         assert_eq!(samples.len(), terrain.mesh.n);
         assert!(samples.iter().all(|s| s.bed_elevation_m.is_finite()));
     }
+
+    #[test]
+    fn estuary_mouths_stay_in_bounds_when_coast_hits_polyline_end() {
+        // Seed 1106346057 at 12,000 cells previously panicked in estuary::mouths
+        // because `k0` advanced to `xs.len() - 1` before indexing `along[k0 + 1]`.
+        let mut params = crate::TerrainParams {
+            seed: 1106346057,
+            ..Default::default()
+        };
+        params.shape.cells = 12_000;
+        let terrain = Arc::new(crate::generate_terrain(&params, &|| false).expect("terrain"));
+        let fine = FineTerrain::new(Arc::clone(&terrain), FineScale::Four, &|| false)
+            .expect("fine terrain");
+        assert!(fine
+            .sample_surface([1.0, 0.0, 0.0])
+            .expect("sample")
+            .bed_elevation_m
+            .is_finite());
+    }
 }

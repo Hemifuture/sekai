@@ -1,5 +1,5 @@
 const cachePrefix = 'sekai-pwa-';
-const cacheName = `${cachePrefix}network-first-v2`;
+const cacheName = `${cachePrefix}network-first-v3`;
 const legacyCacheNames = new Set(['egui-template-pwa']);
 const filesToCache = [
   './',

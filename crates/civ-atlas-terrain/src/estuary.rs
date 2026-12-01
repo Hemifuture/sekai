@@ -518,7 +518,9 @@ pub(crate) fn mouths(
         }
         let along = cum.iter().map(|&c| c_at - c).collect::<Vec<_>>();
         let mut k0 = 0;
-        while k0 < xs.len() - 1 && along[k0 + 1] >= 0. {
+        // Stop at the last segment (`xs.len() - 2`) so `k0 + 1` stays in bounds
+        // even when floating-point rounding places `c_at` at `cum.last()`.
+        while k0 + 2 < xs.len() && along[k0 + 1] >= 0. {
             k0 += 1;
         }
         let u0 = if along[k0] - along[k0 + 1] > 0. {

@@ -114,9 +114,20 @@ fn main() {
     use eframe::wasm_bindgen::JsCast as _;
 
     // Redirect `log` message to `console.log` and friends:
-    eframe::WebLogger::init(log::LevelFilter::Debug).ok();
+    eframe::WebLogger::init(log::LevelFilter::Info).ok();
 
-    let web_options = eframe::WebOptions::default();
+    let mut web_options = eframe::WebOptions::default();
+    // SphericalFieldRenderer binds read-only storage buffers, which WebGL2 lacks.
+    // Request WebGPU explicitly so unsupported browsers surface a clear message
+    // rather than failing later inside renderer initialization.
+    web_options.wgpu_options.wgpu_setup =
+        eframe::egui_wgpu::WgpuSetup::CreateNew(eframe::egui_wgpu::WgpuSetupCreateNew {
+            instance_descriptor: eframe::wgpu::InstanceDescriptor {
+                backends: eframe::wgpu::Backends::BROWSER_WEBGPU,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
 
     wasm_bindgen_futures::spawn_local(async {
         let document = web_sys::window()
@@ -145,10 +156,14 @@ fn main() {
                     loading_text.remove();
                 }
                 Err(e) => {
+                    log::error!("Failed to start Sekai WebRunner: {e:?}");
                     loading_text.set_inner_html(
-                        "<p> The app has crashed. See the developer console for details. </p>",
+                        "<div class=\"web-notice\">\
+                            <h2>无法初始化 WebGPU 渲染上下文</h2>\
+                            <p>Sekai 网页版需要支持 WebGPU 的浏览器（如 Chrome / Edge 113+），并通过 HTTPS 或 localhost 访问。</p>\
+                            <p class=\"sub\">Unable to initialize WebGPU. Please open Sekai in a WebGPU-enabled browser over HTTPS or localhost, and check the browser console for details.</p>\
+                        </div>",
                     );
-                    panic!("Failed to start eframe: {e:?}");
                 }
             }
         }

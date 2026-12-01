@@ -6,8 +6,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
 
 <head>
-    <!-- change this to your project name -->
-    <title>eframe template</title>
+    <title>Sekai - World Generator</title>
 
     <!-- config for our rust wasm binary. go to https://trunkrs.dev/assets/#rust for more customization -->
     <link data-trunk rel="rust" data-bin="sekai" data-wasm-opt="0" />
@@ -27,8 +26,8 @@
 
     <link rel="manifest" href="manifest.json">
     <link rel="apple-touch-icon" href="assets/icon_ios_touch_192.png">
-    <meta name="theme-color" media="(prefers-color-scheme: light)" content="white">
-    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#404040">
+    <meta name="theme-color" media="(prefers-color-scheme: light)" content="#F4F2ED">
+    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#12151B">
 
     <style>
         html {
@@ -37,16 +36,14 @@
         }
 
         body {
-            /* Light mode background color for what is not covered by the egui canvas,
-            or where the egui canvas is translucent. */
-            background: #909090;
+            background: #F4F2ED;
+            color: #1B2028;
         }
 
         @media (prefers-color-scheme: dark) {
             body {
-                /* Dark mode background color for what is not covered by the egui canvas,
-                or where the egui canvas is translucent. */
-                background: #404040;
+                background: #12151B;
+                color: #ECEFF4;
             }
         }
 
@@ -80,10 +77,29 @@
             top: 50%;
             left: 50%;
             transform: translate(-50%, -50%);
-            color: #f0f0f0;
-            font-size: 24px;
-            font-family: Ubuntu-Light, Helvetica, sans-serif;
+            color: inherit;
+            font-size: 15px;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
             text-align: center;
+            max-width: 460px;
+            padding: 0 20px;
+        }
+
+        .web-notice h2 {
+            margin: 0 0 10px 0;
+            font-size: 18px;
+            font-weight: 600;
+        }
+
+        .web-notice p {
+            margin: 6px 0;
+            font-size: 13.5px;
+            line-height: 1.6;
+        }
+
+        .web-notice .sub {
+            opacity: 0.72;
+            font-size: 12px;
         }
 
         /* ---------------------------------------------- */
@@ -101,8 +117,8 @@
             height: 24px;
             margin: 0px;
             border-radius: 50%;
-            border: 3px solid #fff;
-            border-color: #fff transparent #fff transparent;
+            border: 3px solid currentColor;
+            border-color: currentColor transparent currentColor transparent;
             animation: lds-dual-ring 1.2s linear infinite;
         }
 
@@ -125,11 +141,25 @@
 
     <!-- the loading spinner will be removed in main.rs -->
     <div class="centered" id="loading_text">
-        <p style="font-size:16px">
-            Loading…
+        <p style="font-size:15px; margin-bottom:12px;">
+            正在加载 Sekai…
         </p>
         <div class="lds-dual-ring"></div>
     </div>
+
+    <script>
+        if (!window.isSecureContext || !('gpu' in navigator)) {
+            var notice = document.getElementById('loading_text');
+            if (notice) {
+                notice.innerHTML =
+                    '<div class="web-notice">' +
+                    '<h2>当前浏览器不支持 WebGPU</h2>' +
+                    '<p>Sekai 网页版需要支持 WebGPU 的浏览器（如 Chrome / Edge 113+），并通过 HTTPS 或 localhost 访问。</p>' +
+                    '<p class="sub">WebGPU is unavailable in this browser or context. Please use Chrome/Edge 113+ over HTTPS or localhost.</p>' +
+                    '</div>';
+            }
+        }
+    </script>
 
     <!--Register Service Worker. this will cache the wasm / js scripts for offline use (for PWA functionality). -->
     <!-- Force refresh (Ctrl + F5) to load the latest files instead of cached files  -->

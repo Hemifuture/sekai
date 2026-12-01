@@ -2,6 +2,8 @@
 
 use std::time::Duration;
 
+use crate::engine::StageTimer;
+
 use super::authoring::BuildToken;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,7 +67,7 @@ impl BuildMetrics {
 /// One active attempt shared only with its worker, with no retained world history.
 #[derive(Clone, Debug)]
 pub(super) struct BuildObservation {
-    pub started_at: std::time::Instant,
+    pub started_at: StageTimer,
     pub metrics: std::sync::Arc<std::sync::Mutex<BuildMetrics>>,
     pub termination: Option<BuildOutcome>,
     pub cancel_requested_at: Option<Duration>,
@@ -73,7 +75,7 @@ pub(super) struct BuildObservation {
 }
 
 impl BuildObservation {
-    pub fn new(token: BuildToken, started_at: std::time::Instant) -> Self {
+    pub fn new(token: BuildToken, started_at: StageTimer) -> Self {
         let mut metrics = BuildMetrics::new(token);
         metrics.record(TimingSpan {
             phase: BuildPhase::OpenOrRequest,
@@ -228,6 +230,6 @@ mod tests {
 /// Native open operation carried into its one-shot world request.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct OpenTiming {
-    pub started_at: std::time::Instant,
+    pub started_at: StageTimer,
     pub read_and_decode: Duration,
 }
