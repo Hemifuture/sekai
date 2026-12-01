@@ -171,22 +171,59 @@
     </script>
 
     <!--Register Service Worker. Supplies COOP/COEP headers for SharedArrayBuffer Web Workers and caches assets for offline PWA fallback. -->
-    <!-- Force refresh (Ctrl + F5) to load the latest files instead of cached files  -->
     <script>
         // We disable service worker registration during #dev so local servers with native headers bypass caching.
         if ('serviceWorker' in navigator && window.location.hash !== "#dev") {
+            const coiReloadKey = 'sekai_coi_reloaded';
             let reloadingForNewWorker = false;
-            navigator.serviceWorker.addEventListener('controllerchange', function () {
+            if (window.crossOriginIsolated) {
+                try {
+                    sessionStorage.removeItem(coiReloadKey);
+                } catch (_) {}
+            }
+            function reloadForIsolation() {
                 if (reloadingForNewWorker) {
                     return;
                 }
                 reloadingForNewWorker = true;
                 window.location.reload();
+            }
+            navigator.serviceWorker.addEventListener('controllerchange', function () {
+                try {
+                    sessionStorage.setItem(coiReloadKey, '1');
+                } catch (_) {}
+                reloadForIsolation();
             });
             navigator.serviceWorker
                 .register('sw.js', { updateViaCache: 'none' })
                 .then(function (registration) {
-                    return registration.update();
+                    const updatePromise = registration.update();
+                    // A hard reload (Ctrl+F5) bypasses an already-active Service Worker, leaving
+                    // crossOriginIsolated false with no controllerchange event. Trigger a single normal
+                    // reload so the active worker injects COOP/COEP headers.
+                    if (!window.crossOriginIsolated && registration.active && !navigator.serviceWorker.controller) {
+                        let alreadyReloaded = false;
+                        try {
+                            alreadyReloaded = sessionStorage.getItem(coiReloadKey) === '1';
+                            if (!alreadyReloaded) {
+                                sessionStorage.setItem(coiReloadKey, '1');
+                            }
+                        } catch (_) {}
+                        if (!alreadyReloaded) {
+                            reloadForIsolation();
+                        } else {
+                            var loading = document.getElementById('loading_text');
+                            if (loading) {
+                                loading.innerHTML =
+                                    '<div class="web-notice">' +
+                                    '<h2>无法启用多线程运行环境</h2>' +
+                                    '<p>当前页面未启用跨源隔离（SharedArrayBuffer）。请按 F5 普通刷新页面，或在非无痕模式下重新打开。</p>' +
+                                    '<p class="sub">Cross-origin isolation is unavailable. Please do a normal reload (F5) or reopen outside private browsing.</p>' +
+                                    '</div>';
+                            }
+                        }
+                    }
+                    return updatePromise;
                 })
                 .catch(function (error) {
                     console.error('service worker update failed', error);

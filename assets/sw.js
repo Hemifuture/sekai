@@ -1,5 +1,5 @@
 const cachePrefix = 'sekai-pwa-';
-const cacheName = `${cachePrefix}network-first-v5`;
+const cacheName = `${cachePrefix}network-first-v6`;
 const legacyCacheNames = new Set(['egui-template-pwa']);
 const filesToCache = [
   './',
@@ -24,21 +24,12 @@ function withIsolationHeaders(response) {
   });
 }
 
-/* Seed an offline fallback, then activate this release without waiting for old tabs. */
+/* Activate immediately so COOP/COEP headers unlock SharedArrayBuffer without waiting on a large WASM precache. */
 self.addEventListener('install', function (e) {
-  e.waitUntil(
-    caches
-      .open(cacheName)
-      .then(function (cache) {
-        return cache.addAll(filesToCache);
-      })
-      .then(function () {
-        return self.skipWaiting();
-      })
-  );
+  e.waitUntil(self.skipWaiting());
 });
 
-/* Retire only Sekai caches owned by an older release before taking control. */
+/* Retire only Sekai caches owned by an older release, take control immediately, then warm offline fallback in background. */
 self.addEventListener('activate', function (e) {
   e.waitUntil(
     caches
@@ -59,6 +50,20 @@ self.addEventListener('activate', function (e) {
       })
       .then(function () {
         return self.clients.claim();
+      })
+      .then(function () {
+        void caches
+          .open(cacheName)
+          .then(function (cache) {
+            return Promise.all(
+              filesToCache.map(function (asset) {
+                return cache.match(asset).then(function (existing) {
+                  return existing ? undefined : cache.add(asset);
+                });
+              })
+            );
+          })
+          .catch(function () {});
       })
   );
 });

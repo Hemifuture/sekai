@@ -70,3 +70,38 @@ fn service_worker_only_retires_sekai_owned_caches() {
         "an origin-wide fallback could return another application's cached response"
     );
 }
+
+#[test]
+fn service_worker_install_does_not_block_isolation_on_wasm_precache() {
+    let worker = workspace_file("assets/sw.js");
+    let install_start = worker
+        .find("addEventListener('install'")
+        .expect("service worker must register an install handler");
+    let activate_start = worker
+        .find("addEventListener('activate'")
+        .expect("service worker must register an activate handler");
+    let install_block = &worker[install_start..activate_start];
+
+    assert!(
+        install_block.contains("self.skipWaiting()"),
+        "install must immediately call self.skipWaiting() so COOP/COEP activates without waiting on multi-MB WASM downloads"
+    );
+    assert!(
+        !install_block.contains("cache.addAll"),
+        "blocking install on cache.addAll stalls SharedArrayBuffer activation on slow networks"
+    );
+}
+
+#[test]
+fn page_recovers_from_hard_reload_when_worker_is_already_active() {
+    let index = workspace_file("index.html");
+
+    assert!(
+        index.contains("registration.active && !navigator.serviceWorker.controller"),
+        "hard reloads (Ctrl+F5) bypass an active Service Worker without firing controllerchange and must trigger a guarded normal reload"
+    );
+    assert!(
+        index.contains("sessionStorage"),
+        "hard-reload recovery must be guarded by sessionStorage to prevent reload loops"
+    );
+}
