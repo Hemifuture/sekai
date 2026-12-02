@@ -225,8 +225,8 @@ pub(crate) fn evaluate_global_circulation_quality_for_atlas_cancellable(
 
 /// Evaluates applicable conservation and morphological metrics for `DiagnosticSeasonalV1`.
 ///
-/// Omits C2-only thermocline, dynamic-ocean-gyre, and cubed-sphere seam metrics
-/// rather than fabricating placeholder values.
+/// Omits C2-only thermocline and cubed-sphere seam metrics rather than
+/// fabricating placeholder values.
 pub(crate) fn evaluate_diagnostic_climate_quality_for_atlas_cancellable(
     surface: &SphericalSurfaceSnapshot,
     terrain: (&AtlasCellFields, [u8; 32]),

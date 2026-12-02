@@ -542,8 +542,12 @@ impl FormationDisplayCache {
             annual_evaporation_mm.push(evap_yr);
             annual_precipitation_mm.push(precip_yr);
             water_balance_mm.push(precip_yr - evap_yr);
-            january_precipitation_mm.push(monthly_precipitation[index][0] * 365.0);
-            july_precipitation_mm.push(monthly_precipitation[index][6] * 365.0);
+            january_precipitation_mm.push(crate::world::natural::climatological_annual_total_mm(
+                &[monthly_precipitation[index][0]; CLIMATE_MONTH_COUNT],
+            ) as f32);
+            july_precipitation_mm.push(crate::world::natural::climatological_annual_total_mm(
+                &[monthly_precipitation[index][6]; CLIMATE_MONTH_COUNT],
+            ) as f32);
             annual_orographic_precipitation_mm.push(display_annual_water_total_mm(
                 "circulation_annual_orographic_precipitation_mm",
                 index,
@@ -582,7 +586,8 @@ impl FormationDisplayCache {
             let mut rh_sum = 0.0_f64;
             let mut pet_yr = 0.0_f64;
             let mut runoff_yr = 0.0_f64;
-            let days_per_month = 365.0 / CLIMATE_MONTH_COUNT as f64;
+            let days_per_month = crate::world::natural::SECONDS_PER_CLIMATOLOGICAL_MONTH
+                / crate::world::natural::MEAN_SOLAR_DAY_SECONDS;
             for m in 0..CLIMATE_MONTH_COUNT {
                 let t_c = f64::from(temps[m]);
                 let q_sat = saturation_specific_humidity_kg_kg(t_c);
@@ -1264,7 +1269,6 @@ pub(super) fn formation_preferred_range(
         circulation_annual_evaporation_mm_field_id(),
         circulation_mean_absorbed_shortwave_w_m2_field_id(),
         circulation_mean_outgoing_longwave_w_m2_field_id(),
-        circulation_surface_albedo_field_id(),
         coastal_deposition_m_field_id(),
         coastal_deposition_rate_m_per_year_field_id(),
         coastal_erosion_m_field_id(),

@@ -15,16 +15,14 @@ use crate::world::natural::{
     SurfaceWaterField, SurfaceWaterKind, ANCHOR_INLAND_MIN_CLIMATE_SPACINGS,
     ANCHOR_RECOMMENDATION_COUNT, CELSIUS_TO_KELVIN_OFFSET_K, CLIMATE_MONTH_COUNT,
     CLIMATE_OROGRAPHIC_LAPSE_RATE_C_PER_M, EADY_GROWTH_RATE_COEFFICIENT, EARTH_ROTATION_RATE_RAD_S,
-    P4_DRY_AIR_SPECIFIC_HEAT_CAPACITY_J_KG_K, SITE_CLIMATOLOGY_SCHEMA_VERSION,
-    STANDARD_GRAVITY_M_S2, WET_DAY_THRESHOLD_MM,
+    MEAN_SOLAR_DAY_SECONDS, P4_DRY_AIR_SPECIFIC_HEAT_CAPACITY_J_KG_K,
+    SITE_CLIMATOLOGY_SCHEMA_VERSION, STANDARD_GRAVITY_M_S2, WET_DAY_THRESHOLD_MM,
 };
 use crate::world::spatial::{
     canonical_east_north_basis, central_angle, gnomonic_forward, gnomonic_inverse,
     latitude_longitude_radians, SphericalSurfaceSnapshot, UnitVector3,
 };
 use crate::world::CellId;
-
-const SECONDS_PER_DAY: f64 = 86_400.0;
 
 /// Published products a site query reads; all share the authoritative cells.
 #[derive(Debug, Clone, Copy)]
@@ -398,7 +396,7 @@ pub fn eady_growth_rate_per_day(
     let coriolis = 2.0 * EARTH_ROTATION_RATE_RAD_S * latitude_rad.sin().abs();
     let buoyancy = dry_buoyancy_frequency_squared(air_temperature_c).sqrt();
     EADY_GROWTH_RATE_COEFFICIENT * coriolis * (shear_m_s / layer_separation_m) / buoyancy
-        * SECONDS_PER_DAY
+        * MEAN_SOLAR_DAY_SECONDS
 }
 
 /// Geographic bearing a flow `[east, north]` blows toward, degrees in `[0, 360)`.
@@ -546,7 +544,13 @@ pub fn sample_site_climatology(
                         fields.monthly_orographic_precipitation_mm_day().values()[index][month],
                     );
                 sums[3] += weight * humidity;
-                sums[4] += weight * humidity / saturation_specific_humidity_kg_kg(temperature);
+                let q_sat = saturation_specific_humidity_kg_kg(temperature);
+                let rh = if q_sat > 0.0 {
+                    (humidity / q_sat).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                sums[4] += weight * rh;
                 let accumulate = |target: &mut [f64; 2], vector: [f32; 3]| {
                     let [e, n] = project(vector);
                     target[0] += weight * e;

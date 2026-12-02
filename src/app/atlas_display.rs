@@ -279,6 +279,38 @@ pub(super) fn show_summary(ui: &mut egui::Ui, document: &AtlasFieldDocument) {
         });
         ui.weak(text::ATLAS_MONTHLY_RUNOFF_HINT);
     });
+    ui.collapsing(text::P4_WATER_ENERGY_BUDGET_LABEL, |ui| {
+        let budget = snapshot.climate().budget_report();
+        ui.label(format!(
+            "{}：{} {:.3} {}｜{} {:.3} {}",
+            text::P4_PRECIPITATION_REFERENCE_LABEL,
+            text::P4_GLOBAL_DAILY_MEAN_LABEL,
+            budget.precipitation_global_mean_mm_day(),
+            text::P4_WATER_FLUX_UNIT,
+            text::P4_EVAPORATION_MINUS_PRECIPITATION_LABEL,
+            budget.evaporation_global_mean_mm_day() - budget.precipitation_global_mean_mm_day(),
+            text::P4_WATER_FLUX_UNIT,
+        ));
+        ui.label(format!(
+            "{}：{:.2e}｜{} {:.1} {}｜{} {:.1} {}",
+            text::P4_RELATIVE_CLOSURE_ERROR_LABEL,
+            budget.evaporation_precipitation_relative_imbalance(),
+            text::P4_ASR_LABEL,
+            budget.absorbed_shortwave_global_mean_w_m2(),
+            text::P4_RADIATIVE_FLUX_UNIT,
+            text::P4_OLR_LABEL,
+            budget.outgoing_longwave_global_mean_w_m2(),
+            text::P4_RADIATIVE_FLUX_UNIT,
+        ));
+        ui.label(format!(
+            "{}：{:+.3} {}｜{}：{:.3}",
+            text::P4_TOA_NET_LABEL,
+            budget.toa_net_radiation_global_mean_w_m2(),
+            text::P4_RADIATIVE_FLUX_UNIT,
+            text::P4_PLANETARY_ALBEDO_LABEL,
+            budget.planetary_albedo_global_mean(),
+        ));
+    });
     for metric in snapshot.climate_quality().metrics() {
         if metric.status() == crate::world::natural::QualityMetricStatus::Fail {
             ui.colored_label(
@@ -293,11 +325,17 @@ pub(super) fn show_author_controls(
     ui: &mut egui::Ui,
     inputs: &mut super::authoring::AuthorInputs,
 ) -> bool {
+    use civ_atlas_terrain::TerrainShape;
     let mut focused = false;
     ui.horizontal(|ui| {
         ui.label(text::ATLAS_INTEGER_LABELS[0]);
         focused |= ui
-            .add(egui::DragValue::new(&mut inputs.atlas_shape.cells).update_while_editing(false))
+            .add(
+                egui::DragValue::new(&mut inputs.atlas_shape.cells)
+                    .range(TerrainShape::CELLS_RANGE)
+                    .speed(100.0)
+                    .update_while_editing(false),
+            )
             .has_focus();
     });
     let requested_face_resolution = |profile: NaturalQualityProfile| {
@@ -330,30 +368,75 @@ pub(super) fn show_author_controls(
         egui::Grid::new("atlas_author_controls")
             .num_columns(2)
             .show(ui, |ui| {
-                for (label, value) in [
-                    (text::ATLAS_INTEGER_LABELS[1], &mut p.plates),
-                    (text::ATLAS_INTEGER_LABELS[2], &mut p.continents),
-                ] {
-                    ui.label(label);
-                    focused |= ui
-                        .add(egui::DragValue::new(value).update_while_editing(false))
-                        .has_focus();
-                    ui.end_row();
+                ui.label(text::ATLAS_INTEGER_LABELS[1]);
+                focused |= ui
+                    .add(
+                        egui::DragValue::new(&mut p.plates)
+                            .range(TerrainShape::PLATES_RANGE)
+                            .update_while_editing(false),
+                    )
+                    .has_focus();
+                ui.end_row();
+                let max_continents = TerrainShape::MAX_CONTINENTS.min(p.continent_cap());
+                if p.continents > max_continents {
+                    p.continents = max_continents;
                 }
-                for (label, value) in [
-                    (text::ATLAS_SHAPE_LABELS[0], &mut p.land_fraction),
-                    (text::ATLAS_SHAPE_LABELS[1], &mut p.mountains),
-                    (text::ATLAS_SHAPE_LABELS[2], &mut p.temperature),
-                    (text::ATLAS_SHAPE_LABELS[3], &mut p.rainfall),
-                    (text::ATLAS_SHAPE_LABELS[4], &mut p.gather),
-                    (text::ATLAS_SHAPE_LABELS[5], &mut p.rugged),
-                    (text::ATLAS_SHAPE_LABELS[6], &mut p.hardness),
-                    (text::ATLAS_SHAPE_LABELS[7], &mut p.north),
+                ui.label(text::ATLAS_INTEGER_LABELS[2]);
+                focused |= ui
+                    .add(
+                        egui::DragValue::new(&mut p.continents)
+                            .range(0..=max_continents)
+                            .update_while_editing(false),
+                    )
+                    .has_focus();
+                ui.end_row();
+                for (label, value, range) in [
+                    (
+                        text::ATLAS_SHAPE_LABELS[0],
+                        &mut p.land_fraction,
+                        TerrainShape::LAND_FRACTION_RANGE,
+                    ),
+                    (
+                        text::ATLAS_SHAPE_LABELS[1],
+                        &mut p.mountains,
+                        TerrainShape::MOUNTAINS_RANGE,
+                    ),
+                    (
+                        text::ATLAS_SHAPE_LABELS[2],
+                        &mut p.temperature,
+                        TerrainShape::TEMPERATURE_RANGE,
+                    ),
+                    (
+                        text::ATLAS_SHAPE_LABELS[3],
+                        &mut p.rainfall,
+                        TerrainShape::RAINFALL_RANGE,
+                    ),
+                    (
+                        text::ATLAS_SHAPE_LABELS[4],
+                        &mut p.gather,
+                        TerrainShape::GATHER_RANGE,
+                    ),
+                    (
+                        text::ATLAS_SHAPE_LABELS[5],
+                        &mut p.rugged,
+                        TerrainShape::RUGGED_RANGE,
+                    ),
+                    (
+                        text::ATLAS_SHAPE_LABELS[6],
+                        &mut p.hardness,
+                        TerrainShape::HARDNESS_RANGE,
+                    ),
+                    (
+                        text::ATLAS_SHAPE_LABELS[7],
+                        &mut p.north,
+                        TerrainShape::NORTH_RANGE,
+                    ),
                 ] {
                     ui.label(label);
                     focused |= ui
                         .add(
                             egui::DragValue::new(value)
+                                .range(range)
                                 .speed(0.01)
                                 .update_while_editing(false),
                         )

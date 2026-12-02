@@ -3555,9 +3555,16 @@ impl eframe::App for TemplateApp {
                                                     &self.author_input_error,
                                                     "根种子",
                                                 );
+                                                let seed_max = if editing.world_pipeline
+                                                    == WorldPipeline::CivAtlas
+                                                {
+                                                    u64::from(u32::MAX)
+                                                } else {
+                                                    u64::MAX
+                                                };
                                                 let response = ui.add(
                                                     egui::DragValue::new(&mut editing.world_seed)
-                                                        .range(0..=u64::MAX)
+                                                        .range(0..=seed_max)
                                                         .custom_formatter(move |_, _| {
                                                             rejected_seed.clone().unwrap_or_else(
                                                                 || exact_seed.to_string(),

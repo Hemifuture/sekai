@@ -91,6 +91,29 @@ impl TerrainParams {
 }
 
 impl TerrainShape {
+    /// Allowed range for requested source Voronoi cell count.
+    pub const CELLS_RANGE: std::ops::RangeInclusive<usize> = 12_000..=200_000;
+    /// Allowed range for tectonic plate count.
+    pub const PLATES_RANGE: std::ops::RangeInclusive<usize> = 8..=60;
+    /// Maximum explicit continent count (`0` means automatic).
+    pub const MAX_CONTINENTS: usize = 6;
+    /// Allowed range for initial target land fraction.
+    pub const LAND_FRACTION_RANGE: std::ops::RangeInclusive<f64> = 0.12..=0.6;
+    /// Allowed range for mountain uplift multiplier.
+    pub const MOUNTAINS_RANGE: std::ops::RangeInclusive<f64> = 0.2..=2.0;
+    /// Allowed range for initial erosion temperature offset (°C).
+    pub const TEMPERATURE_RANGE: std::ops::RangeInclusive<f64> = -12.0..=12.0;
+    /// Allowed range for initial erosion rainfall multiplier.
+    pub const RAINFALL_RANGE: std::ops::RangeInclusive<f64> = 0.4..=1.8;
+    /// Allowed range for continental gathering factor.
+    pub const GATHER_RANGE: std::ops::RangeInclusive<f64> = 0.0..=1.0;
+    /// Allowed range for relief ruggedness factor.
+    pub const RUGGED_RANGE: std::ops::RangeInclusive<f64> = 0.2..=2.0;
+    /// Allowed range for bedrock erosion hardness factor.
+    pub const HARDNESS_RANGE: std::ops::RangeInclusive<f64> = 0.4..=2.5;
+    /// Allowed range for north-south hemispheric bias.
+    pub const NORTH_RANGE: std::ops::RangeInclusive<f64> = -1.0..=1.0;
+
     /// Checks author controls against the pinned upstream UI domain.
     ///
     /// # Errors
@@ -98,33 +121,39 @@ impl TerrainShape {
     pub fn validate(&self) -> Result<(), crate::TerrainError> {
         use crate::TerrainError::InvalidParameter;
         // genesisSliders.ts bounds and ParamField.tsx CONTINENT_CHOICES.
-        if !(12000..=200000).contains(&self.cells) {
+        if !Self::CELLS_RANGE.contains(&self.cells) {
             return Err(InvalidParameter { name: "cells" });
         }
-        if !(8..=60).contains(&self.plates) {
+        if !Self::PLATES_RANGE.contains(&self.plates) {
             return Err(InvalidParameter { name: "plates" });
         }
-        if self.continents > 6 || (self.continents > 0 && self.continents > self.continent_cap()) {
+        if self.continents > Self::MAX_CONTINENTS
+            || (self.continents > 0 && self.continents > self.continent_cap())
+        {
             return Err(InvalidParameter { name: "continents" });
         }
-        for (name, value, lo, hi) in [
-            ("land_fraction", self.land_fraction, 0.12, 0.6),
-            ("mountains", self.mountains, 0.2, 2.0),
-            ("temperature", self.temperature, -12.0, 12.0),
-            ("rainfall", self.rainfall, 0.4, 1.8),
-            ("gather", self.gather, 0.0, 1.0),
-            ("rugged", self.rugged, 0.2, 2.0),
-            ("hardness", self.hardness, 0.4, 2.5),
-            ("north", self.north, -1.0, 1.0),
+        for (name, value, range) in [
+            (
+                "land_fraction",
+                self.land_fraction,
+                Self::LAND_FRACTION_RANGE,
+            ),
+            ("mountains", self.mountains, Self::MOUNTAINS_RANGE),
+            ("temperature", self.temperature, Self::TEMPERATURE_RANGE),
+            ("rainfall", self.rainfall, Self::RAINFALL_RANGE),
+            ("gather", self.gather, Self::GATHER_RANGE),
+            ("rugged", self.rugged, Self::RUGGED_RANGE),
+            ("hardness", self.hardness, Self::HARDNESS_RANGE),
+            ("north", self.north, Self::NORTH_RANGE),
         ] {
-            if !value.is_finite() || !(lo..=hi).contains(&value) {
+            if !value.is_finite() || !range.contains(&value) {
                 return Err(InvalidParameter { name });
             }
         }
         Ok(())
     }
     /// Return the largest explicit main-continent count allowed by these author controls.
-    fn continent_cap(&self) -> usize {
+    pub fn continent_cap(&self) -> usize {
         1.max((self.plates / 3).min(
             ((self.plates as f64 * (self.land_fraction * 1.3).clamp(0.08, 0.92)) / 0.7).floor()
                 as usize,

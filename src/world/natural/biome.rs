@@ -61,7 +61,7 @@ pub(crate) fn classify_koppen_peel_2007(
     if is_ocean {
         return 0;
     }
-    let days_per_month = 365.0 / super::CLIMATE_MONTH_COUNT as f64;
+    let days_per_month = super::SECONDS_PER_CLIMATOLOGICAL_MONTH / super::MEAN_SOLAR_DAY_SECONDS;
     let mut t_sum = 0.0_f64;
     let mut t_hot = f64::NEG_INFINITY;
     let mut t_cold = f64::INFINITY;

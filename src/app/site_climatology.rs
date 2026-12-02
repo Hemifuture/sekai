@@ -407,7 +407,7 @@ fn show_site(ui: &mut egui::Ui, site: &SiteClimatology) {
         region.effective_footprint_side_m / 1_000.0,
         if region.footprint_expanded {
             format!(
-                "（请求 {:.1} km，已扩大到 P4 格距）",
+                "（请求 {:.1} km，已扩大到气候格距）",
                 region.requested_footprint_side_m / 1_000.0
             )
         } else {
