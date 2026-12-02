@@ -1242,8 +1242,13 @@ mod tests {
 
     #[test]
     fn path_input_preserves_chinese_and_spaces_and_rejects_relative_paths() {
+        let absolute = if cfg!(windows) {
+            "C:/项目 文件/世界.sekai"
+        } else {
+            "/项目 文件/世界.sekai"
+        };
         let mut state = ProjectUiState {
-            path_text: "C:/项目 文件/世界.sekai".into(),
+            path_text: absolute.into(),
             ..ProjectUiState::default()
         };
         assert_eq!(

@@ -624,9 +624,14 @@ impl GlobalClimateForcingBuilder {
             sea_level_m,
             cancellation,
         )
-        .map_err(|error| GlobalClimateForcingError::InvalidInput {
-            role: "climate_surface_water_geometry",
-            reason: error.to_string(),
+        .map_err(|error| match error {
+            crate::world::natural::WaterVolumeSolveError::Cancelled => {
+                GlobalClimateForcingError::Cancelled
+            }
+            other => GlobalClimateForcingError::InvalidInput {
+                role: "climate_surface_water_geometry",
+                reason: other.to_string(),
+            },
         })?;
         Self::build_from_boundary_fields(
             ClimateBoundaryFields {
