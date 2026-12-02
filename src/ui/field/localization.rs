@@ -427,6 +427,12 @@ pub(crate) const BIOME_BASIS: &str = "温雨分带依据";
 pub(crate) const BIOME_MONTHLY_TEMP: &str = "1–12 月气温（°C）";
 pub(crate) const BIOME_MONTHLY_RAIN: &str = "1–12 月降水率（mm/日）";
 pub(crate) const BIOME_WATER: &str = "水面，无陆地植被带";
+pub(crate) const UNRESOLVED_DETAIL_LABEL: &str = "尺度状态";
+pub(crate) const UNRESOLVED_DETAIL_BADGE: &str = "未解析细节";
+pub(crate) const UNRESOLVED_DETAIL_VALUE: &str = "未解析细节（细床水陆类别与来源真值格不同）";
+pub(crate) const DERIVED_MASK_EXCLUDED_LABEL: &str = "当前底图遮罩";
+pub(crate) const DERIVED_MASK_EXCLUDED_VALUE: &str =
+    "该精细叶片为水面／陆地异质区，当前底图不覆盖此处";
 
 pub(crate) fn biome_basis(source: u32, temp: f32, rain: f64, extrapolated: bool) -> String {
     let relation = if extrapolated {

@@ -1310,6 +1310,28 @@ fn append_edge_segment(
     Ok(())
 }
 
+/// Sentinel `dry_source` value indicating an ocean fine leaf.
+pub(crate) const AMPLIFIED_SOURCE_OCEAN: u32 = 0;
+/// Sentinel `dry_source` value indicating an inland lake fine leaf.
+pub(crate) const AMPLIFIED_SOURCE_LAKE: u32 = 1;
+/// Base offset added to a dry-land `CellId::raw()` in `dry_sources`.
+pub(crate) const AMPLIFIED_SOURCE_DRY_BASE: u32 = 2;
+
+/// Encodes one fine leaf's water class and optional dry-land source cell for the GPU shader.
+pub(crate) fn encode_amplified_source(
+    water: crate::world::natural::SurfaceWaterKind,
+    dry_source: Option<CellId>,
+) -> u32 {
+    match water {
+        crate::world::natural::SurfaceWaterKind::DryLand => dry_source
+            .map_or(AMPLIFIED_SOURCE_OCEAN, |cell| {
+                cell.raw() + AMPLIFIED_SOURCE_DRY_BASE
+            }),
+        crate::world::natural::SurfaceWaterKind::Lake => AMPLIFIED_SOURCE_LAKE,
+        crate::world::natural::SurfaceWaterKind::Ocean => AMPLIFIED_SOURCE_OCEAN,
+    }
+}
+
 /// One direction-domain amplified subdivision mesh shared by both presenters.
 ///
 /// Directions are f64 unit vectors (full precision until the GPU rebase
@@ -1559,7 +1581,11 @@ pub fn project_amplified_map(
                 .map(|p| p[0])
                 .fold(f64::NEG_INFINITY, f64::max)
                 - positions.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min);
-            if finite && span <= half_width {
+            let touches_pole = corners.iter().any(|&index| {
+                let [x, y, _] = mesh.directions[index as usize];
+                x.hypot(y) <= POLE_HORIZONTAL_EPSILON
+            });
+            if finite && !touches_pole && span <= half_width {
                 local_indices.extend_from_slice(triangle);
             } else {
                 append_seam_cut_triangle(

@@ -356,7 +356,7 @@ impl SphericalProjection {
         ))
     }
 
-    fn local_x_period(self, radial: UnitVector3) -> f64 {
+    pub(crate) fn local_x_period(self, radial: UnitVector3) -> f64 {
         match self.kind {
             SphericalProjectionKind::Equirectangular => 2.0,
             SphericalProjectionKind::EqualEarth => {

@@ -8,7 +8,7 @@ mod atlas_detail;
 mod atlas_display;
 mod authoring;
 mod build_metrics;
-mod composite_overlay;
+pub(crate) mod composite_overlay;
 mod field_document;
 mod frame_stats;
 mod natural_field_payloads;
@@ -396,6 +396,7 @@ struct AmplifiedDisplayBundle {
 struct AmplifiedDetailProbe {
     view: crate::view::SphericalPresentationViewState,
     canvas_size: [u32; 2],
+    rivers_only: bool,
 }
 
 /// One coalesced camera snapshot for the detail worker.
@@ -404,9 +405,10 @@ struct DetailRebuildRequest {
     view: crate::view::SphericalPresentationViewState,
     canvas_size: [f64; 2],
     serial: u64,
-    /// The selection hash the UI actually has on the GPU — the single
-    /// source of truth the worker compares fresh selections against, so
-    /// no worker-side mirror can silently drift from the screen.
+    /// When true, only update river polylines (non-amplified fill with rivers enabled).
+    rivers_only: bool,
+    /// The selection hash the UI actually has on the GPU (either mesh or rivers) —
+    /// the single source of truth the worker compares fresh selections against.
     installed_hash: u64,
 }
 
@@ -415,10 +417,15 @@ enum DetailRebuildAnswer {
     /// A fresh mesh with its pre-projected map geometry and level-matched
     /// river polylines, for a selection that differed from the echoed
     /// installed hash.
-    Refreshed(AmplifiedDetailPayload),
+    Refreshed(Box<AmplifiedDetailPayload>),
+    /// Level-matched river polylines only (for non-amplified base fills).
+    RiversOnly {
+        rivers: Vec<crate::view::RiverPolylineSegment>,
+        selection_hash: u64,
+    },
     /// The resolved selection's hash matched the installed hash the
     /// request echoed; the UI checks that premise still holds.
-    AlreadyInstalled(u64),
+    AlreadyInstalled { hash: u64, rivers_only: bool },
     /// A caught rebuild failure to surface; the worker survives it and
     /// the display keeps the last installed mesh.
     Failed(String),
@@ -434,6 +441,8 @@ struct DetailRebuildResult {
 struct DetailPoll {
     /// The newest answer's fresh mesh, when it carried one.
     install: Option<AmplifiedDetailPayload>,
+    /// The newest answer's rivers-only update, when it carried one.
+    install_rivers: Option<(Vec<crate::view::RiverPolylineSegment>, u64)>,
     /// The most recent failure in the batch, to surface on the panel.
     error: Option<String>,
     /// The newest answer skipped against a hash the screen no longer
@@ -449,6 +458,9 @@ struct AmplifiedDetailPayload {
     mesh: crate::view::AmplifiedSurfaceMesh,
     map_vertices: Vec<crate::view::AmplifiedMapVertex>,
     map_indices: Vec<u32>,
+    /// The map projection used to build `map_vertices`; verified on install so
+    /// a concurrent projection switch never overwrites the screen with stale vertices.
+    projection: crate::view::SphericalProjection,
     rivers: Vec<crate::view::RiverPolylineSegment>,
     /// The built selection's hash; the UI records it as installed only
     /// after the GPU upload actually ran.
@@ -475,9 +487,10 @@ struct AmplifiedDetailEngine {
     sent_serial: u64,
     answered_serial: u64,
     last_probe: Option<AmplifiedDetailProbe>,
-    /// The selection hash actually uploaded to the GPU (advanced only
-    /// after a successful upload); echoed to the worker in every request.
+    /// The selection hash actually uploaded to the GPU for the amplified mesh.
     installed_hash: u64,
+    /// The selection hash actually uploaded to the GPU for river polylines.
+    installed_river_hash: u64,
 }
 
 impl AmplifiedDetailEngine {
@@ -520,13 +533,23 @@ impl AmplifiedDetailEngine {
         }
         let mut poll = DetailPoll {
             install: None,
+            install_rivers: None,
             error,
             stale_skip: false,
         };
         match newest.map(|result| result.answer) {
-            Some(DetailRebuildAnswer::Refreshed(payload)) => poll.install = Some(payload),
-            Some(DetailRebuildAnswer::AlreadyInstalled(hash)) => {
-                poll.stale_skip = hash != self.installed_hash;
+            Some(DetailRebuildAnswer::Refreshed(payload)) => poll.install = Some(*payload),
+            Some(DetailRebuildAnswer::RiversOnly {
+                rivers,
+                selection_hash,
+            }) => poll.install_rivers = Some((rivers, selection_hash)),
+            Some(DetailRebuildAnswer::AlreadyInstalled { hash, rivers_only }) => {
+                let expected = if rivers_only {
+                    self.installed_river_hash
+                } else {
+                    self.installed_hash
+                };
+                poll.stale_skip = hash != expected;
             }
             Some(DetailRebuildAnswer::Failed(_)) | None => {}
         }
@@ -550,17 +573,36 @@ fn execute_detail_rebuild(
             amplified_mesh::select_detail_batches(context, &request.view, request.canvas_size);
         if selection.hash == request.installed_hash {
             log::debug!(
-                "detail rebuild #{}: selection {:016x} already installed",
+                "detail rebuild #{}: selection {:016x} already installed (rivers_only={})",
                 request.serial,
-                selection.hash
+                selection.hash,
+                request.rivers_only
             );
-            return DetailRebuildAnswer::AlreadyInstalled(selection.hash);
+            return DetailRebuildAnswer::AlreadyInstalled {
+                hash: selection.hash,
+                rivers_only: request.rivers_only,
+            };
+        }
+        if request.rivers_only {
+            let rivers = amplified_mesh::build_river_polylines(context, &selection);
+            log::debug!(
+                "detail river rebuild #{}: zoom {:.0}, {} segments, selection {:016x}, {:.0} ms",
+                request.serial,
+                request.view.active_zoom(),
+                rivers.len(),
+                selection.hash,
+                started.elapsed().as_secs_f64() * 1e3
+            );
+            return DetailRebuildAnswer::RiversOnly {
+                rivers,
+                selection_hash: selection.hash,
+            };
         }
         let Some(mesh) = amplified_mesh::build_detail_mesh(context, &selection, cache) else {
             return DetailRebuildAnswer::Failed("细节网格装配失败".to_owned());
         };
-        let (map_vertices, map_indices) =
-            crate::view::project_amplified_map(&mesh, request.view.projection());
+        let projection = request.view.projection();
+        let (map_vertices, map_indices) = crate::view::project_amplified_map(&mesh, projection);
         log::debug!(
             "detail rebuild #{}: zoom {:.0}, canvas {:?}, {} leaves, selection {:016x}, {:.0} ms",
             request.serial,
@@ -570,14 +612,15 @@ fn execute_detail_rebuild(
             selection.hash,
             started.elapsed().as_secs_f64() * 1e3
         );
-        DetailRebuildAnswer::Refreshed(AmplifiedDetailPayload {
+        DetailRebuildAnswer::Refreshed(Box::new(AmplifiedDetailPayload {
             map_vertices,
             map_indices,
+            projection,
             rivers: amplified_mesh::build_river_polylines(context, &selection),
             selection_hash: selection.hash,
             pick_batches: selection.into_pick_batches(),
             mesh,
-        })
+        }))
     }));
     let answer = outcome.unwrap_or_else(|panic| {
         let message = panic
@@ -633,6 +676,7 @@ fn spawn_amplified_detail_engine(
         answered_serial: 0,
         last_probe: None,
         installed_hash,
+        installed_river_hash: installed_hash,
     }
 }
 
@@ -664,6 +708,7 @@ mod amplified_detail_engine_tests {
                 answered_serial: 0,
                 last_probe: None,
                 installed_hash,
+                installed_river_hash: installed_hash,
             },
             answers,
         )
@@ -678,14 +723,19 @@ mod amplified_detail_engine_tests {
         .expect("one triangle is a valid amplified mesh");
         DetailRebuildResult {
             world_identity: (0, None),
-            answer: DetailRebuildAnswer::Refreshed(AmplifiedDetailPayload {
+            answer: DetailRebuildAnswer::Refreshed(Box::new(AmplifiedDetailPayload {
                 mesh,
                 map_vertices: Vec::new(),
                 map_indices: Vec::new(),
+                projection: crate::view::SphericalProjection::new(
+                    crate::view::SphericalProjectionKind::EqualEarth,
+                    0.0,
+                )
+                .expect("equal earth at 0 rad is valid"),
                 rivers: Vec::new(),
                 selection_hash,
                 pick_batches: Vec::new(),
-            }),
+            })),
             serial,
         }
     }
@@ -693,7 +743,10 @@ mod amplified_detail_engine_tests {
     fn already_installed(serial: u64, hash: u64) -> DetailRebuildResult {
         DetailRebuildResult {
             world_identity: (0, None),
-            answer: DetailRebuildAnswer::AlreadyInstalled(hash),
+            answer: DetailRebuildAnswer::AlreadyInstalled {
+                hash,
+                rivers_only: false,
+            },
             serial,
         }
     }
@@ -766,27 +819,23 @@ struct WorldBuildCompletion {
     amplified: Option<AmplifiedDisplayBundle>,
 }
 
-/// Assembles the LOD-1 spec §3.5 D5 reading of the inspected point: the
-/// leaf the installed detail selection draws there, read from the same
-/// engine the mesh is built from, plus P5's sub-cell ocean fraction. Only
-/// while the amplified terrain stands in for the cell fill (every other
-/// field is drawn per cell and already reads back exactly).
-fn derived_pick(
+/// Assembles the LOD-1 spec §3.5 D5 reading for one direction inside one cell:
+/// the leaf the installed detail selection draws there, read from the same
+/// engine the mesh is built from, plus P5's sub-cell ocean fraction. Active
+/// whenever either the amplified base fill or a translucent composite overlay
+/// renders against the fine-LOD mesh.
+fn derived_pick_for_direction(
     state: &SphericalCanvasState,
+    cell: crate::world::CellId,
+    direction: crate::world::spatial::UnitVector3,
     context: Option<&amplified_mesh::AmplifiedDetailContext>,
     pick_batches: Option<&[amplified_mesh::DetailBatch]>,
     presentation: &crate::app::PublishedSphericalPresentation,
 ) -> Option<SphericalDerivedPick> {
-    if !state.field_state().layer_visibility().amplified {
+    if !state.field_state().layer_visibility().amplified && state.composite_layers().is_empty() {
         return None;
     }
-    let Some(crate::view::SelectedSurfaceEntity::Cell(cell)) =
-        state.field_state().selected_entity()
-    else {
-        return None;
-    };
-    let (level, reading) =
-        amplified_mesh::picked_reading(context?, pick_batches?, state.picked_direction()?)?;
+    let (level, reading) = amplified_mesh::picked_reading(context?, pick_batches?, direction)?;
     if reading.cell != cell {
         return None;
     }
@@ -811,6 +860,37 @@ fn derived_pick(
         initialized_water_m: reading.initialized_water_m,
         ocean_area_fraction,
     })
+}
+
+fn derived_pick(
+    state: &SphericalCanvasState,
+    context: Option<&amplified_mesh::AmplifiedDetailContext>,
+    pick_batches: Option<&[amplified_mesh::DetailBatch]>,
+    presentation: &crate::app::PublishedSphericalPresentation,
+) -> Option<SphericalDerivedPick> {
+    let Some(crate::view::SelectedSurfaceEntity::Cell(cell)) =
+        state.field_state().selected_entity()
+    else {
+        return None;
+    };
+    derived_pick_for_direction(
+        state,
+        cell,
+        state.picked_direction()?,
+        context,
+        pick_batches,
+        presentation,
+    )
+}
+
+fn hover_derived_pick(
+    state: &SphericalCanvasState,
+    context: Option<&amplified_mesh::AmplifiedDetailContext>,
+    pick_batches: Option<&[amplified_mesh::DetailBatch]>,
+    presentation: &crate::app::PublishedSphericalPresentation,
+) -> Option<SphericalDerivedPick> {
+    let (cell, direction, _) = state.probed_cell()?;
+    derived_pick_for_direction(state, cell, direction, context, pick_batches, presentation)
 }
 
 /// One successful open's one-shot rebuild intent; never persisted.
@@ -1436,12 +1516,20 @@ impl TemplateApp {
         }
         if let Some(payload) = poll.install {
             let selection_hash = payload.selection_hash;
+            let current_projection = self
+                .spherical_canvas_state
+                .presentation_view_state()
+                .projection();
+            // Guard against a projection switch that landed while the worker was
+            // projecting the old map view: re-project the fresh 3D mesh cleanly.
+            let (map_vertices, map_indices) = if payload.projection == current_projection {
+                (payload.map_vertices, payload.map_indices)
+            } else {
+                crate::view::project_amplified_map(&payload.mesh, current_projection)
+            };
             self.amplified_mesh = Some(std::sync::Arc::new(payload.mesh));
             self.amplified_pick_batches = Some(payload.pick_batches);
-            self.amplified_map_projected = Some(std::sync::Arc::new((
-                payload.map_vertices,
-                payload.map_indices,
-            )));
+            self.amplified_map_projected = Some(std::sync::Arc::new((map_vertices, map_indices)));
             self.river_polylines = Some(std::sync::Arc::new(payload.rivers));
             let mut uploaded = false;
             if let Some(render_state) = self.render_state.clone() {
@@ -1465,10 +1553,32 @@ impl TemplateApp {
                 if uploaded {
                     // The screen now shows this selection.
                     engine.installed_hash = selection_hash;
+                    engine.installed_river_hash = selection_hash;
                 } else {
                     // Nothing reached the GPU; forget the probe so the next
                     // frame re-requests and the install retries instead of
                     // freezing on the stale mesh.
+                    engine.last_probe = None;
+                }
+            }
+            ctx.request_repaint();
+        } else if let Some((rivers, selection_hash)) = poll.install_rivers {
+            self.river_polylines = Some(std::sync::Arc::new(rivers));
+            let mut uploaded = false;
+            if let Some(render_state) = self.render_state.clone() {
+                let mut egui_renderer = render_state.renderer.write();
+                if let Some(renderer) = egui_renderer
+                    .callback_resources
+                    .get_mut::<crate::gpu::spherical::SphericalFieldRenderer>()
+                {
+                    self.upload_river_segments(renderer, &render_state);
+                    uploaded = true;
+                }
+            }
+            if let Some(engine) = &mut self.amplified_detail {
+                if uploaded {
+                    engine.installed_river_hash = selection_hash;
+                } else {
                     engine.last_probe = None;
                 }
             }
@@ -1482,8 +1592,9 @@ impl TemplateApp {
     /// Submits the camera snapshot to the detail worker when the camera,
     /// view, projection, or canvas changed (latest wins).
     ///
-    /// Gated on the amplified layer actually standing in for the cell
-    /// fill, so data-inspection fields never trigger rebuilds.
+    /// Runs full terrain+river rebuilds when an amplified base fill or
+    /// composite overlay is active, and lightweight rivers-only rebuilds
+    /// when a non-amplified fill still displays rivers.
     fn schedule_amplified_detail(&mut self, rect: egui::Rect) {
         let needs_amplified = self
             .spherical_canvas_state
@@ -1491,9 +1602,11 @@ impl TemplateApp {
             .layer_visibility()
             .amplified
             || !self.spherical_canvas_state.composite_layers().is_empty();
-        if !needs_amplified {
+        let needs_rivers = !needs_amplified && self.spherical_canvas_state.show_rivers();
+        if !needs_amplified && !needs_rivers {
             return;
         }
+        let rivers_only = !needs_amplified;
         let view = self.spherical_canvas_state.presentation_view_state();
         let canvas_size = [f64::from(rect.width()), f64::from(rect.height())];
         if canvas_size
@@ -1508,18 +1621,25 @@ impl TemplateApp {
         let probe = AmplifiedDetailProbe {
             view,
             canvas_size: [rect.width().round() as u32, rect.height().round() as u32],
+            rivers_only,
         };
         if engine.last_probe == Some(probe) {
             return;
         }
         engine.last_probe = Some(probe);
         engine.sent_serial += 1;
+        let installed_hash = if rivers_only {
+            engine.installed_river_hash
+        } else {
+            engine.installed_hash
+        };
         if !engine.submit(DetailRebuildRequest {
             world_identity: engine.world_identity,
             view,
             canvas_size,
             serial: engine.sent_serial,
-            installed_hash: engine.installed_hash,
+            rivers_only,
+            installed_hash,
         }) {
             // The engine thread is gone; say so instead of freezing the
             // display on a stale mesh without a word.
@@ -2929,10 +3049,17 @@ impl TemplateApp {
                 .show(ctx, |ui| {
                     self.spherical_presentation.read_resource(|current| {
                         if let Some(presentation) = current.as_ref() {
+                            let hover_pick = hover_derived_pick(
+                                &self.spherical_canvas_state,
+                                self.amplified_context.as_deref(),
+                                self.amplified_pick_batches.as_deref(),
+                                presentation,
+                            );
                             show_spherical_hover_panel(
                                 ui,
                                 presentation,
                                 &self.spherical_canvas_state,
+                                hover_pick.as_ref(),
                             );
                         }
                     });

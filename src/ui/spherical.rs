@@ -527,6 +527,11 @@ impl SphericalCanvasState {
         self.show_isolines
     }
 
+    /// Returns whether river polylines are enabled.
+    pub(crate) const fn show_rivers(&self) -> bool {
+        self.show_rivers
+    }
+
     /// Returns whether the dedicated right-side hover panel is visible.
     pub const fn show_hover_panel(&self) -> bool {
         self.show_hover_panel
@@ -2806,6 +2811,7 @@ pub fn show_spherical_hover_panel(
     ui: &mut egui::Ui,
     presentation: &PublishedSphericalPresentation,
     state: &SphericalCanvasState,
+    derived: Option<&SphericalDerivedPick>,
 ) {
     use crate::world::natural::*;
     let p = theme::palette(ui);
@@ -2848,6 +2854,9 @@ pub fn show_spherical_hover_panel(
         return;
     };
     let idx = cell.raw() as usize;
+    let dry_idx = derived
+        .and_then(|pick| pick.dry_source)
+        .map_or(idx, |source| source.raw() as usize);
     let climate = presentation.document().climate_snapshot();
     let month = state.selected_month.map(|m| m.min(CLIMATE_MONTH_COUNT - 1));
 
@@ -2865,16 +2874,17 @@ pub fn show_spherical_hover_panel(
         format!("{:.2}°W", -lon_deg)
     };
 
-    let scalar_at = |id: &FieldId| -> Option<f32> {
+    let scalar_at_index = |id: &FieldId, cell_idx: usize| -> Option<f32> {
         catalog
             .get(id)
             .and_then(|e| e.view())
             .and_then(|v| v.scalar_values())
-            .and_then(|s| s.get(idx).copied())
+            .and_then(|s| s.get(cell_idx).copied())
     };
-    let category_label_at = |id: &FieldId| -> Option<(u32, String)> {
+    let scalar_at = |id: &FieldId| -> Option<f32> { scalar_at_index(id, idx) };
+    let category_label_at_index = |id: &FieldId, cell_idx: usize| -> Option<(u32, String)> {
         let entry = catalog.get(id)?;
-        let raw = entry.view()?.category_values()?.get(idx).copied()?;
+        let raw = entry.view()?.category_values()?.get(cell_idx).copied()?;
         let key = entry.schema().category_labels.get(&raw)?;
         Some((raw, localized_field_key(key).into_owned()))
     };
@@ -2886,18 +2896,36 @@ pub fn show_spherical_hover_panel(
             .and_then(|s| s.get(idx).copied())
     };
 
-    let water_raw = catalog
+    let water_kinds = catalog
         .get(&surface_water_kind_field_id())
         .and_then(|e| e.view())
-        .and_then(|v| v.category_values())
-        .and_then(|s| s.get(idx).copied());
-    let is_ocean = water_raw == Some(SurfaceWaterKind::Ocean as u32);
-    let (surface_label, surface_accent) = match water_raw {
-        Some(v) if v == SurfaceWaterKind::Ocean as u32 => ("海洋", DomainAccent::Ocean),
-        Some(v) if v == SurfaceWaterKind::Lake as u32 => ("内陆湖泊", DomainAccent::Hydro),
-        Some(_) => ("陆地", DomainAccent::Terrain),
-        None => ("—", DomainAccent::Primary),
+        .and_then(|v| v.category_values());
+    let l0_water = water_kinds.and_then(|s| s.get(idx).copied()).map(|v| {
+        if v == SurfaceWaterKind::Ocean as u32 {
+            SurfaceWaterKind::Ocean
+        } else if v == SurfaceWaterKind::Lake as u32 {
+            SurfaceWaterKind::Lake
+        } else {
+            SurfaceWaterKind::DryLand
+        }
+    });
+    let effective_water = derived
+        .map(|pick| pick.water)
+        .or(l0_water)
+        .unwrap_or(SurfaceWaterKind::DryLand);
+    let is_ocean = effective_water == SurfaceWaterKind::Ocean;
+    let is_dry_land = effective_water == SurfaceWaterKind::DryLand;
+    let is_unresolved_detail = derived
+        .zip(l0_water)
+        .is_some_and(|(pick, coarse)| pick.water != coarse);
+    let (surface_label, surface_accent) = match effective_water {
+        SurfaceWaterKind::Ocean => ("海洋", DomainAccent::Ocean),
+        SurfaceWaterKind::Lake => ("内陆湖泊", DomainAccent::Hydro),
+        SurfaceWaterKind::DryLand => ("陆地", DomainAccent::Terrain),
     };
+    let effective_elevation_m = derived
+        .map(|pick| pick.elevation_m)
+        .or_else(|| scalar_at(&surface_elevation_m_field_id()));
 
     let metric_label = |ui: &mut egui::Ui, label: &str| {
         ui.label(
@@ -2917,8 +2945,22 @@ pub fn show_spherical_hover_panel(
                 Some(DomainAccent::Terrain),
                 Some("位置与地形"),
                 |ui| {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         theme::status_pill(ui, surface_label, surface_accent);
+                        if let Some(pick) = derived {
+                            theme::status_pill(
+                                ui,
+                                &format!("L{}", pick.level),
+                                DomainAccent::Primary,
+                            );
+                        }
+                        if is_unresolved_detail {
+                            theme::status_pill(
+                                ui,
+                                super::field::localization::UNRESOLVED_DETAIL_BADGE,
+                                DomainAccent::Warn,
+                            );
+                        }
                         ui.label(
                             egui::RichText::new(format!("#{}", cell.raw()))
                                 .monospace()
@@ -2934,20 +2976,42 @@ pub fn show_spherical_hover_panel(
                             metric_label(ui, "地理坐标");
                             ui.monospace(format!("{lat_str}  {lon_str}"));
                             ui.end_row();
-                            if let Some(elev) = scalar_at(&surface_elevation_m_field_id()) {
-                                metric_label(
-                                    ui,
-                                    if is_ocean {
-                                        "海底水深"
-                                    } else {
-                                        "海拔高程"
-                                    },
-                                );
-                                ui.monospace(format!("{elev:+.0} m"));
+                            if let Some(elev) = effective_elevation_m {
+                                if is_ocean && elev <= 0.0 {
+                                    metric_label(ui, "海底水深");
+                                    ui.monospace(format!("{:.0} m", (-elev).max(0.0)));
+                                } else if is_ocean {
+                                    metric_label(ui, "海底高程");
+                                    ui.monospace(format!("{elev:+.0} m"));
+                                } else {
+                                    metric_label(
+                                        ui,
+                                        if derived.is_some() {
+                                            "床面高程"
+                                        } else {
+                                            "海拔高程"
+                                        },
+                                    );
+                                    ui.monospace(format!("{elev:+.0} m"));
+                                }
                                 ui.end_row();
                             }
-                            if let Some(slope) = scalar_at(&surface_terrain_slope_deg_field_id()) {
-                                if !is_ocean {
+                            if let Some((surface_m, depth_m)) =
+                                derived.and_then(|pick| pick.initialized_water_m)
+                            {
+                                if effective_water == SurfaceWaterKind::Lake {
+                                    metric_label(ui, "湖面高程");
+                                    ui.monospace(format!("{surface_m:+.0} m"));
+                                    ui.end_row();
+                                    metric_label(ui, "湖水深度");
+                                    ui.monospace(format!("{depth_m:.0} m"));
+                                    ui.end_row();
+                                }
+                            }
+                            if is_dry_land {
+                                if let Some(slope) =
+                                    scalar_at_index(&surface_terrain_slope_deg_field_id(), dry_idx)
+                                {
                                     metric_label(ui, "地形坡度");
                                     ui.monospace(format!("{slope:.2}°"));
                                     ui.end_row();
@@ -2976,7 +3040,15 @@ pub fn show_spherical_hover_panel(
                                     ui.label(layer.short_label());
                                 });
                                 let value = format_composite_layer_probe(
-                                    layer, idx, is_ocean, month, &catalog, climate,
+                                    layer,
+                                    idx,
+                                    dry_idx,
+                                    effective_water,
+                                    month,
+                                    presentation.document().surface_for_ui(),
+                                    water_kinds,
+                                    &catalog,
+                                    climate,
                                 );
                                 ui.monospace(value);
                                 ui.end_row();
@@ -2986,8 +3058,8 @@ pub fn show_spherical_hover_panel(
             }
 
             // 3. Climate & Biome Classification
-            let koppen = category_label_at(&circulation_koppen_climate_field_id());
-            let biome = category_label_at(&potential_biome_field_id());
+            let koppen = category_label_at_index(&circulation_koppen_climate_field_id(), dry_idx);
+            let biome = category_label_at_index(&potential_biome_field_id(), dry_idx);
             if koppen.is_some() || biome.is_some() {
                 ui.add_space(2.0);
                 theme::section_card(
@@ -2996,10 +3068,10 @@ pub fn show_spherical_hover_panel(
                     Some("气候与生态分区"),
                     |ui| {
                         if let Some((raw, name)) = koppen {
-                            let (swatch_raw, display_name) = if is_ocean {
-                                (0u32, "海洋".to_owned())
-                            } else {
-                                (raw, name)
+                            let (swatch_raw, display_name) = match effective_water {
+                                SurfaceWaterKind::Ocean => (0u32, "海洋".to_owned()),
+                                SurfaceWaterKind::Lake => (0u32, "内陆湖泊".to_owned()),
+                                SurfaceWaterKind::DryLand => (raw, name),
                             };
                             ui.horizontal(|ui| {
                                 let pal = crate::view::built_in_palette(PaletteId::Koppen);
@@ -3012,7 +3084,7 @@ pub fn show_spherical_hover_panel(
                             });
                         }
                         if let Some((raw, name)) = biome {
-                            if !is_ocean {
+                            if is_dry_land {
                                 ui.horizontal(|ui| {
                                     let pal = crate::view::built_in_palette(PaletteId::Biome);
                                     super::field::color_swatch(
@@ -3021,6 +3093,16 @@ pub fn show_spherical_hover_panel(
                                     );
                                     metric_label(ui, "植被");
                                     ui.label(egui::RichText::new(name).strong());
+                                });
+                            } else {
+                                ui.horizontal(|ui| {
+                                    metric_label(ui, "植被");
+                                    ui.label(
+                                        egui::RichText::new(
+                                            super::field::localization::BIOME_WATER,
+                                        )
+                                        .color(theme::rgb(p.ink_secondary)),
+                                    );
                                 });
                             }
                         }
@@ -3108,7 +3190,11 @@ pub fn show_spherical_hover_panel(
                                                 .values()
                                                 .get(idx)
                                         })
-                                        .map(|row| row[m] * 365.0)
+                                        .map(|row| {
+                                            climatological_annual_total_mm(
+                                                &[row[m]; CLIMATE_MONTH_COUNT],
+                                            )
+                                        })
                                     {
                                         metric_label(ui, &format!("{}月降水率", m + 1));
                                         ui.label(
@@ -3125,19 +3211,42 @@ pub fn show_spherical_hover_panel(
                                     ui.monospace(format!("{p:.0} mm/年"));
                                     ui.end_row();
                                 }
-                                if let Some(oro) = scalar_at(
-                                    &circulation_annual_orographic_precipitation_mm_field_id(),
-                                ) {
-                                    if !is_ocean {
+                                if is_dry_land {
+                                    if let Some(oro) = scalar_at_index(
+                                        &circulation_annual_orographic_precipitation_mm_field_id(),
+                                        dry_idx,
+                                    ) {
                                         metric_label(ui, "地形雨贡献");
                                         ui.monospace(format!("{oro:.0} mm/年"));
                                         ui.end_row();
                                     }
                                 }
-                                if let Some(rh) =
-                                    scalar_at(&circulation_mean_relative_humidity_pct_field_id())
-                                {
-                                    metric_label(ui, "相对湿度");
+                                let rh_display = month
+                                    .and_then(|m| {
+                                        let clim = climate?;
+                                        let q = clim
+                                            .fields()
+                                            .monthly_specific_humidity()
+                                            .values()
+                                            .get(idx)?[m];
+                                        let t = clim
+                                            .fields()
+                                            .monthly_air_temperature_c()
+                                            .values()
+                                            .get(idx)?[m];
+                                        Some(crate::app::composite_overlay::monthly_relative_humidity_pct(q, t))
+                                    })
+                                    .or_else(|| {
+                                        scalar_at(&circulation_mean_relative_humidity_pct_field_id())
+                                    });
+                                if let Some(rh) = rh_display {
+                                    metric_label(
+                                        ui,
+                                        &month.map_or_else(
+                                            || "相对湿度".to_owned(),
+                                            |m| format!("{}月相对湿度", m + 1),
+                                        ),
+                                    );
                                     ui.monospace(format!("{rh:.0}%"));
                                     ui.end_row();
                                 }
@@ -3148,17 +3257,19 @@ pub fn show_spherical_hover_panel(
                                     ui.monospace(format!("{wb:+.0} mm/年"));
                                     ui.end_row();
                                 }
-                                if !is_ocean {
-                                    if let Some(ar) =
-                                        scalar_at(&circulation_aridity_index_field_id())
-                                    {
+                                if is_dry_land {
+                                    if let Some(ar) = scalar_at_index(
+                                        &circulation_aridity_index_field_id(),
+                                        dry_idx,
+                                    ) {
                                         metric_label(ui, "干燥度 P/PET");
                                         ui.monospace(format!("{ar:.2}"));
                                         ui.end_row();
                                     }
-                                    if let Some(ro) =
-                                        scalar_at(&circulation_budyko_runoff_mm_field_id())
-                                    {
+                                    if let Some(ro) = scalar_at_index(
+                                        &circulation_budyko_runoff_mm_field_id(),
+                                        dry_idx,
+                                    ) {
                                         metric_label(ui, "Budyko 径流");
                                         ui.monospace(format!("{ro:.0} mm/年"));
                                         ui.end_row();
@@ -3324,27 +3435,35 @@ fn format_vector_compass(vec: [f32; 2], unit: &str) -> String {
     format!("{speed:.1} {unit} {}", DIRS[sector])
 }
 
+#[allow(clippy::too_many_arguments)]
 fn format_composite_layer_probe(
     layer: CompositeOverlayLayer,
     idx: usize,
-    is_ocean: bool,
+    dry_idx: usize,
+    effective_water: crate::world::natural::SurfaceWaterKind,
     month: Option<usize>,
+    surface: &crate::world::spatial::SphericalSurfaceSnapshot,
+    water_kinds: Option<&[u32]>,
     catalog: &crate::view::FieldCatalog<'_>,
     climate: Option<&crate::world::natural::GlobalCirculationSnapshot>,
 ) -> String {
     use crate::world::natural::*;
-    if layer.is_land_only() && is_ocean {
-        return "（海洋已透明）".to_owned();
+    if layer.is_land_only() && effective_water != SurfaceWaterKind::DryLand {
+        return "（水面已透明）".to_owned();
     }
-    if layer.is_ocean_only() && !is_ocean {
-        return "（陆地已透明）".to_owned();
+    if layer.is_ocean_only() && effective_water != SurfaceWaterKind::Ocean {
+        return if effective_water == SurfaceWaterKind::Lake {
+            "（湖泊已透明）".to_owned()
+        } else {
+            "（陆地已透明）".to_owned()
+        };
     }
-    let scalar = |id| {
+    let scalar_at = |id, cell_idx: usize| {
         catalog
             .get(&id)
             .and_then(|e| e.view())
             .and_then(|v| v.scalar_values())
-            .and_then(|s| s.get(idx).copied())
+            .and_then(|s| s.get(cell_idx).copied())
     };
     match layer {
         CompositeOverlayLayer::Temperature => month
@@ -3353,20 +3472,22 @@ fn format_composite_layer_probe(
                     .and_then(|c| c.fields().monthly_air_temperature_c().values().get(idx))
                     .map(|row| row[m])
             })
-            .or_else(|| scalar(circulation_mean_air_temperature_c_field_id()))
+            .or_else(|| scalar_at(circulation_mean_air_temperature_c_field_id(), idx))
             .map_or_else(|| "—".to_owned(), |v| format!("{v:+.1} °C")),
         CompositeOverlayLayer::Precipitation => month
             .and_then(|m| {
                 climate
                     .and_then(|c| c.fields().monthly_precipitation_mm_day().values().get(idx))
-                    .map(|row| row[m] * 365.0)
+                    .map(|row| {
+                        climatological_annual_total_mm(&[row[m]; CLIMATE_MONTH_COUNT]) as f32
+                    })
             })
-            .or_else(|| scalar(circulation_annual_precipitation_mm_field_id()))
+            .or_else(|| scalar_at(circulation_annual_precipitation_mm_field_id(), idx))
             .map_or_else(|| "—".to_owned(), |v| format!("{v:.0} mm/年")),
         CompositeOverlayLayer::Koppen => catalog
             .get(&circulation_koppen_climate_field_id())
             .and_then(|e| {
-                let raw = e.view()?.category_values()?.get(idx).copied()?;
+                let raw = e.view()?.category_values()?.get(dry_idx).copied()?;
                 let key = e.schema().category_labels.get(&raw)?;
                 Some(localized_field_key(key).into_owned())
             })
@@ -3374,64 +3495,101 @@ fn format_composite_layer_probe(
         CompositeOverlayLayer::Biome => catalog
             .get(&potential_biome_field_id())
             .and_then(|e| {
-                let raw = e.view()?.category_values()?.get(idx).copied()?;
+                let raw = e.view()?.category_values()?.get(dry_idx).copied()?;
                 let key = e.schema().category_labels.get(&raw)?;
                 Some(localized_field_key(key).into_owned())
             })
             .unwrap_or_else(|| "—".to_owned()),
         CompositeOverlayLayer::SnowIce => {
             if let Some(clim) = climate {
-                if is_ocean {
-                    let sst = if let Some(m) = month {
-                        clim.fields().monthly_sea_surface_temperature_c().values()[idx][m]
-                    } else {
-                        clim.fields().monthly_sea_surface_temperature_c().values()[idx]
-                            .iter()
-                            .copied()
-                            .sum::<f32>()
-                            / CLIMATE_MONTH_COUNT as f32
-                    };
-                    if sst <= -1.8 {
-                        format!("海冰 ({sst:+.1} °C)")
-                    } else {
-                        format!("无海冰 ({sst:+.1} °C)")
+                match effective_water {
+                    SurfaceWaterKind::Ocean => {
+                        let sst = if let Some(m) = month {
+                            clim.fields().monthly_sea_surface_temperature_c().values()[idx][m]
+                        } else {
+                            clim.fields().monthly_sea_surface_temperature_c().values()[idx]
+                                .iter()
+                                .copied()
+                                .sum::<f32>()
+                                / CLIMATE_MONTH_COUNT as f32
+                        };
+                        if sst <= crate::app::composite_overlay::SEA_ICE_FREEZING_C {
+                            format!("海冰 ({sst:+.1} °C)")
+                        } else {
+                            format!("无海冰 ({sst:+.1} °C)")
+                        }
                     }
-                } else {
-                    let t = if let Some(m) = month {
-                        clim.fields().monthly_air_temperature_c().values()[idx][m]
-                    } else {
-                        clim.fields().monthly_air_temperature_c().values()[idx]
-                            .iter()
-                            .copied()
-                            .sum::<f32>()
-                            / CLIMATE_MONTH_COUNT as f32
-                    };
-                    if t <= 0.0 {
-                        format!("积雪/冻结 ({t:+.1} °C)")
-                    } else {
-                        format!("无雪 ({t:+.1} °C)")
+                    SurfaceWaterKind::Lake => {
+                        let t = if let Some(m) = month {
+                            clim.fields().monthly_air_temperature_c().values()[idx][m]
+                        } else {
+                            clim.fields().monthly_air_temperature_c().values()[idx]
+                                .iter()
+                                .copied()
+                                .sum::<f32>()
+                                / CLIMATE_MONTH_COUNT as f32
+                        };
+                        if t <= 0.0 {
+                            format!("湖冰 ({t:+.1} °C)")
+                        } else {
+                            format!("无湖冰 ({t:+.1} °C)")
+                        }
+                    }
+                    SurfaceWaterKind::DryLand => {
+                        let t = if let Some(m) = month {
+                            clim.fields().monthly_air_temperature_c().values()[dry_idx][m]
+                        } else {
+                            clim.fields().monthly_air_temperature_c().values()[dry_idx]
+                                .iter()
+                                .copied()
+                                .sum::<f32>()
+                                / CLIMATE_MONTH_COUNT as f32
+                        };
+                        if t <= 0.0 {
+                            format!("积雪/冻结 ({t:+.1} °C)")
+                        } else {
+                            format!("无雪 ({t:+.1} °C)")
+                        }
                     }
                 }
             } else {
                 "—".to_owned()
             }
         }
-        CompositeOverlayLayer::Aridity => scalar(circulation_aridity_index_field_id())
+        CompositeOverlayLayer::Aridity => scalar_at(circulation_aridity_index_field_id(), dry_idx)
             .map_or_else(|| "—".to_owned(), |v| format!("{v:.2}")),
-        CompositeOverlayLayer::RelativeHumidity => {
-            scalar(circulation_mean_relative_humidity_pct_field_id())
-                .map_or_else(|| "—".to_owned(), |v| format!("{v:.0}%"))
+        CompositeOverlayLayer::RelativeHumidity => month
+            .and_then(|m| {
+                let clim = climate?;
+                let q = clim
+                    .fields()
+                    .monthly_specific_humidity()
+                    .values()
+                    .get(idx)?[m];
+                let t = clim
+                    .fields()
+                    .monthly_air_temperature_c()
+                    .values()
+                    .get(idx)?[m];
+                Some(crate::app::composite_overlay::monthly_relative_humidity_pct(q, t))
+            })
+            .or_else(|| scalar_at(circulation_mean_relative_humidity_pct_field_id(), idx))
+            .map_or_else(|| "—".to_owned(), |v| format!("{v:.0}%")),
+        CompositeOverlayLayer::WaterBalance => {
+            scalar_at(circulation_water_balance_mm_field_id(), idx)
+                .map_or_else(|| "—".to_owned(), |v| format!("{v:+.0} mm/年"))
         }
-        CompositeOverlayLayer::WaterBalance => scalar(circulation_water_balance_mm_field_id())
-            .map_or_else(|| "—".to_owned(), |v| format!("{v:+.0} mm/年")),
-        CompositeOverlayLayer::Runoff => scalar(circulation_budyko_runoff_mm_field_id())
-            .map_or_else(|| "—".to_owned(), |v| format!("{v:.0} mm/年")),
-        CompositeOverlayLayer::OrographicRain => {
-            scalar(circulation_annual_orographic_precipitation_mm_field_id())
+        CompositeOverlayLayer::Runoff => {
+            scalar_at(circulation_budyko_runoff_mm_field_id(), dry_idx)
                 .map_or_else(|| "—".to_owned(), |v| format!("{v:.0} mm/年"))
         }
+        CompositeOverlayLayer::OrographicRain => scalar_at(
+            circulation_annual_orographic_precipitation_mm_field_id(),
+            dry_idx,
+        )
+        .map_or_else(|| "—".to_owned(), |v| format!("{v:.0} mm/年")),
         CompositeOverlayLayer::MonsoonReversal => {
-            scalar(circulation_monsoon_reversal_m_s_field_id())
+            scalar_at(circulation_monsoon_reversal_m_s_field_id(), idx)
                 .map_or_else(|| "—".to_owned(), |v| format!("{v:.1} m/s"))
         }
         CompositeOverlayLayer::PressureHeight => month
@@ -3445,20 +3603,39 @@ fn format_composite_layer_probe(
                     })
                     .map(|row| row[m])
             })
-            .or_else(|| scalar(circulation_july_pressure_height_m_field_id()))
+            .or_else(|| scalar_at(circulation_july_pressure_height_m_field_id(), idx))
             .map_or_else(|| "—".to_owned(), |v| format!("{v:+.1} m")),
         CompositeOverlayLayer::StormTrack => {
-            scalar(circulation_eady_storm_activity_per_day_field_id())
+            scalar_at(circulation_eady_storm_activity_per_day_field_id(), idx)
                 .map_or_else(|| "—".to_owned(), |v| format!("{v:.2} /天"))
         }
-        CompositeOverlayLayer::SstAnomaly => scalar(circulation_sst_zonal_anomaly_c_field_id())
+        CompositeOverlayLayer::SstAnomaly => month
+            .and_then(|m| {
+                let clim = climate?;
+                let n = surface.cells().len();
+                let is_ocean_cells: Vec<bool> = (0..n)
+                    .map(|i| water_kinds.is_some_and(|wk| wk[i] == SurfaceWaterKind::Ocean as u32))
+                    .collect();
+                Some(
+                    crate::app::composite_overlay::monthly_sst_zonal_anomaly_for_cell(
+                        surface,
+                        clim,
+                        &is_ocean_cells,
+                        m,
+                        idx,
+                    ),
+                )
+            })
+            .or_else(|| scalar_at(circulation_sst_zonal_anomaly_c_field_id(), idx))
             .map_or_else(|| "—".to_owned(), |v| format!("{v:+.1} °C")),
         CompositeOverlayLayer::SshAnomaly => {
-            scalar(circulation_sea_surface_height_anomaly_m_field_id())
+            scalar_at(circulation_sea_surface_height_anomaly_m_field_id(), idx)
                 .map_or_else(|| "—".to_owned(), |v| format!("{v:+.2} m"))
         }
-        CompositeOverlayLayer::TerrainSlope => scalar(surface_terrain_slope_deg_field_id())
-            .map_or_else(|| "—".to_owned(), |v| format!("{v:.2}°")),
+        CompositeOverlayLayer::TerrainSlope => {
+            scalar_at(surface_terrain_slope_deg_field_id(), dry_idx)
+                .map_or_else(|| "—".to_owned(), |v| format!("{v:.2}°"))
+        }
     }
 }
 
@@ -3892,6 +4069,31 @@ pub fn derived_pick_rows(
             format!("{depth:.precision$} {unit}"),
         ));
     }
+    if pick.water != l0_water {
+        rows.push((
+            super::field::localization::UNRESOLVED_DETAIL_LABEL.into(),
+            super::field::localization::UNRESOLVED_DETAIL_VALUE.into(),
+        ));
+    }
+    let fill_id = presentation.layers().fill().field_id();
+    let is_ocean_only_fill = fill_id
+        == &crate::world::natural::circulation_sst_zonal_anomaly_c_field_id()
+        || fill_id == &crate::world::natural::circulation_sea_surface_height_anomaly_m_field_id();
+    let is_land_only_fill = fill_id
+        == &crate::world::natural::circulation_koppen_climate_field_id()
+        || fill_id == &crate::world::natural::circulation_aridity_index_field_id()
+        || fill_id == &crate::world::natural::circulation_budyko_runoff_mm_field_id()
+        || fill_id
+            == &crate::world::natural::circulation_annual_orographic_precipitation_mm_field_id()
+        || fill_id == &crate::world::natural::surface_terrain_slope_deg_field_id();
+    let masked_out = (is_land_only_fill && pick.water != SurfaceWaterKind::DryLand)
+        || (is_ocean_only_fill && pick.water != SurfaceWaterKind::Ocean);
+    if masked_out {
+        rows.push((
+            super::field::localization::DERIVED_MASK_EXCLUDED_LABEL.into(),
+            super::field::localization::DERIVED_MASK_EXCLUDED_VALUE.into(),
+        ));
+    }
     Ok(rows)
 }
 
@@ -4135,9 +4337,14 @@ fn build_spherical_inspector_model_with_diagnostics(
             {
                 let value =
                     format_field_value(fill, index).ok_or(SphericalUiError::EntityValueMissing)?;
+                let display_value = value
+                    .category_label_key
+                    .as_deref()
+                    .map(|key| localized_field_key(key).into_owned())
+                    .unwrap_or(value.text);
                 rows.push(SphericalInspectorRow {
                     label: "填色值",
-                    value: value.text,
+                    value: display_value,
                 });
                 rows.push(SphericalInspectorRow {
                     label: "填色单位",

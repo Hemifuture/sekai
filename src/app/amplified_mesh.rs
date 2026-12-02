@@ -286,13 +286,26 @@ impl ScreenMapper {
         }
     }
 
-    /// Shifts `x` by whole seam wraps until it lies nearest `reference`,
-    /// so seam-straddling geometry measures contiguously on the map.
-    fn unwrap_x_toward(&self, reference: f64, x: f64) -> f64 {
-        if let ScreenMapper::Map { wrap_px, .. } = self {
-            if *wrap_px > 0.0 {
-                let offset = ((x - reference) / wrap_px).round();
-                return x - offset * wrap_px;
+    /// Shifts `x` by whole local-parallel seam wraps until it lies nearest
+    /// `reference`, so seam-straddling geometry measures contiguously on both
+    /// Equirectangular and latitude-tapered Equal Earth maps.
+    fn unwrap_x_toward(&self, reference_dir: UnitVector3, reference: f64, x: f64) -> f64 {
+        if let ScreenMapper::Map {
+            projection,
+            wrap_px,
+            ..
+        } = self
+        {
+            let bounds = projection.bounds();
+            let bounds_width = bounds.max_x() - bounds.min_x();
+            let local_wrap_px = if bounds_width > 0.0 {
+                *wrap_px * (projection.local_x_period(reference_dir) / bounds_width)
+            } else {
+                *wrap_px
+            };
+            if local_wrap_px > 0.0 {
+                let offset = ((x - reference) / local_wrap_px).round();
+                return x - offset * local_wrap_px;
             }
         }
         x
@@ -363,8 +376,8 @@ impl ScreenMapper {
         let a = self.screen(center)?;
         let b = self.screen(offset(u)?)?;
         let c = self.screen(offset(v)?)?;
-        let b = [self.unwrap_x_toward(a[0], b[0]), b[1]];
-        let c = [self.unwrap_x_toward(a[0], c[0]), c[1]];
+        let b = [self.unwrap_x_toward(center, a[0], b[0]), b[1]];
+        let c = [self.unwrap_x_toward(center, a[0], c[0]), c[1]];
         let doubled = ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])).abs();
         let legs = [
             (b[0] - a[0]).hypot(b[1] - a[1]),
@@ -995,7 +1008,10 @@ fn build_batch(context: &AmplifiedDetailContext, batch: &DetailBatch) -> Option<
         let corner = directions[triangle[0] as usize];
         directions.push(corner);
         colors.push(flat_color(context, &readings[leaf]));
-        dry_sources.push(readings[leaf].dry_source.map_or(0, |cell| cell.raw() + 1));
+        dry_sources.push(crate::view::encode_amplified_source(
+            readings[leaf].water,
+            readings[leaf].dry_source,
+        ));
         owner_cells.push(readings[leaf].cell.raw());
         triangle[0] = provoking;
     }
@@ -1864,9 +1880,18 @@ mod tests {
                     let rows = derived_pick_rows(&published, &pick).unwrap();
                     let gpu_owner = mesh.dry_sources[tri[0] as usize];
                     if sample.water == SurfaceWaterKind::DryLand {
-                        assert_eq!(gpu_owner as usize, sample.source_cell + 1);
-                        assert_eq!(gpu_owner, cell.raw() + 1);
-                        assert_eq!(pick.dry_source.unwrap().raw() + 1, gpu_owner);
+                        assert_eq!(
+                            gpu_owner as usize,
+                            sample.source_cell + crate::view::AMPLIFIED_SOURCE_DRY_BASE as usize
+                        );
+                        assert_eq!(
+                            gpu_owner,
+                            cell.raw() + crate::view::AMPLIFIED_SOURCE_DRY_BASE
+                        );
+                        assert_eq!(
+                            pick.dry_source.unwrap().raw() + crate::view::AMPLIFIED_SOURCE_DRY_BASE,
+                            gpu_owner
+                        );
                         assert!(rows.iter().any(|(label, _)| label == BIOME_BASIS));
                         for label in [BIOME_MONTHLY_RAIN, BIOME_MONTHLY_TEMP] {
                             assert_eq!(
@@ -1880,13 +1905,22 @@ mod tests {
                             );
                         }
                     } else {
-                        assert_eq!(gpu_owner, 0);
+                        let expected_source = if sample.water == SurfaceWaterKind::Lake {
+                            crate::view::AMPLIFIED_SOURCE_LAKE
+                        } else {
+                            crate::view::AMPLIFIED_SOURCE_OCEAN
+                        };
+                        assert_eq!(gpu_owner, expected_source);
                         assert_eq!(rows[0].1, BIOME_WATER);
                     }
                     eprintln!(
                         "source={i} leaf={:?} pick={:?}",
                         sample.water,
-                        &rows[..if gpu_owner == 0 { 1 } else { 4 }]
+                        &rows[..if gpu_owner < crate::view::AMPLIFIED_SOURCE_DRY_BASE {
+                            1
+                        } else {
+                            4
+                        }]
                     );
                 }
             }

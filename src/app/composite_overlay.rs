@@ -1,10 +1,14 @@
 //! Pure presentation compositor for multi-selected semi-transparent data
 //! overlays and Voronoi-edge isolines.
 //!
-//! Emits two RGBA slots per Voronoi cell — `[cell * 2 + 0]` (fine-LOD dry land)
-//! and `[cell * 2 + 1]` (fine-LOD water) — so coastal peninsulas, islands, and
-//! bays follow the amplified LOD subdivision shoreline with 100% coverage and
-//! zero cross-coastline bleed.
+//! Emits four RGBA slots per Voronoi cell (`COMPOSITE_SLOTS_PER_CELL = 4`):
+//! - `[cell * 4 + 0]` = fine-LOD dry land (land-only + global layers)
+//! - `[cell * 4 + 1]` = fine-LOD ocean (ocean-only + global layers)
+//! - `[cell * 4 + 2]` = fine-LOD inland lake (global layers + air-temp lake ice)
+//! - `[cell * 4 + 3]` = coarse fallback cell (resolved from the cell's coarse water class)
+//!
+//! This keeps coastal peninsulas, islands, bays, and inland lakes aligned with
+//! the amplified LOD shoreline with zero cross-coastline or lake-vs-ocean bleed.
 
 use crate::app::PublishedSphericalPresentation;
 use crate::view::{
@@ -23,14 +27,18 @@ use crate::world::natural::{
     circulation_mean_air_temperature_c_field_id, circulation_mean_relative_humidity_pct_field_id,
     circulation_monsoon_reversal_m_s_field_id, circulation_sea_surface_height_anomaly_m_field_id,
     circulation_sst_zonal_anomaly_c_field_id, circulation_water_balance_mm_field_id,
-    classify_koppen_peel_2007, potential_biome_field_id, saturation_specific_humidity_kg_kg,
-    surface_elevation_m_field_id, surface_terrain_slope_deg_field_id, surface_water_kind_field_id,
-    SurfaceWaterKind, CLIMATE_MONTH_COUNT,
+    classify_koppen_peel_2007, climatological_annual_total_mm, potential_biome_field_id,
+    saturation_specific_humidity_kg_kg, surface_elevation_m_field_id,
+    surface_terrain_slope_deg_field_id, surface_water_kind_field_id, SurfaceWaterKind,
+    CLIMATE_MONTH_COUNT,
 };
 use crate::world::spatial::SphericalSurfaceSnapshot;
 
+/// Per-cell RGBA slot stride in `composite_colors` (`[DryLand, Ocean, Lake, Coarse]`).
+pub(crate) const COMPOSITE_SLOTS_PER_CELL: usize = 4;
+
 /// Sea-ice freezing point of standard seawater (°C) for seasonal ice cover mask.
-const SEA_ICE_FREEZING_C: f32 = -1.8;
+pub(crate) const SEA_ICE_FREEZING_C: f32 = -1.8;
 const SNOW_COVER_RGB: [f32; 3] = [0.82, 0.85, 0.87];
 const SEA_ICE_RGB: [f32; 3] = [0.72, 0.80, 0.86];
 
@@ -55,9 +63,20 @@ fn composite_over(acc: &mut [f32; 4], rgb: [f32; 3], alpha: f32) {
     acc[3] = a + acc[3] * inv;
 }
 
-/// Builds the dual-slot per-cell linear RGBA composite buffer (`2 * cell_count`):
-/// - `[cell * 2 + 0]` = fine-LOD dry-land composite (land + global layers)
-/// - `[cell * 2 + 1]` = fine-LOD water composite (ocean + global layers)
+/// Applies one global atmospheric overlay color to DryLand, Ocean, and Lake slots.
+#[inline]
+fn composite_over_all_surfaces(accum: &mut [[f32; 4]], cell: usize, rgb: [f32; 3], alpha: f32) {
+    let base = cell * COMPOSITE_SLOTS_PER_CELL;
+    composite_over(&mut accum[base], rgb, alpha);
+    composite_over(&mut accum[base + 1], rgb, alpha);
+    composite_over(&mut accum[base + 2], rgb, alpha);
+}
+
+/// Builds the 4-slot per-cell linear RGBA composite buffer (`4 * cell_count`):
+/// - `[cell * 4 + 0]` = fine-LOD dry-land composite (land + global layers)
+/// - `[cell * 4 + 1]` = fine-LOD ocean composite (ocean + global layers)
+/// - `[cell * 4 + 2]` = fine-LOD lake composite (global layers + air-temp lake ice)
+/// - `[cell * 4 + 3]` = coarse fallback cell composite (selected by coarse water class)
 ///
 /// Returns `None` when no translucent layer is active.
 pub(crate) fn build_composite_overlay_rgba(
@@ -84,22 +103,34 @@ pub(crate) fn build_composite_overlay_rgba(
         .get(&surface_elevation_m_field_id())
         .and_then(|e| e.view())
         .and_then(|v| v.scalar_values());
-    let is_ocean: Vec<bool> = (0..n)
+    let coarse_water: Vec<SurfaceWaterKind> = (0..n)
         .map(|i| {
             if let Some(wk) = water_kinds {
-                wk[i] == SurfaceWaterKind::Ocean as u32
+                match wk[i] {
+                    v if v == SurfaceWaterKind::Ocean as u32 => SurfaceWaterKind::Ocean,
+                    v if v == SurfaceWaterKind::Lake as u32 => SurfaceWaterKind::Lake,
+                    _ => SurfaceWaterKind::DryLand,
+                }
             } else if let Some(el) = elevation {
-                el[i] < 0.0
+                if el[i] < 0.0 {
+                    SurfaceWaterKind::Ocean
+                } else {
+                    SurfaceWaterKind::DryLand
+                }
             } else {
-                false
+                SurfaceWaterKind::DryLand
             }
         })
         .collect();
+    let is_ocean: Vec<bool> = coarse_water
+        .iter()
+        .map(|&w| w == SurfaceWaterKind::Ocean)
+        .collect();
 
     let month_idx = selected_month.map(|m| m.min(CLIMATE_MONTH_COUNT - 1));
-    let monthly_sst_zonal = if active_layers.contains(&CompositeOverlayLayer::SstAnomaly) {
+    let monthly_sst_anomalies = if active_layers.contains(&CompositeOverlayLayer::SstAnomaly) {
         if let (Some(m), Some(clim)) = (month_idx, climate) {
-            Some(zonal_mean_sst_for_month(surface, clim, &is_ocean, m))
+            Some(monthly_sst_zonal_anomalies(surface, clim, &is_ocean, m))
         } else {
             None
         }
@@ -107,8 +138,8 @@ pub(crate) fn build_composite_overlay_rgba(
         None
     };
 
-    // Dual-slot premultiplied accumulator: [i * 2 + 0] = Land, [i * 2 + 1] = Water.
-    let mut accum = vec![[0.0_f32; 4]; n * 2];
+    // 4-slot premultiplied accumulator: [DryLand, Ocean, Lake, CoarseFallback].
+    let mut accum = vec![[0.0_f32; 4]; n * COMPOSITE_SLOTS_PER_CELL];
     let opacity = layer_opacity.clamp(0.10, 0.95);
 
     let scalar_slice = |id| {
@@ -138,34 +169,24 @@ pub(crate) fn build_composite_overlay_rgba(
                 let pal = built_in_palette(PaletteId::Temperature);
                 if let (Some(m), Some(clim)) = (month_idx, climate) {
                     let temps = clim.fields().monthly_air_temperature_c().values();
-                    for i in 0..n {
+                    for (i, row) in temps.iter().enumerate().take(n) {
                         let c = sample_palette(
                             pal,
-                            normalize(
-                                temps[i][m],
-                                TEMPERATURE_DISPLAY_MIN_C,
-                                TEMPERATURE_DISPLAY_MAX_C,
-                            ),
+                            normalize(row[m], TEMPERATURE_DISPLAY_MIN_C, TEMPERATURE_DISPLAY_MAX_C),
                         )
                         .components();
-                        composite_over(&mut accum[i * 2], [c[0], c[1], c[2]], opacity);
-                        composite_over(&mut accum[i * 2 + 1], [c[0], c[1], c[2]], opacity);
+                        composite_over_all_surfaces(&mut accum, i, [c[0], c[1], c[2]], opacity);
                     }
                 } else if let Some(vals) =
                     scalar_slice(circulation_mean_air_temperature_c_field_id())
                 {
-                    for i in 0..n {
+                    for (i, &val) in vals.iter().enumerate().take(n) {
                         let c = sample_palette(
                             pal,
-                            normalize(
-                                vals[i],
-                                TEMPERATURE_DISPLAY_MIN_C,
-                                TEMPERATURE_DISPLAY_MAX_C,
-                            ),
+                            normalize(val, TEMPERATURE_DISPLAY_MIN_C, TEMPERATURE_DISPLAY_MAX_C),
                         )
                         .components();
-                        composite_over(&mut accum[i * 2], [c[0], c[1], c[2]], opacity);
-                        composite_over(&mut accum[i * 2 + 1], [c[0], c[1], c[2]], opacity);
+                        composite_over_all_surfaces(&mut accum, i, [c[0], c[1], c[2]], opacity);
                     }
                 }
             }
@@ -173,27 +194,27 @@ pub(crate) fn build_composite_overlay_rgba(
                 let pal = built_in_palette(PaletteId::Precipitation);
                 if let (Some(m), Some(clim)) = (month_idx, climate) {
                     let precip = clim.fields().monthly_precipitation_mm_day().values();
-                    for i in 0..n {
-                        let annual_rate = (precip[i][m] * 365.0).max(0.0);
+                    for (i, row) in precip.iter().enumerate().take(n) {
+                        let annual_rate =
+                            (climatological_annual_total_mm(&[row[m]; CLIMATE_MONTH_COUNT]) as f32)
+                                .max(0.0);
                         let c = sample_palette(
                             pal,
                             normalize(annual_rate, 0.0, PRECIPITATION_DISPLAY_MAX_MM_YR),
                         )
                         .components();
-                        composite_over(&mut accum[i * 2], [c[0], c[1], c[2]], opacity);
-                        composite_over(&mut accum[i * 2 + 1], [c[0], c[1], c[2]], opacity);
+                        composite_over_all_surfaces(&mut accum, i, [c[0], c[1], c[2]], opacity);
                     }
                 } else if let Some(vals) =
                     scalar_slice(circulation_annual_precipitation_mm_field_id())
                 {
-                    for i in 0..n {
+                    for (i, &val) in vals.iter().enumerate().take(n) {
                         let c = sample_palette(
                             pal,
-                            normalize(vals[i], 0.0, PRECIPITATION_DISPLAY_MAX_MM_YR),
+                            normalize(val, 0.0, PRECIPITATION_DISPLAY_MAX_MM_YR),
                         )
                         .components();
-                        composite_over(&mut accum[i * 2], [c[0], c[1], c[2]], opacity);
-                        composite_over(&mut accum[i * 2 + 1], [c[0], c[1], c[2]], opacity);
+                        composite_over_all_surfaces(&mut accum, i, [c[0], c[1], c[2]], opacity);
                     }
                 }
             }
@@ -219,7 +240,11 @@ pub(crate) fn build_composite_overlay_rgba(
                     }
                     if cat != 0 {
                         let c = category_color(cat, pal).components();
-                        composite_over(&mut accum[i * 2], [c[0], c[1], c[2]], opacity);
+                        composite_over(
+                            &mut accum[i * COMPOSITE_SLOTS_PER_CELL],
+                            [c[0], c[1], c[2]],
+                            opacity,
+                        );
                     }
                 }
             }
@@ -229,17 +254,25 @@ pub(crate) fn build_composite_overlay_rgba(
                 if let Some(cats) = category_slice(potential_biome_field_id()) {
                     for i in 0..n {
                         let c = category_color(cats[i], pal).components();
-                        composite_over(&mut accum[i * 2], [c[0], c[1], c[2]], opacity);
+                        composite_over(
+                            &mut accum[i * COMPOSITE_SLOTS_PER_CELL],
+                            [c[0], c[1], c[2]],
+                            opacity,
+                        );
                     }
                 }
             }
             CompositeOverlayLayer::SnowIce => {
-                // Land slot uses air temperature snow cover; Water slot uses SST sea-ice!
+                // Land slot: air-temp snow cover.
+                // Ocean slot: SST freezing mask modulated by overlying air temperature
+                // (since liquid mixed-layer SST is clamped at -2.0 °C under thick pack ice).
+                // Lake slot: freshwater lake ice driven by air temperature <= 0 °C.
                 if let Some(clim) = climate {
                     let temps = clim.fields().monthly_air_temperature_c().values();
                     let ssts = clim.fields().monthly_sea_surface_temperature_c().values();
                     let m = month_idx.unwrap_or(0);
                     for i in 0..n {
+                        let base = i * COMPOSITE_SLOTS_PER_CELL;
                         let t = if month_idx.is_some() {
                             temps[i][m]
                         } else {
@@ -248,9 +281,14 @@ pub(crate) fn build_composite_overlay_rgba(
                         if t <= 0.0 {
                             let strength = ((-t) / 10.0).clamp(0.25, 1.0);
                             composite_over(
-                                &mut accum[i * 2],
+                                &mut accum[base],
                                 SNOW_COVER_RGB,
                                 opacity * 0.95 * strength,
+                            );
+                            composite_over(
+                                &mut accum[base + 2],
+                                SEA_ICE_RGB,
+                                opacity * 0.90 * strength,
                             );
                         }
                         let sst = if month_idx.is_some() {
@@ -259,9 +297,9 @@ pub(crate) fn build_composite_overlay_rgba(
                             ssts[i].iter().copied().sum::<f32>() / CLIMATE_MONTH_COUNT as f32
                         };
                         if sst <= SEA_ICE_FREEZING_C {
-                            let strength = ((SEA_ICE_FREEZING_C - sst) / 3.0).clamp(0.35, 1.0);
+                            let strength = ((-t).max(0.0) / 15.0).clamp(0.40, 1.0);
                             composite_over(
-                                &mut accum[i * 2 + 1],
+                                &mut accum[base + 1],
                                 SEA_ICE_RGB,
                                 opacity * 0.95 * strength,
                             );
@@ -277,7 +315,11 @@ pub(crate) fn build_composite_overlay_rgba(
                         let c =
                             sample_palette(pal, normalize(vals[i], 0.0, ARIDITY_INDEX_DISPLAY_MAX))
                                 .components();
-                        composite_over(&mut accum[i * 2], [c[0], c[1], c[2]], opacity);
+                        composite_over(
+                            &mut accum[i * COMPOSITE_SLOTS_PER_CELL],
+                            [c[0], c[1], c[2]],
+                            opacity,
+                        );
                     }
                 }
             }
@@ -287,41 +329,33 @@ pub(crate) fn build_composite_overlay_rgba(
                     let q = clim.fields().monthly_specific_humidity().values();
                     let t = clim.fields().monthly_air_temperature_c().values();
                     for i in 0..n {
-                        let q_sat = saturation_specific_humidity_kg_kg(f64::from(t[i][m]));
-                        let rh = if q_sat > 1e-9 {
-                            (f64::from(q[i][m]) / q_sat * 100.0).clamp(0.0, 100.0) as f32
-                        } else {
-                            0.0
-                        };
+                        let rh = monthly_relative_humidity_pct(q[i][m], t[i][m]);
                         let c = sample_palette(pal, normalize(rh, 0.0, 100.0)).components();
-                        composite_over(&mut accum[i * 2], [c[0], c[1], c[2]], opacity);
-                        composite_over(&mut accum[i * 2 + 1], [c[0], c[1], c[2]], opacity);
+                        composite_over_all_surfaces(&mut accum, i, [c[0], c[1], c[2]], opacity);
                     }
                 } else if let Some(vals) =
                     scalar_slice(circulation_mean_relative_humidity_pct_field_id())
                 {
-                    for i in 0..n {
-                        let c = sample_palette(pal, normalize(vals[i], 0.0, 100.0)).components();
-                        composite_over(&mut accum[i * 2], [c[0], c[1], c[2]], opacity);
-                        composite_over(&mut accum[i * 2 + 1], [c[0], c[1], c[2]], opacity);
+                    for (i, &val) in vals.iter().enumerate().take(n) {
+                        let c = sample_palette(pal, normalize(val, 0.0, 100.0)).components();
+                        composite_over_all_surfaces(&mut accum, i, [c[0], c[1], c[2]], opacity);
                     }
                 }
             }
             CompositeOverlayLayer::WaterBalance => {
                 let pal = built_in_palette(PaletteId::Anomaly);
                 if let Some(vals) = scalar_slice(circulation_water_balance_mm_field_id()) {
-                    for i in 0..n {
+                    for (i, &val) in vals.iter().enumerate().take(n) {
                         let c = sample_palette(
                             pal,
                             normalize(
-                                vals[i],
+                                val,
                                 -WATER_BALANCE_DISPLAY_RADIUS_MM_YR,
                                 WATER_BALANCE_DISPLAY_RADIUS_MM_YR,
                             ),
                         )
                         .components();
-                        composite_over(&mut accum[i * 2], [c[0], c[1], c[2]], opacity);
-                        composite_over(&mut accum[i * 2 + 1], [c[0], c[1], c[2]], opacity);
+                        composite_over_all_surfaces(&mut accum, i, [c[0], c[1], c[2]], opacity);
                     }
                 }
             }
@@ -335,7 +369,11 @@ pub(crate) fn build_composite_overlay_rgba(
                             normalize(vals[i], 0.0, BUDYKO_RUNOFF_DISPLAY_MAX_MM_YR),
                         )
                         .components();
-                        composite_over(&mut accum[i * 2], [c[0], c[1], c[2]], opacity);
+                        composite_over(
+                            &mut accum[i * COMPOSITE_SLOTS_PER_CELL],
+                            [c[0], c[1], c[2]],
+                            opacity,
+                        );
                     }
                 }
             }
@@ -351,21 +389,24 @@ pub(crate) fn build_composite_overlay_rgba(
                             normalize(vals[i], 0.0, PRECIPITATION_DISPLAY_MAX_MM_YR),
                         )
                         .components();
-                        composite_over(&mut accum[i * 2], [c[0], c[1], c[2]], opacity);
+                        composite_over(
+                            &mut accum[i * COMPOSITE_SLOTS_PER_CELL],
+                            [c[0], c[1], c[2]],
+                            opacity,
+                        );
                     }
                 }
             }
             CompositeOverlayLayer::MonsoonReversal => {
                 let pal = built_in_palette(PaletteId::Sequential);
                 if let Some(vals) = scalar_slice(circulation_monsoon_reversal_m_s_field_id()) {
-                    for i in 0..n {
+                    for (i, &val) in vals.iter().enumerate().take(n) {
                         let c = sample_palette(
                             pal,
-                            normalize(vals[i], 0.0, MONSOON_REVERSAL_DISPLAY_MAX_M_S),
+                            normalize(val, 0.0, MONSOON_REVERSAL_DISPLAY_MAX_M_S),
                         )
                         .components();
-                        composite_over(&mut accum[i * 2], [c[0], c[1], c[2]], opacity);
-                        composite_over(&mut accum[i * 2 + 1], [c[0], c[1], c[2]], opacity);
+                        composite_over_all_surfaces(&mut accum, i, [c[0], c[1], c[2]], opacity);
                     }
                 }
             }
@@ -376,34 +417,32 @@ pub(crate) fn build_composite_overlay_rgba(
                         .fields()
                         .monthly_lower_atmosphere_height_anomaly_m()
                         .values();
-                    for i in 0..n {
+                    for (i, row) in h.iter().enumerate().take(n) {
                         let c = sample_palette(
                             pal,
                             normalize(
-                                h[i][m],
+                                row[m],
                                 -PRESSURE_HEIGHT_DISPLAY_RADIUS_M,
                                 PRESSURE_HEIGHT_DISPLAY_RADIUS_M,
                             ),
                         )
                         .components();
-                        composite_over(&mut accum[i * 2], [c[0], c[1], c[2]], opacity);
-                        composite_over(&mut accum[i * 2 + 1], [c[0], c[1], c[2]], opacity);
+                        composite_over_all_surfaces(&mut accum, i, [c[0], c[1], c[2]], opacity);
                     }
                 } else if let Some(vals) =
                     scalar_slice(circulation_july_pressure_height_m_field_id())
                 {
-                    for i in 0..n {
+                    for (i, &val) in vals.iter().enumerate().take(n) {
                         let c = sample_palette(
                             pal,
                             normalize(
-                                vals[i],
+                                val,
                                 -PRESSURE_HEIGHT_DISPLAY_RADIUS_M,
                                 PRESSURE_HEIGHT_DISPLAY_RADIUS_M,
                             ),
                         )
                         .components();
-                        composite_over(&mut accum[i * 2], [c[0], c[1], c[2]], opacity);
-                        composite_over(&mut accum[i * 2 + 1], [c[0], c[1], c[2]], opacity);
+                        composite_over_all_surfaces(&mut accum, i, [c[0], c[1], c[2]], opacity);
                     }
                 }
             }
@@ -411,36 +450,36 @@ pub(crate) fn build_composite_overlay_rgba(
                 let pal = built_in_palette(PaletteId::Sequential);
                 if let Some(vals) = scalar_slice(circulation_eady_storm_activity_per_day_field_id())
                 {
-                    for i in 0..n {
+                    for (i, &val) in vals.iter().enumerate().take(n) {
                         let c = sample_palette(
                             pal,
-                            normalize(vals[i], 0.0, EADY_STORM_DISPLAY_MAX_PER_DAY),
+                            normalize(val, 0.0, EADY_STORM_DISPLAY_MAX_PER_DAY),
                         )
                         .components();
-                        composite_over(&mut accum[i * 2], [c[0], c[1], c[2]], opacity);
-                        composite_over(&mut accum[i * 2 + 1], [c[0], c[1], c[2]], opacity);
+                        composite_over_all_surfaces(&mut accum, i, [c[0], c[1], c[2]], opacity);
                     }
                 }
             }
             CompositeOverlayLayer::SstAnomaly => {
-                // Water slot ONLY — coastal bays inside coarse-land cells inherit coastal SST!
+                // Ocean slot ONLY (slot 1) — coastal coarse-land cells inherit adjacent
+                // ocean SST anomaly so fine-LOD coastal bays match annual SST without land bleed.
                 let pal = built_in_palette(PaletteId::Anomaly);
-                if let (Some(m), Some(clim), Some(zonal)) = (month_idx, climate, &monthly_sst_zonal)
-                {
-                    let ssts = clim.fields().monthly_sea_surface_temperature_c().values();
+                if let Some(anoms) = &monthly_sst_anomalies {
                     for i in 0..n {
-                        let band = latitude_band(surface.cells()[i].centroid.components()[2]);
-                        let anom = ssts[i][m] - zonal[band];
                         let c = sample_palette(
                             pal,
                             normalize(
-                                anom,
+                                anoms[i],
                                 -SST_ANOMALY_DISPLAY_RADIUS_C,
                                 SST_ANOMALY_DISPLAY_RADIUS_C,
                             ),
                         )
                         .components();
-                        composite_over(&mut accum[i * 2 + 1], [c[0], c[1], c[2]], opacity);
+                        composite_over(
+                            &mut accum[i * COMPOSITE_SLOTS_PER_CELL + 1],
+                            [c[0], c[1], c[2]],
+                            opacity,
+                        );
                     }
                 } else if let Some(vals) = scalar_slice(circulation_sst_zonal_anomaly_c_field_id())
                 {
@@ -454,12 +493,16 @@ pub(crate) fn build_composite_overlay_rgba(
                             ),
                         )
                         .components();
-                        composite_over(&mut accum[i * 2 + 1], [c[0], c[1], c[2]], opacity);
+                        composite_over(
+                            &mut accum[i * COMPOSITE_SLOTS_PER_CELL + 1],
+                            [c[0], c[1], c[2]],
+                            opacity,
+                        );
                     }
                 }
             }
             CompositeOverlayLayer::SshAnomaly => {
-                // Water slot ONLY.
+                // Ocean slot ONLY (slot 1).
                 let pal = built_in_palette(PaletteId::Anomaly);
                 if let Some(vals) =
                     scalar_slice(circulation_sea_surface_height_anomaly_m_field_id())
@@ -474,12 +517,16 @@ pub(crate) fn build_composite_overlay_rgba(
                             ),
                         )
                         .components();
-                        composite_over(&mut accum[i * 2 + 1], [c[0], c[1], c[2]], opacity);
+                        composite_over(
+                            &mut accum[i * COMPOSITE_SLOTS_PER_CELL + 1],
+                            [c[0], c[1], c[2]],
+                            opacity,
+                        );
                     }
                 }
             }
             CompositeOverlayLayer::TerrainSlope => {
-                // Land slot ONLY.
+                // Land slot ONLY (slot 0).
                 let pal = built_in_palette(PaletteId::Sequential);
                 if let Some(vals) = scalar_slice(surface_terrain_slope_deg_field_id()) {
                     for i in 0..n {
@@ -488,11 +535,26 @@ pub(crate) fn build_composite_overlay_rgba(
                             normalize(vals[i], 0.0, TERRAIN_SLOPE_DISPLAY_MAX_DEG),
                         )
                         .components();
-                        composite_over(&mut accum[i * 2], [c[0], c[1], c[2]], opacity);
+                        composite_over(
+                            &mut accum[i * COMPOSITE_SLOTS_PER_CELL],
+                            [c[0], c[1], c[2]],
+                            opacity,
+                        );
                     }
                 }
             }
         }
+    }
+
+    // Fill slot 3 (coarse fallback) from each cell's coarse water class.
+    for (i, &water) in coarse_water.iter().enumerate() {
+        let base = i * COMPOSITE_SLOTS_PER_CELL;
+        let src = match water {
+            SurfaceWaterKind::DryLand => base,
+            SurfaceWaterKind::Ocean => base + 1,
+            SurfaceWaterKind::Lake => base + 2,
+        };
+        accum[base + 3] = accum[src];
     }
 
     // Unpremultiply for straight-alpha GPU blend state.
@@ -507,6 +569,57 @@ pub(crate) fn build_composite_overlay_rgba(
         }
     }
     Some(accum)
+}
+
+/// Computes relative humidity (%) for one cell/month from specific humidity and air temperature.
+pub(crate) fn monthly_relative_humidity_pct(q: f32, temp_c: f32) -> f32 {
+    let q_sat = saturation_specific_humidity_kg_kg(f64::from(temp_c));
+    if q_sat > 1e-9 {
+        (f64::from(q) / q_sat * 100.0).clamp(0.0, 100.0) as f32
+    } else {
+        0.0
+    }
+}
+
+/// Computes monthly zonal SST anomaly (°C) for one cell (propagating adjacent ocean anomalies
+/// onto coastal coarse-land cells so fine-LOD coastal bays match the composite overlay).
+pub(crate) fn monthly_sst_zonal_anomaly_for_cell(
+    surface: &SphericalSurfaceSnapshot,
+    climate: &crate::world::natural::GlobalCirculationSnapshot,
+    is_ocean: &[bool],
+    month: usize,
+    cell: usize,
+) -> f32 {
+    let zonal = zonal_mean_sst_for_month(surface, climate, is_ocean, month);
+    let ssts = climate
+        .fields()
+        .monthly_sea_surface_temperature_c()
+        .values();
+    if is_ocean.get(cell).copied().unwrap_or(false) {
+        let band = latitude_band(surface.cells()[cell].centroid.components()[2]);
+        return ssts[cell][month] - zonal[band];
+    }
+    // Coastal fallback: average adjacent ocean cells' anomalies.
+    let mut sum = 0.0_f32;
+    let mut count = 0u32;
+    for &edge_id in &surface.cells()[cell].boundary_edges {
+        let edge = &surface.edges()[edge_id.raw() as usize];
+        let nb = if edge.cells[0].raw() as usize == cell {
+            edge.cells[1].raw() as usize
+        } else {
+            edge.cells[0].raw() as usize
+        };
+        if is_ocean.get(nb).copied().unwrap_or(false) {
+            let band = latitude_band(surface.cells()[nb].centroid.components()[2]);
+            sum += ssts[nb][month] - zonal[band];
+            count += 1;
+        }
+    }
+    if count > 0 {
+        sum / count as f32
+    } else {
+        0.0
+    }
 }
 
 /// Extracts discrete Voronoi-edge cartographic isolines:
@@ -613,5 +726,60 @@ fn zonal_mean_sst_for_month(
             mean[b] = (sum[b] / weight[b]) as f32;
         }
     }
+    // Fill any land-locked latitude band (e.g., polar continent) from the nearest ocean band.
+    for b in 0..SST_LAT_BANDS {
+        if weight[b] > 0.0 {
+            continue;
+        }
+        if let Some(nearest) = (0..SST_LAT_BANDS)
+            .filter(|&k| weight[k] > 0.0)
+            .min_by_key(|&k| k.abs_diff(b))
+        {
+            mean[b] = mean[nearest];
+        }
+    }
     mean
+}
+
+/// Computes per-cell monthly zonal SST anomaly (°C) for the ocean slot, propagating
+/// adjacent ocean anomalies onto coastal coarse-land cells so fine-LOD coastal bays
+/// never show land-temperature artifacts.
+fn monthly_sst_zonal_anomalies(
+    surface: &SphericalSurfaceSnapshot,
+    climate: &crate::world::natural::GlobalCirculationSnapshot,
+    is_ocean: &[bool],
+    month: usize,
+) -> Vec<f32> {
+    let n = surface.cells().len();
+    let zonal = zonal_mean_sst_for_month(surface, climate, is_ocean, month);
+    let ssts = climate
+        .fields()
+        .monthly_sea_surface_temperature_c()
+        .values();
+    let mut anoms = vec![0.0_f32; n];
+    for i in 0..n {
+        if is_ocean[i] {
+            let band = latitude_band(surface.cells()[i].centroid.components()[2]);
+            anoms[i] = ssts[i][month] - zonal[band];
+        }
+    }
+    let mut nb_sum = vec![0.0_f32; n];
+    let mut nb_cnt = vec![0u32; n];
+    for edge in surface.edges() {
+        let a = edge.cells[0].raw() as usize;
+        let b = edge.cells[1].raw() as usize;
+        if !is_ocean[a] && is_ocean[b] {
+            nb_sum[a] += anoms[b];
+            nb_cnt[a] += 1;
+        } else if is_ocean[a] && !is_ocean[b] {
+            nb_sum[b] += anoms[a];
+            nb_cnt[b] += 1;
+        }
+    }
+    for i in 0..n {
+        if nb_cnt[i] > 0 {
+            anoms[i] = nb_sum[i] / nb_cnt[i] as f32;
+        }
+    }
+    anoms
 }

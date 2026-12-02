@@ -111,9 +111,12 @@ impl Valleys {
         }
     }
     pub(crate) fn sample(&self, point: [f64; 2]) -> [f32; 2] {
-        let x = point[0].rem_euclid(self.width);
+        let mut x = point[0].rem_euclid(self.width);
+        if x >= self.width {
+            x = 0.0;
+        }
         let y = point[1];
-        let bx = (x / BIN).floor() as usize;
+        let bx = ((x / BIN).floor() as usize).min(self.cols - 1);
         let by = ((y / BIN).floor() as isize).clamp(0, self.rows as isize - 1) as usize;
         let bin = by * self.cols + bx;
         let start = self.bin_offsets[bin] as usize;
@@ -190,5 +193,19 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn antimeridian_negative_epsilon_wraps_without_panicking() {
+        let lines = crate::river_geometry::river_geometry(
+            &crate::river_geometry::tests::fixture(),
+            25.,
+            2048.,
+        );
+        let v = Valleys::new(&lines, 25., 4., [2048., 1024.]);
+        let south_pole_y = (v.rows as f64) * BIN - 0.5;
+        let wrapped = v.sample([-1.0e-17, south_pole_y]);
+        let origin = v.sample([0.0, south_pole_y]);
+        assert_eq!(wrapped.map(f32::to_bits), origin.map(f32::to_bits));
     }
 }

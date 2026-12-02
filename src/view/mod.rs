@@ -59,11 +59,16 @@ pub(crate) use river_selection::select_river_reaches;
 pub use spherical_camera::{
     GlobeCamera, MapCamera, MapScreenTransform, SphericalPresentationViewState, SphericalViewMode,
 };
+pub(crate) use spherical_mesh::encode_amplified_source;
 pub use spherical_mesh::{
     project_amplified_map, project_unit_direction, river_width_vectors, AmplifiedMapVertex,
     AmplifiedSurfaceMesh, GlobeVertex, PreparedGlobeMesh, PreparedProjectedMap,
     ProjectedEdgeSegment, ProjectedMapVertex, RiverPolylineSegment, RiverWidthVectors,
     SphericalMeshBudgets, SphericalMeshError,
+};
+#[cfg(test)]
+pub(crate) use spherical_mesh::{
+    AMPLIFIED_SOURCE_DRY_BASE, AMPLIFIED_SOURCE_LAKE, AMPLIFIED_SOURCE_OCEAN,
 };
 pub use spherical_picking::{
     intersect_unit_sphere, RayError, RaySphereHit, SphericalEntityLocator, SphericalPickingError,

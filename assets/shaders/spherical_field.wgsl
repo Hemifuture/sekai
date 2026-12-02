@@ -146,7 +146,7 @@ fn vs_map_composite(
 ) -> VertexOutput {
     var output: VertexOutput;
     output.position = frame.transform * vec4<f32>(position, 0.0, 1.0);
-    output.color = composite_colors[cell * 2u];
+    output.color = composite_colors[cell * 4u + 3u];
     return output;
 }
 
@@ -157,7 +157,7 @@ fn vs_globe_composite(
 ) -> VertexOutput {
     var output: VertexOutput;
     output.position = frame.transform * vec4<f32>(position, 1.0);
-    output.color = composite_colors[cell * 2u];
+    output.color = composite_colors[cell * 4u + 3u];
     return output;
 }
 
@@ -167,23 +167,27 @@ fn fs_fill(input: VertexOutput) -> @location(0) vec4<f32> {
 }
 
 fn leaf_color(terrain: vec4<f32>, dry_source: u32, owner_cell: u32) -> vec4<f32> {
-    if frame.amplified_mode == 2u && dry_source != 0u {
-        return decode_fill_color(dry_source - 1u);
+    // dry_source encoding (SSOT in view::spherical_mesh):
+    //   0u     = Ocean fine leaf
+    //   1u     = Inland lake fine leaf
+    //   >= 2u  = Dry-land fine leaf belonging to source cell (dry_source - 2u)
+    if frame.amplified_mode == 2u && dry_source >= 2u {
+        return decode_fill_color(dry_source - 2u);
     }
     if frame.amplified_mode == 3u && dry_source == 0u {
         return decode_fill_color(owner_cell);
-    }
-    if frame.amplified_mode == 1u && frame.field_kind == 1u && dry_source != 0u {
-        return decode_fill_color(dry_source - 1u);
     }
     return vec4<f32>(srgb_to_linear(terrain.rgb), terrain.a);
 }
 
 fn decode_amplified_composite(dry_source: u32, owner_cell: u32) -> vec4<f32> {
-    if dry_source != 0u {
-        return composite_colors[(dry_source - 1u) * 2u];
+    if dry_source >= 2u {
+        return composite_colors[(dry_source - 2u) * 4u];
     }
-    return composite_colors[owner_cell * 2u + 1u];
+    if dry_source == 1u {
+        return composite_colors[owner_cell * 4u + 2u];
+    }
+    return composite_colors[owner_cell * 4u + 1u];
 }
 
 @vertex

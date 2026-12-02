@@ -70,7 +70,7 @@ impl From<crate::generators::natural::DerivedReading> for DetailReading {
     fn from(reading: crate::generators::natural::DerivedReading) -> Self {
         Self {
             cell: reading.cell,
-            dry_source: None,
+            dry_source: (reading.water == SurfaceWaterKind::DryLand).then_some(reading.cell),
             value: DisplayElevation {
                 elevation_m: reading.value.elevation_m,
             },
