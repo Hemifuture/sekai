@@ -74,7 +74,7 @@ impl AtlasTerrainGenerator {
     /// Generate an atomically complete current state from a recipe's author seed.
     ///
     /// Errors and cancellation publish no intermediate terrain, water or climate.
-    /// Lake evaporation/groundwater and solid evolution remain explicitly unmodeled.
+    /// Lakes apply Priestley–Taylor surface evaporation; groundwater and solid evolution remain unmodeled.
     pub fn generate(
         request: &AtlasTerrainRequest,
         cancellation: &BuildCancellation,

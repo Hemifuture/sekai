@@ -18,14 +18,14 @@ use crate::world::spatial::{dot, SphericalSurfaceSnapshot, SurfaceRef, UnitVecto
 use crate::world::CellId;
 
 /// Identity version for fixed-bed water classes, material prior and current runoff.
-/// Version 7 adds flood-connected fine-scale lake reachability (`LakeMap`) eliminating
-/// Delaunay-edge cuts and disconnected puddles.
-pub const ATLAS_TERRAIN_MODEL_VERSION: u32 = 7;
+/// Version 8 aligns cell fan quadrature with `cell.centroid`, prunes zero-area lake
+/// priors, reconciles `land_ocean`/sites with resolved fine quadrature, and tightens
+/// `LakeMap` spillway and marine-boundary gating.
+pub const ATLAS_TERRAIN_MODEL_VERSION: u32 = 8;
 /// Atomic Atlas product epoch.
-/// Version 18 upgrades the diagnostic seasonal climate solver with symmetric
-/// Gauss–Seidel coarse V-cycle preconditioning, Eisenstat–Walker adaptive
-/// Newton moisture forcing, and inexact intermediate EBM Picard tolerances.
-pub const ATLAS_CURRENT_VERSION: u32 = 18;
+/// Version 19 pairs terrain model v8 with spillway-filtered lake outlet selection and
+/// Köppen EF permanent ice-cap suppression of liquid surface river channelization.
+pub const ATLAS_CURRENT_VERSION: u32 = 19;
 /// Measured Atlas Standard C2 face resolution (2026-11-20 work-grid comparisons).
 pub(crate) const ATLAS_STANDARD_CLIMATE_FACE_RESOLUTION: u16 = 16;
 /// Keep the measured Standard FAS grid independently of the fine work resolution.
@@ -204,6 +204,25 @@ impl AtlasSiteWater {
             lakes,
             lake_surfaces,
         }
+    }
+
+    /// Rewrites site lake bindings, `LakeMap` leaves, and lake surfaces after pruning
+    /// unresolved zero-area lake priors.
+    pub(crate) fn prune_lakes(&mut self, remap: &[Option<usize>], new_surfaces: Vec<f64>) {
+        for slot in &mut self.sites {
+            if let Some(AtlasSiteBody::Lake { lake, surface_m }) = *slot {
+                *slot = remap
+                    .get(lake)
+                    .copied()
+                    .flatten()
+                    .map(|new_id| AtlasSiteBody::Lake {
+                        lake: new_id,
+                        surface_m,
+                    });
+            }
+        }
+        self.lakes.remap_lakes(remap);
+        self.lake_surfaces = new_surfaces;
     }
 
     /// A negative bed is marine only in a component reached by a submerged ocean source.
@@ -588,6 +607,28 @@ impl AtlasTerrainSnapshot {
             water_surface_elevation_m: level,
             source_cell,
         }
+    }
+
+    /// Maps each cell index to a canonical routing node so all cells of a multi-cell lake
+    /// share one node during cartographic Horton main-stem river selection.
+    pub(crate) fn lake_canonical_cells(&self) -> Vec<u32> {
+        let mut rep = vec![None::<u32>; self.lakes.len()];
+        for (i, body) in self.site_water.sites.iter().enumerate() {
+            if let Some(AtlasSiteBody::Lake { lake, .. }) = *body {
+                if rep[lake].is_none() {
+                    rep[lake] = Some(i as u32);
+                }
+            }
+        }
+        self.site_water
+            .sites
+            .iter()
+            .enumerate()
+            .map(|(i, body)| match *body {
+                Some(AtlasSiteBody::Lake { lake, .. }) => rep[lake].unwrap_or(i as u32),
+                _ => i as u32,
+            })
+            .collect()
     }
 
     /// Check source binding, actual current stock and resolved flow conservation.

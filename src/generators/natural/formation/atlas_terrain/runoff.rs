@@ -179,34 +179,54 @@ fn current_routing(
             .or_else(|| flood_parent[i].map(|p| CellId::from_raw(p as u32)));
     }
 
-    // 3. Route each lake to its lowest-filled non-lake outlet (guaranteed acyclic because
-    //    `filled[outlet] < min_{u in lake} filled[u]`).
+    // 3. Route each lake to its lowest-filled valid non-lake spillway (guaranteed acyclic
+    //    because `filled[outlet] < min_{u in lake} filled[u]`). Valid spillways
+    //    (`potential(outlet) <= surface_elevation_m`) are filtered before minimizing `filled`
+    //    so a slightly higher rim cell with fewer Priority-Flood hops never shadows a true
+    //    spillway and falsely turns an exorheic lake into an endorheic sink.
     let mut lake_root = Vec::with_capacity(geometry.lakes.len());
     for (lake, record) in geometry.lakes.iter().enumerate() {
         let member =
             |i: usize| matches!(sites[i], Some(AtlasSiteBody::Lake { lake: l, .. }) if l == lake);
-        let (root, outlet) = (0..n)
-            .filter(|&i| member(i))
-            .flat_map(|i| {
-                site_neighbors(terrain, i)
-                    .iter()
-                    .filter(|&&j| !member(j))
-                    .map(move |&j| (i, j))
-            })
-            .min_by(|a, b| {
-                filled[a.1]
-                    .total_cmp(&filled[b.1])
-                    .then_with(|| potential(a.1).total_cmp(&potential(b.1)))
-                    .then(a.cmp(b))
-            })
-            .ok_or_else(|| AtlasGenerationError::Geometry("lake has no shore".into()))?;
         let min_lake_filled = (0..n)
             .filter(|&i| member(i))
             .map(|i| filled[i])
             .fold(f64::INFINITY, f64::min);
-        if filled[outlet] < min_lake_filled && potential(outlet) <= record.surface_elevation_m {
+        let shore_order = |a: &(usize, usize), b: &(usize, usize)| {
+            filled[a.1]
+                .total_cmp(&filled[b.1])
+                .then_with(|| potential(a.1).total_cmp(&potential(b.1)))
+                .then(a.cmp(b))
+        };
+        let valid_spillway = (0..n)
+            .filter(|&i| member(i))
+            .flat_map(|i| {
+                site_neighbors(terrain, i)
+                    .iter()
+                    .filter(|&&j| {
+                        !member(j)
+                            && filled[j] < min_lake_filled
+                            && potential(j) <= record.surface_elevation_m
+                    })
+                    .map(move |&j| (i, j))
+            })
+            .min_by(shore_order);
+        let root = if let Some((root, outlet)) = valid_spillway {
             receiver[root] = Some(CellId::from_raw(outlet as u32));
-        }
+            root
+        } else {
+            let (root, _) = (0..n)
+                .filter(|&i| member(i))
+                .flat_map(|i| {
+                    site_neighbors(terrain, i)
+                        .iter()
+                        .filter(|&&j| !member(j))
+                        .map(move |&j| (i, j))
+                })
+                .min_by(shore_order)
+                .ok_or_else(|| AtlasGenerationError::Geometry("lake has no shore".into()))?;
+            root
+        };
         let mut queue = VecDeque::from([root]);
         while let Some(i) = queue.pop_front() {
             for &j in site_neighbors(terrain, i) {
@@ -345,12 +365,25 @@ pub(super) fn build_current_runoff(
     }
 
     let is_lake = |i: usize| matches!(geometry.water.sites[i], Some(AtlasSiteBody::Lake { .. }));
+    // Peel, Finlayson & McMahon (2007) Köppen EF ice-cap criterion: where even the
+    // warmest month stays at or below 0 °C, net precipitation discharges as glacial ice
+    // (preserving global water balance above) rather than liquid surface rivers.
+    let is_perennial_ice = |i: usize| {
+        air_temp[i]
+            .iter()
+            .copied()
+            .fold(f32::NEG_INFINITY, f32::max)
+            <= 0.0
+    };
     let threshold = f64::from(spec.river_discharge_threshold_m3_s());
     let mut published = vec![false; n];
     for i in 0..n {
         if receiver[i].is_some() {
             let mean = annual_outflow_sum[i] / CLIMATE_MONTH_COUNT as f64;
-            if mean >= threshold && (!is_lake(i) || lake_of_root[i].is_some()) {
+            if mean >= threshold
+                && (!is_lake(i) || lake_of_root[i].is_some())
+                && !is_perennial_ice(i)
+            {
                 published[i] = true;
             }
         }

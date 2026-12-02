@@ -3,16 +3,23 @@
 /// Selects complete main-stem paths seeded by local LOD, in reach order.
 ///
 /// Inputs are aligned metadata from a validated, single-receiver river network;
-/// `drainage_area_km2` reads the upstream area at each reach origin. Main-stem
-/// tracing follows GRASS `r.stream.order -a`'s Horton rule: greatest Strahler
-/// order, then greatest contributing area (river integrity spec R6). The local
-/// LOD threshold is a display policy, not a hydrological classification.
+/// `drainage_area_km2` reads the upstream area at each reach origin. Optional
+/// `canonical_node` maps every cell of a multi-cell lake to one representative
+/// node so main-stem tracing bridges inflow and outflow reaches seamlessly.
+/// Main-stem tracing follows GRASS `r.stream.order -a`'s Horton rule: greatest
+/// Strahler order, then greatest contributing area (river integrity spec R6).
 pub(crate) fn select_river_reaches(
     cells: &[(u32, u32)],
     orders: &[u8],
     cell_levels: &[u8],
+    canonical_node: Option<&[u32]>,
     drainage_area_km2: impl Fn(usize) -> f32,
 ) -> Vec<bool> {
+    let node_of = |cell: u32| -> usize {
+        canonical_node
+            .and_then(|map| map.get(cell as usize).copied())
+            .unwrap_or(cell) as usize
+    };
     let max_order = orders.iter().copied().max().unwrap_or(0);
     let mut visible: Vec<bool> = cells
         .iter()
@@ -25,8 +32,8 @@ pub(crate) fn select_river_reaches(
     let mut outgoing = vec![None; cell_levels.len()];
     let mut main_incoming: Vec<Option<usize>> = vec![None; cell_levels.len()];
     for (reach, &(from, to)) in cells.iter().enumerate() {
-        outgoing[from as usize] = Some(reach);
-        let preferred = &mut main_incoming[to as usize];
+        outgoing[node_of(from)] = Some(reach);
+        let preferred = &mut main_incoming[node_of(to)];
         let replace = preferred.is_none_or(|previous| {
             orders[reach]
                 .cmp(&orders[previous])
@@ -46,7 +53,7 @@ pub(crate) fn select_river_reaches(
         .collect();
     while let Some(reach) = pending.pop() {
         let (from, to) = cells[reach];
-        for adjacent in [main_incoming[from as usize], outgoing[to as usize]]
+        for adjacent in [main_incoming[node_of(from)], outgoing[node_of(to)]]
             .into_iter()
             .flatten()
         {
@@ -72,7 +79,7 @@ mod tests {
     #[test]
     fn coarse_trunk_retains_one_real_headwater() {
         assert_eq!(
-            select_river_reaches(&CELLS, &ORDERS, &[1; 6], |i| AREAS_KM2[i]),
+            select_river_reaches(&CELLS, &ORDERS, &[1; 6], None, |i| AREAS_KM2[i]),
             vec![true, false, true, true, true]
         );
     }
@@ -85,7 +92,7 @@ mod tests {
         let orders = [1, 2, 2, 3];
         let areas = [100.0, 10.0, 20.0, 131.0];
         assert_eq!(
-            select_river_reaches(&cells, &orders, &[1; 5], |i| areas[i]),
+            select_river_reaches(&cells, &orders, &[1; 5], None, |i| areas[i]),
             vec![false, false, true, true]
         );
     }
@@ -101,12 +108,12 @@ mod tests {
         let levels = [3, 1, 1, 1, 1, 1, 1, 1];
         let expected = vec![true, false, true, true, true, true];
         assert_eq!(
-            select_river_reaches(&cells, &orders, &levels, |_| 10.0),
+            select_river_reaches(&cells, &orders, &levels, None, |_| 10.0),
             expected
         );
         cells.reverse();
         orders.reverse();
-        let mut reversed = select_river_reaches(&cells, &orders, &levels, |_| 10.0);
+        let mut reversed = select_river_reaches(&cells, &orders, &levels, None, |_| 10.0);
         reversed.reverse();
         assert_eq!(reversed, expected);
     }
@@ -114,9 +121,22 @@ mod tests {
     #[test]
     fn deep_selection_restores_tributaries() {
         assert!(
-            select_river_reaches(&CELLS, &ORDERS, &[4; 6], |i| AREAS_KM2[i])
+            select_river_reaches(&CELLS, &ORDERS, &[4; 6], None, |i| AREAS_KM2[i])
                 .into_iter()
                 .all(|visible| visible)
+        );
+    }
+
+    #[test]
+    fn multi_cell_lake_canonical_nodes_bridge_inflow_and_outflow_trunks() {
+        // Inflow 0 -> 1 (lake cell A), outflow 2 (lake cell B) -> 3; cells 1 & 2 share lake node 1.
+        let cells = [(0, 1), (2, 3)];
+        let orders = [1, 2];
+        let areas = [50.0, 80.0];
+        let canonical = [0, 1, 1, 3];
+        assert_eq!(
+            select_river_reaches(&cells, &orders, &[1; 4], Some(&canonical), |i| areas[i]),
+            vec![true, true]
         );
     }
 }

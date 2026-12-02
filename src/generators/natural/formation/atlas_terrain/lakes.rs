@@ -294,6 +294,7 @@ pub(super) fn build_lake_map(
         let total_sub = active_faces.len() * LEAVES_PER_FACE;
         let mut sub_corners: Vec<[LatticeKey; 3]> = Vec::with_capacity(total_sub);
         let mut sub_marine: Vec<bool> = Vec::with_capacity(total_sub);
+        let mut sub_blocked: Vec<bool> = Vec::with_capacity(total_sub);
         let mut sub_edge_map: FxHashMap<(LatticeKey, LatticeKey), [Option<usize>; 2]> =
             FxHashMap::default();
         let mut sub_vertex_map: FxHashMap<LatticeKey, Vec<usize>> = FxHashMap::default();
@@ -306,6 +307,8 @@ pub(super) fn build_lake_map(
             check_cancelled(cancel)?;
             let corners = [tris[3 * face], tris[3 * face + 1], tris[3 * face + 2]];
             let corner_is_lake = corners.map(is_this_lake);
+            let corner_is_downstream = corners.map(is_downstream_or_ocean);
+            let inv_n = 1.0 / f64::from(LATTICE_N);
             for (leaf_i, w_tri) in leaf_weights.iter().enumerate() {
                 let sub_id = local_fi * LEAVES_PER_FACE + leaf_i;
                 let k0 = canonical_vertex_key(corners, w_tri[0]);
@@ -317,18 +320,39 @@ pub(super) fn build_lake_map(
                     f64::from(w_tri[0][1] + w_tri[1][1] + w_tri[2][1]) * inv_3n,
                     f64::from(w_tri[0][2] + w_tri[1][2] + w_tri[2][2]) * inv_3n,
                 ];
-                let is_marine = coast.is_marine(face, centroid_w);
-                sub_marine.push(is_marine);
-
+                // Check marine reachability at centroid and all 3 sub-triangle corners so
+                // coastal lakes never bridge narrow marine inlets whose centroid sits dry.
+                let is_marine = coast.is_marine(face, centroid_w)
+                    || w_tri.iter().any(|w| {
+                        coast.is_marine(
+                            face,
+                            [
+                                f64::from(w[0]) * inv_n,
+                                f64::from(w[1]) * inv_n,
+                                f64::from(w[2]) * inv_n,
+                            ],
+                        )
+                    });
+                // On ring-0 faces touching a lower downstream valley or ocean corner, stop
+                // lake propagation past the Voronoi bisector (`w_downstream > w_lake`) so
+                // lakes terminate at their spillway sill rather than hitting the back Delaunay edge.
                 let lake_weight: f64 = (0..3)
                     .filter(|&c_idx| corner_is_lake[c_idx])
                     .map(|c_idx| centroid_w[c_idx])
                     .sum();
+                let downstream_weight: f64 = (0..3)
+                    .filter(|&c_idx| corner_is_downstream[c_idx])
+                    .map(|c_idx| centroid_w[c_idx])
+                    .sum();
+                let blocked_downstream = downstream_weight > 0.0 && downstream_weight > lake_weight;
+                sub_marine.push(is_marine);
+                sub_blocked.push(blocked_downstream);
 
                 let b0 = bed_sampler.vertex(k0)?;
                 let b1 = bed_sampler.vertex(k1)?;
                 let b2 = bed_sampler.vertex(k2)?;
-                let lake_wet = |bed: f64| bed < surface_m && !(is_marine && bed < 0.0);
+                let lake_wet =
+                    |bed: f64| bed < surface_m && !blocked_downstream && !(is_marine && bed < 0.0);
                 let any_wet = lake_wet(b0) || lake_wet(b1) || lake_wet(b2);
 
                 // Seed BFS at sub-triangles directly touching a coarse lake site of this lake.
@@ -379,7 +403,7 @@ pub(super) fn build_lake_map(
                 if bk < surface_m && !(sub_marine[u] && bk < 0.0) {
                     if let Some(neighbors) = sub_vertex_map.get(&k) {
                         for &v in neighbors {
-                            if !reached[v] && !(sub_marine[v] && bk < 0.0) {
+                            if !reached[v] && !sub_blocked[v] && !(sub_marine[v] && bk < 0.0) {
                                 reached[v] = true;
                                 queue.push_back(v);
                             }
@@ -397,7 +421,7 @@ pub(super) fn build_lake_map(
                     [Some(a), Some(b)] if b == u => a,
                     _ => continue,
                 };
-                if reached[v] {
+                if reached[v] || sub_blocked[v] {
                     continue;
                 }
                 let marine_edge = sub_marine[u] || sub_marine[v];

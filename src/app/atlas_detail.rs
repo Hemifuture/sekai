@@ -1,4 +1,4 @@
-﻿//! Concrete Atlas value source for the existing display subdivision geometry.
+//! Concrete Atlas value source for the existing display subdivision geometry.
 
 use super::atlas_display::AtlasFieldDocument;
 use crate::generators::natural::{
@@ -80,8 +80,8 @@ impl From<crate::generators::natural::DerivedReading> for DetailReading {
     }
 }
 
-/// Maximum Atlas river subdivision tier cached per reach (`0` = global, `3` = fine zoom).
-const ATLAS_RIVER_TIER_MAX: usize = 3;
+/// Maximum Atlas river subdivision tier cached per reach (`0` = global, `2` = fine zoom).
+const ATLAS_RIVER_TIER_MAX: usize = 2;
 /// Lateral displacement fraction of local segment length (Leopold & Wolman 1960 / A6.2).
 const ATLAS_MEANDER_SINUOSITY: f64 = 0.24;
 /// Hard corridor half-width as a fraction of the coarse reach chord (A6.4).
@@ -194,6 +194,7 @@ pub(super) enum DetailEvaluator {
         locator: Arc<SphericalEntityLocator>,
         caps: Vec<f64>,
         rivers: AtlasRiverPaths,
+        lake_canonical: Vec<u32>,
     },
 }
 
@@ -214,12 +215,21 @@ impl DetailEvaluator {
         }
         let caps = source_cell_caps(surface);
         let rivers = AtlasRiverPaths::new(&document);
+        let lake_canonical = document.snapshot().lake_canonical_cells();
         Ok(Self::Atlas {
             document,
             locator,
             caps,
             rivers,
+            lake_canonical,
         })
+    }
+
+    pub(super) fn lake_canonical_cells(&self) -> Option<&[u32]> {
+        match self {
+            Self::Formation(_) => None,
+            Self::Atlas { lake_canonical, .. } => Some(lake_canonical),
+        }
     }
     pub(super) fn cell_count(&self) -> usize {
         match self {
@@ -651,7 +661,57 @@ fn clip_reach_to_fine_shoreline(
     // Inflow to ocean/lake: walk from upstream dry start and stop at the first fine shoreline crossing.
     if from_water == SurfaceWaterKind::DryLand && to_water != SurfaceWaterKind::DryLand {
         let Some(first_wet) = dry_flags.iter().position(|&d| !d) else {
-            let chain: Vec<UnitVector3> = pts.iter().filter_map(|&p| to_unit(p)).collect();
+            // If fine shoreline warping or delta aggradation pushed the target coarse water
+            // site onto dry land, march forward along the arrival tangent (up to one chord
+            // length) to meet and bisect the actual fine shoreline.
+            let mut chain: Vec<UnitVector3> = pts.iter().filter_map(|&p| to_unit(p)).collect();
+            if pts.len() >= 2 {
+                let start = pts[0];
+                let end = pts[pts.len() - 1];
+                let prev = pts[pts.len() - 2];
+                let chord = dot3(start, end).clamp(-1.0, 1.0).acos();
+                let raw_tangent = [
+                    end[0]
+                        - prev[0]
+                        - dot3([end[0] - prev[0], end[1] - prev[1], end[2] - prev[2]], end)
+                            * end[0],
+                    end[1]
+                        - prev[1]
+                        - dot3([end[0] - prev[0], end[1] - prev[1], end[2] - prev[2]], end)
+                            * end[1],
+                    end[2]
+                        - prev[2]
+                        - dot3([end[0] - prev[0], end[1] - prev[1], end[2] - prev[2]], end)
+                            * end[2],
+                ];
+                let tangent = normalize_or(raw_tangent, [0.0, 0.0, 0.0]);
+                let t_len = dot3(tangent, tangent);
+                if chord > 1.0e-7 && t_len > 0.5 {
+                    const EXTEND_STEPS: usize = 16;
+                    let step = chord / EXTEND_STEPS as f64;
+                    let mut last_dry = end;
+                    for k in 1..=EXTEND_STEPS {
+                        let angle = step * k as f64;
+                        let (sa, ca) = angle.sin_cos();
+                        let probe = normalize_or(
+                            [
+                                end[0] * ca + tangent[0] * sa,
+                                end[1] * ca + tangent[1] * sa,
+                                end[2] * ca + tangent[2] * sa,
+                            ],
+                            end,
+                        );
+                        if !is_dry(probe) {
+                            let shore = bisect(last_dry, probe);
+                            if let Some(u) = to_unit(shore) {
+                                chain.push(u);
+                            }
+                            break;
+                        }
+                        last_dry = probe;
+                    }
+                }
+            }
             return if chain.len() >= 2 {
                 vec![chain]
             } else {

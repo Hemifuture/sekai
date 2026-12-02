@@ -88,8 +88,9 @@ struct CellQuadrature {
     lakes: Vec<(usize, f64, f64)>,
 }
 
-/// Integrate one source cell: every fan triangle (site, two adjacent Voronoi
-/// vertices) is split `depth - 1` times and sampled at leaf centres.
+/// Integrate one source cell: every fan triangle (cell centroid, two adjacent Voronoi
+/// vertices) is split `depth - 1` times and sampled at leaf centres, matching
+/// `DetailEvaluator::Atlas` subdivision geometry identically.
 fn integrate_cell(
     fine: &FineTerrain,
     surface: &SphericalSurfaceSnapshot,
@@ -105,7 +106,7 @@ fn integrate_cell(
         surface.vertices()[ring[k % ring.len()].raw() as usize].position
     };
     let mut leaves = (0..source.boundary_vertices.len())
-        .map(|k| [source.site, vertex(k), vertex(k + 1)])
+        .map(|k| [source.centroid, vertex(k), vertex(k + 1)])
         .collect::<Vec<_>>();
     for _ in 1..depth {
         leaves = leaves
@@ -176,7 +177,7 @@ pub(super) fn build_geometry(
     let coast = super::coast::build(fine, &sites, cancellation)?;
     let lakes_map =
         super::lakes::build_lake_map(fine, &sites, &coast, &lake_surface, cancellation)?;
-    let water = AtlasSiteWater::new(sites, coast, lakes_map, lake_surface.clone());
+    let mut water = AtlasSiteWater::new(sites, coast, lakes_map, lake_surface.clone());
     // Rayon is native-only; the browser build integrates cells sequentially.
     #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
     let cell_indices = (0..n).into_par_iter();
@@ -185,7 +186,7 @@ pub(super) fn build_geometry(
     let cells = cell_indices
         .map(|cell| integrate_cell(fine, surface, &water, cell, depth, cancellation))
         .collect::<Result<Vec<_>, _>>()?;
-    let mut lakes = lake_surface
+    let mut raw_lakes = lake_surface
         .iter()
         .map(|&surface_m| AtlasLake {
             surface_elevation_m: surface_m,
@@ -197,14 +198,54 @@ pub(super) fn build_geometry(
             direct_monthly_precipitation_m3_s: [0.0; CLIMATE_MONTH_COUNT],
         })
         .collect::<Vec<_>>();
-    let mut lake_cells = Vec::new();
+    let mut raw_lake_cells = Vec::new();
     for (cell, q) in cells.iter().enumerate() {
         for &(lake, area, volume) in &q.lakes {
-            lakes[lake].area_m2 += area;
-            lakes[lake].volume_m3 += volume;
-            lake_cells.push((cell, lake, area));
+            raw_lakes[lake].area_m2 += area;
+            raw_lakes[lake].volume_m3 += volume;
+            raw_lake_cells.push((cell, lake, area));
         }
     }
+
+    // Prune unresolved zero-area/zero-volume lake priors (below truth quadrature
+    // resolution per 2026-11-03 spec) so they never trap runoff with zero evaporation
+    // or create ghost lakes at deep LOD.
+    let mut remap = vec![None; raw_lakes.len()];
+    let mut lakes = Vec::with_capacity(raw_lakes.len());
+    let mut new_surfaces = Vec::with_capacity(raw_lakes.len());
+    for (old_id, lake) in raw_lakes.into_iter().enumerate() {
+        if lake.area_m2 > 0.0 && lake.volume_m3 > 0.0 {
+            let new_id = lakes.len();
+            remap[old_id] = Some(new_id);
+            new_surfaces.push(lake.surface_elevation_m);
+            lakes.push(lake);
+        }
+    }
+    let lake_cells = if lakes.len() < remap.len() {
+        water.prune_lakes(&remap, new_surfaces);
+        raw_lake_cells
+            .into_iter()
+            .filter_map(|(cell, old_lake, area)| Some((cell, remap[old_lake]?, area)))
+            .collect()
+    } else {
+        raw_lake_cells
+    };
+
+    // Reconcile coarse site water bodies where fine shoreline warping flipped a cell
+    // completely between ocean and dry land, preventing rivers from terminating inland
+    // or ocean currents from leaking onto 100% dry cells.
+    for (slot, q) in water.sites.iter_mut().zip(&cells) {
+        match *slot {
+            Some(AtlasSiteBody::Ocean) if q.ocean_area == 0.0 => {
+                *slot = None;
+            }
+            None if q.ocean_area > 0.0 && q.dry_area == 0.0 && q.lake_area == 0.0 => {
+                *slot = Some(AtlasSiteBody::Ocean);
+            }
+            _ => {}
+        }
+    }
+
     let mean = |f: fn(&CellQuadrature) -> f64| {
         cells
             .iter()
@@ -225,12 +266,13 @@ pub(super) fn build_geometry(
         })
         .collect();
     let fields = AtlasCellFields {
+        // Majority ocean fraction from resolved fine quadrature so climate ocean
+        // currents/SSH never leak onto 100% dry warped coastal cells.
         land_ocean: LandOceanField::from_kinds(
-            water
-                .sites
+            cells
                 .iter()
-                .map(|body| {
-                    if *body == Some(AtlasSiteBody::Ocean) {
+                .map(|q| {
+                    if q.ocean_area > q.dry_area + q.lake_area {
                         LandOceanKind::Ocean
                     } else {
                         LandOceanKind::Land

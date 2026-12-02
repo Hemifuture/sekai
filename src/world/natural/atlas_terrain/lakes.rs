@@ -48,6 +48,42 @@ impl LakeMap {
         self.face_roots.len()
     }
 
+    /// Remaps leaf lake IDs through `remap`, clearing pruned lakes (`None`) to `NO_LAKE`
+    /// and collapsing internal nodes whose children all became empty.
+    pub(crate) fn remap_lakes(&mut self, remap: &[Option<usize>]) {
+        fn rewrite_entry(entry: u32, nodes: &mut [u32], remap: &[Option<usize>]) -> u32 {
+            if entry == NO_LAKE {
+                return NO_LAKE;
+            }
+            if entry & LEAF_BIT != 0 {
+                let old = (entry & !LEAF_BIT) as usize;
+                return remap
+                    .get(old)
+                    .copied()
+                    .flatten()
+                    .map_or(NO_LAKE, |new_id| LakeMap::pack_leaf(Some(new_id)));
+            }
+            let base = entry as usize;
+            let mut all_empty = true;
+            for offset in 0..4 {
+                let updated = rewrite_entry(nodes[base + offset], nodes, remap);
+                nodes[base + offset] = updated;
+                if updated != NO_LAKE {
+                    all_empty = false;
+                }
+            }
+            if all_empty {
+                NO_LAKE
+            } else {
+                entry
+            }
+        }
+
+        for root in &mut self.face_roots {
+            *root = rewrite_entry(*root, &mut self.nodes, remap);
+        }
+    }
+
     /// Returns the connected lake reaching `(face, weights)`, if any.
     ///
     /// Descent matches [`super::coast::CoastMap::cell`] identically: at a shared midpoint
@@ -97,5 +133,30 @@ mod tests {
         assert_eq!(map.lake_at(1, [0.1, 0.7, 0.2]), None);
         assert_eq!(map.lake_at(1, [0.34, 0.33, 0.33]), Some(5));
         assert_eq!(map.lake_at(2, [0.34, 0.33, 0.33]), None);
+    }
+
+    #[test]
+    fn remap_lakes_prunes_removed_lakes_and_collapses_empty_nodes() {
+        let mut roots = vec![NO_LAKE; 3];
+        roots[0] = LakeMap::pack_leaf(Some(0));
+        roots[1] = 0; // split face with lakes 0 (pruned) and 1 (remapped -> 0)
+        roots[2] = 4; // split face with only lake 0 (all pruned -> collapses to NO_LAKE)
+        let nodes = vec![
+            LakeMap::pack_leaf(Some(0)),
+            LakeMap::pack_leaf(Some(1)),
+            NO_LAKE,
+            NO_LAKE,
+            LakeMap::pack_leaf(Some(0)),
+            NO_LAKE,
+            NO_LAKE,
+            NO_LAKE,
+        ];
+        let mut map = LakeMap::from_parts(roots, nodes);
+        map.remap_lakes(&[None, Some(0)]);
+        assert_eq!(map.lake_at(0, [0.34, 0.33, 0.33]), None);
+        assert_eq!(map.lake_at(1, [0.7, 0.2, 0.1]), None);
+        assert_eq!(map.lake_at(1, [0.1, 0.7, 0.2]), Some(0));
+        assert_eq!(map.lake_at(2, [0.7, 0.2, 0.1]), None);
+        assert_eq!(map.face_roots[2], NO_LAKE);
     }
 }

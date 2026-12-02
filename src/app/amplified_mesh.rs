@@ -1122,6 +1122,7 @@ pub(super) fn build_river_polylines(
         &context.river_cells,
         &context.river_orders,
         &selection.cell_levels,
+        context.evaluator.lake_canonical_cells(),
         |reach| context.river_drainage_area_km2[reach],
     );
     let mut polylines = Vec::with_capacity(context.river_cells.len());
