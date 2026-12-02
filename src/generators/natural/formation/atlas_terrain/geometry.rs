@@ -7,10 +7,14 @@ use crate::engine::BuildCancellation;
 use crate::generators::natural::subdivision_children;
 use crate::world::natural::atlas_terrain::{source_corners, AtlasSiteBody, AtlasSiteWater};
 use crate::world::natural::{
-    AtlasCellFields, AtlasLake, BedrockKind, LandOceanField, LandOceanKind, SurfaceWaterKind,
-    CLIMATE_MONTH_COUNT,
+    AtlasCellFields, AtlasLake, AtlasTectonicFields, BedrockKind, BoundaryKind, CrustKind,
+    LandOceanField, LandOceanKind, SurfaceWaterKind, ATLAS_BOUNDARY_CONVERGENCE_THRESHOLD,
+    ATLAS_BOUNDARY_STRENGTH_SCALE, ATLAS_PLATE_VELOCITY_SCALE_CM_PER_YEAR, CLIMATE_MONTH_COUNT,
 };
-use crate::world::spatial::{spherical_triangle_area_unit, SphericalSurfaceSnapshot, UnitVector3};
+use crate::world::spatial::{
+    canonical_east_north_basis, cross, dot, spherical_triangle_area_unit, SphericalSurfaceSnapshot,
+    UnitVector3,
+};
 use civ_atlas_terrain::{FineSurfaceSampler, FineTerrain, Terrain};
 #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
 use rayon::prelude::*;
@@ -23,6 +27,7 @@ const UPSTREAM_LAKE: u8 = 2;
 pub(super) struct BuiltGeometry {
     pub water: AtlasSiteWater,
     pub fields: AtlasCellFields,
+    pub tectonics: AtlasTectonicFields,
     pub lakes: Vec<AtlasLake>,
     /// Lake area inside each source cell: (cell, lake, square metres).
     pub lake_cells: Vec<(usize, usize, f64)>,
@@ -328,14 +333,195 @@ pub(super) fn build_geometry(
         lake_volume_m3: cells.iter().map(|q| q.lake_volume).collect(),
         relative_permeability,
     };
+    let tectonics = build_tectonic_fields(terrain, surface)?;
     log::debug!(
-        "Atlas water sites={n} lakes={} quadrature_depth={depth}",
+        "Atlas water sites={n} plates={} lakes={} quadrature_depth={depth}",
+        tectonics.plate_count(),
         lakes.len()
     );
     Ok(BuiltGeometry {
         water,
         fields,
+        tectonics,
         lakes,
         lake_cells,
     })
+}
+
+/// Classifies one plate-crossing edge using Civ Atlas's dimensionless convergence threshold
+/// (`±0.25`) and strength scale (`0.9`) against Sekai's canonical [`BoundaryKind`] categories.
+fn classify_atlas_boundary_edge(
+    omega_first: [f32; 3],
+    omega_second: [f32; 3],
+    midpoint: UnitVector3,
+    normal_from_first: UnitVector3,
+    crust_continental: [bool; 2],
+) -> (BoundaryKind, f32) {
+    let d_omega = [
+        f64::from(omega_first[0]) - f64::from(omega_second[0]),
+        f64::from(omega_first[1]) - f64::from(omega_second[1]),
+        f64::from(omega_first[2]) - f64::from(omega_second[2]),
+    ];
+    let dv = cross(d_omega, midpoint.components());
+    let vn = dot(dv, normal_from_first.components());
+    let rel_sq = dot(dv, dv);
+    let rel = rel_sq.sqrt();
+    let vt = (rel_sq - vn * vn).max(0.0).sqrt();
+    let norm = |speed: f64| (speed / ATLAS_BOUNDARY_STRENGTH_SCALE).clamp(0.0, 1.0) as f32;
+
+    if vn > ATLAS_BOUNDARY_CONVERGENCE_THRESHOLD {
+        let kind = if crust_continental[0] && crust_continental[1] {
+            BoundaryKind::ContinentalCollision
+        } else {
+            BoundaryKind::Subduction
+        };
+        (kind, norm(vn))
+    } else if vn < -ATLAS_BOUNDARY_CONVERGENCE_THRESHOLD {
+        let kind = if !crust_continental[0] && !crust_continental[1] {
+            BoundaryKind::OceanicRidge
+        } else {
+            BoundaryKind::ContinentalRift
+        };
+        (kind, norm(-vn))
+    } else if rel >= ATLAS_BOUNDARY_CONVERGENCE_THRESHOLD {
+        (BoundaryKind::Transform, norm(vt))
+    } else {
+        (BoundaryKind::Weak, norm(rel))
+    }
+}
+
+/// Derives authoritative cell and edge tectonic fields from pinned Civ Atlas `Terrain`
+/// onto the validated source Voronoi surface.
+fn build_tectonic_fields(
+    terrain: &Terrain,
+    surface: &SphericalSurfaceSnapshot,
+) -> Result<AtlasTectonicFields, AtlasGenerationError> {
+    let plate_count = u16::try_from(terrain.plate_count())
+        .map_err(|_| AtlasGenerationError::Geometry("upstream plate count overflows u16".into()))?;
+    let plate_id = terrain.plate_id().to_vec();
+    let continental = terrain.continental_origin();
+    let omegas = terrain.plate_angular_velocity();
+    let n = surface.cells().len();
+    if plate_id.len() != n
+        || continental.len() != n
+        || terrain.volcanic_influence().len() != n
+        || omegas.len() != usize::from(plate_count)
+    {
+        return Err(AtlasGenerationError::Geometry(
+            "upstream tectonic arrays do not match the source surface".into(),
+        ));
+    }
+
+    let crust_kind: Vec<u32> = continental
+        .iter()
+        .map(|&c| {
+            if c == 0 {
+                CrustKind::Oceanic.raw()
+            } else {
+                CrustKind::Continental.raw()
+            }
+        })
+        .collect();
+
+    let mut plate_velocity_cm_per_year = Vec::with_capacity(n);
+    for (cell, &plate) in surface.cells().iter().zip(&plate_id) {
+        let omega = omegas[plate as usize];
+        let v = cross(
+            [
+                f64::from(omega[0]),
+                f64::from(omega[1]),
+                f64::from(omega[2]),
+            ],
+            cell.site.components(),
+        );
+        let (east, north) = canonical_east_north_basis(cell.site);
+        plate_velocity_cm_per_year.push([
+            (dot(v, east) as f32) * ATLAS_PLATE_VELOCITY_SCALE_CM_PER_YEAR,
+            (dot(v, north) as f32) * ATLAS_PLATE_VELOCITY_SCALE_CM_PER_YEAR,
+        ]);
+    }
+
+    let edges = surface.edges();
+    let mut boundary_kind = Vec::with_capacity(edges.len());
+    let mut boundary_strength = Vec::with_capacity(edges.len());
+    for edge in edges {
+        let a = edge.cells[0].raw() as usize;
+        let b = edge.cells[1].raw() as usize;
+        let pa = plate_id[a] as usize;
+        let pb = plate_id[b] as usize;
+        if pa == pb {
+            boundary_kind.push(BoundaryKind::None.raw());
+            boundary_strength.push(0.0);
+        } else {
+            let (kind, strength) = classify_atlas_boundary_edge(
+                omegas[pa],
+                omegas[pb],
+                edge.midpoint,
+                edge.normal_from_first,
+                [continental[a] != 0, continental[b] != 0],
+            );
+            boundary_kind.push(kind.raw());
+            boundary_strength.push(strength);
+        }
+    }
+
+    Ok(AtlasTectonicFields {
+        plate_count,
+        plate_id,
+        crust_kind,
+        plate_velocity_cm_per_year,
+        boundary_kind,
+        boundary_strength,
+        volcanic_influence: terrain.volcanic_influence().to_vec(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atlas_boundary_classifier_matches_convergence_divergence_transform_and_symmetry() {
+        let mid = UnitVector3::new(1.0, 0.0, 0.0).unwrap();
+        let east_normal = UnitVector3::new(0.0, 1.0, 0.0).unwrap();
+        let west_normal = UnitVector3::new(0.0, -1.0, 0.0).unwrap();
+        // Omega = [0, 0, 1] gives v = omega x [1,0,0] = [0, 1, 0] (east).
+        let moving_east = [0.0_f32, 0.0, 0.6];
+        let still = [0.0_f32, 0.0, 0.0];
+        let moving_west = [0.0_f32, 0.0, -0.6];
+        // Omega = [0, -0.6, 0] gives v = [0, -0.6, 0] x [1,0,0] = [0, 0, +0.6] (north, tangential).
+        let moving_north = [0.0_f32, -0.6, 0.0];
+        let slow = [0.0_f32, 0.0, 0.1];
+
+        let (k_coll, s_coll) =
+            classify_atlas_boundary_edge(moving_east, still, mid, east_normal, [true, true]);
+        assert_eq!(k_coll, BoundaryKind::ContinentalCollision);
+        assert!((s_coll - (0.6 / 0.9) as f32).abs() < 1e-6);
+        // Swapping cell order + flipping normal must give identical classification.
+        let (k_coll_rev, s_coll_rev) =
+            classify_atlas_boundary_edge(still, moving_east, mid, west_normal, [true, true]);
+        assert_eq!((k_coll, s_coll), (k_coll_rev, s_coll_rev));
+
+        let (k_sub, _) =
+            classify_atlas_boundary_edge(moving_east, still, mid, east_normal, [false, true]);
+        assert_eq!(k_sub, BoundaryKind::Subduction);
+
+        let (k_ridge, _) =
+            classify_atlas_boundary_edge(moving_west, still, mid, east_normal, [false, false]);
+        assert_eq!(k_ridge, BoundaryKind::OceanicRidge);
+
+        let (k_rift, _) =
+            classify_atlas_boundary_edge(moving_west, still, mid, east_normal, [true, true]);
+        assert_eq!(k_rift, BoundaryKind::ContinentalRift);
+
+        let (k_trans, s_trans) =
+            classify_atlas_boundary_edge(moving_north, still, mid, east_normal, [true, false]);
+        assert_eq!(k_trans, BoundaryKind::Transform);
+        assert!((s_trans - (0.6 / 0.9) as f32).abs() < 1e-6);
+
+        let (k_weak, s_weak) =
+            classify_atlas_boundary_edge(slow, still, mid, east_normal, [false, false]);
+        assert_eq!(k_weak, BoundaryKind::Weak);
+        assert!(s_weak > 0.0 && s_weak < 0.25);
+    }
 }

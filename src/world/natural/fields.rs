@@ -1052,11 +1052,14 @@ pub fn potential_biome_field_id() -> FieldId {
     field_id("potential_biome")
 }
 
-/// Builds only the actual current-state Atlas field capabilities.
+/// Builds only the actual current-state Atlas field capabilities, including
+/// the present-day spherical plate-tectonic fields exposed from Civ Atlas.
 ///
 /// # Errors
-/// Returns an error if shared schema metadata is inconsistent.
-pub fn atlas_field_registry() -> Result<FieldRegistry, NaturalFieldRegistryError> {
+/// Returns an error if `plate_count` is outside `MIN_PLATE_COUNT..=MAX_PLATE_COUNT`
+/// or if shared schema metadata is inconsistent.
+pub fn atlas_field_registry(plate_count: u16) -> Result<FieldRegistry, NaturalFieldRegistryError> {
+    validate_plate_count(plate_count)?;
     let mut builder = FieldRegistryBuilder::new();
     for schema in current_surface_schemas()? {
         builder.register(schema)?;
@@ -1071,6 +1074,87 @@ pub fn atlas_field_registry() -> Result<FieldRegistry, NaturalFieldRegistryError
         ],
         FieldPaletteHint::Biome,
     )?)?;
+    let plate_id = plate_id_field_id();
+    let crust_kind = crust_kind_field_id();
+    let plate_velocity = plate_velocity_field_id();
+    let boundary_kind = boundary_kind_field_id();
+    let boundary_strength = boundary_strength_field_id();
+    let volcanic_influence = volcanic_influence_field_id();
+    for schema in [
+        category_schema(
+            plate_id.clone(),
+            FieldDomain::Cells,
+            (0..u32::from(plate_count))
+                .map(|plate| {
+                    (
+                        plate,
+                        format!("field.sekai.core.natural.plate_id.plate-{plate:02}"),
+                    )
+                })
+                .collect(),
+        )?,
+        category_schema(
+            crust_kind.clone(),
+            FieldDomain::Cells,
+            BTreeMap::from([
+                (0, "field.sekai.core.natural.crust_kind.oceanic".into()),
+                (1, "field.sekai.core.natural.crust_kind.continental".into()),
+            ]),
+        )?,
+        vector_schema(
+            plate_velocity.clone(),
+            custom_unit("centimeter-per-year", "cm/year"),
+            vec![plate_id.clone()],
+        )?,
+        category_schema_with_dependencies(
+            boundary_kind.clone(),
+            FieldDomain::Edges,
+            BTreeMap::from([
+                (0, "field.sekai.core.natural.boundary_kind.none".into()),
+                (1, "field.sekai.core.natural.boundary_kind.weak".into()),
+                (
+                    2,
+                    "field.sekai.core.natural.boundary_kind.continental_collision".into(),
+                ),
+                (
+                    3,
+                    "field.sekai.core.natural.boundary_kind.subduction".into(),
+                ),
+                (
+                    4,
+                    "field.sekai.core.natural.boundary_kind.continental_rift".into(),
+                ),
+                (
+                    5,
+                    "field.sekai.core.natural.boundary_kind.oceanic_ridge".into(),
+                ),
+                (6, "field.sekai.core.natural.boundary_kind.transform".into()),
+            ]),
+            vec![plate_id.clone(), crust_kind, plate_velocity.clone()],
+        )?,
+        scalar_schema(
+            boundary_strength,
+            FieldDomain::Edges,
+            FieldUnit::Unitless,
+            0.0,
+            1.0,
+            FieldPaletteHint::Sequential,
+            2,
+            vec![boundary_kind.clone(), plate_velocity],
+        )?,
+        scalar_schema(
+            volcanic_influence,
+            FieldDomain::Cells,
+            FieldUnit::Unitless,
+            0.0,
+            1.0,
+            FieldPaletteHint::Sequential,
+            2,
+            vec![plate_id, boundary_kind],
+        )?,
+    ] {
+        builder.register(schema)?;
+    }
     Ok(builder.build()?)
 }
 

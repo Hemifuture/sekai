@@ -18,14 +18,32 @@ use sekai::world::natural::{
 };
 
 #[test]
-fn atlas_registry_does_not_require_or_publish_formation_plate_history() {
-    let registry = sekai::world::natural::atlas_field_registry().unwrap();
-    assert!(registry
-        .get(&sekai::world::natural::plate_id_field_id())
-        .is_none());
-    assert!(registry
-        .get(&circulation_annual_precipitation_mm_field_id())
-        .is_some());
+fn atlas_registry_publishes_current_tectonics_without_formation_plate_history() {
+    let registry = sekai::world::natural::atlas_field_registry(12).unwrap();
+    for id in [
+        sekai::world::natural::plate_id_field_id(),
+        sekai::world::natural::crust_kind_field_id(),
+        sekai::world::natural::plate_velocity_field_id(),
+        sekai::world::natural::boundary_kind_field_id(),
+        sekai::world::natural::boundary_strength_field_id(),
+        sekai::world::natural::volcanic_influence_field_id(),
+        circulation_annual_precipitation_mm_field_id(),
+    ] {
+        assert!(registry.get(&id).is_some(), "missing Atlas field {id:?}");
+    }
+    for history_id in [
+        tectonic_displacement_m_field_id(),
+        ocean_age_myr_field_id(),
+        sekai::world::natural::crust_thickness_field_id(),
+    ] {
+        assert!(
+            registry.get(&history_id).is_none(),
+            "Atlas should not publish formation history field {history_id:?}"
+        );
+    }
+    assert!(sekai::world::natural::atlas_field_registry(0).is_err());
+    assert!(sekai::world::natural::atlas_field_registry(1).is_err());
+    assert!(sekai::world::natural::atlas_field_registry(65).is_err());
 }
 
 fn maximum(registry: &FieldRegistry, id: FieldId) -> f32 {

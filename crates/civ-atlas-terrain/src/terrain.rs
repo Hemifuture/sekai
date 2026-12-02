@@ -32,6 +32,10 @@ pub struct Terrain {
     pub(crate) initial_rivers: Vec<River>,
     pub(crate) initial_receiver: Vec<usize>,
     continental_origin: Vec<u8>,
+    plate_count: usize,
+    plate_id: Vec<u32>,
+    plate_angular_velocity: Vec<[f32; 3]>,
+    volcanic_influence: Vec<f32>,
     pub(crate) river_threshold: f64,
     pub(crate) max_elevation: f64,
 }
@@ -48,7 +52,7 @@ impl Terrain {
     /// Integers use fixed-width little endian encoding, independent of host usize.
     /// Returns the destination writer's I/O error without publishing partial data.
     pub fn write_identity(&self, out: &mut impl std::io::Write) -> std::io::Result<()> {
-        out.write_all(b"civ-atlas.author-content.v1\0")?;
+        out.write_all(b"civ-atlas.author-content.v2\0")?;
         out.write_all(crate::UPSTREAM_REVISION.as_bytes())?;
         out.write_all(&crate::UPSTREAM_GENERATOR_VERSION.to_le_bytes())?;
         out.write_all(&self.params.seed.to_le_bytes())?;
@@ -57,6 +61,7 @@ impl Terrain {
             self.params.plates,
             self.params.continents,
             self.mesh.n,
+            self.plate_count,
         ] {
             out.write_all(&(n as u64).to_le_bytes())?;
         }
@@ -115,6 +120,20 @@ impl Terrain {
             out.write_all(&(values.len() as u64).to_le_bytes())?;
             out.write_all(values)?;
         }
+        out.write_all(&(self.plate_id.len() as u64).to_le_bytes())?;
+        for &plate in &self.plate_id {
+            out.write_all(&plate.to_le_bytes())?;
+        }
+        out.write_all(&(self.plate_angular_velocity.len() as u64).to_le_bytes())?;
+        for omega in &self.plate_angular_velocity {
+            for component in omega {
+                out.write_all(&component.to_bits().to_le_bytes())?;
+            }
+        }
+        out.write_all(&(self.volcanic_influence.len() as u64).to_le_bytes())?;
+        for value in &self.volcanic_influence {
+            out.write_all(&value.to_bits().to_le_bytes())?;
+        }
         out.write_all(&(self.initial_rivers.len() as u64).to_le_bytes())?;
         for river in &self.initial_rivers {
             out.write_all(&(river.pts.len() as u64).to_le_bytes())?;
@@ -133,6 +152,24 @@ impl Terrain {
     /// This author substrate tag is independent of the final elevation or water class.
     pub fn continental_origin(&self) -> &[u8] {
         &self.continental_origin
+    }
+    /// Return the actual number of tectonic plates realized for this terrain (`<= params.plates`).
+    pub const fn plate_count(&self) -> usize {
+        self.plate_count
+    }
+    /// Return per-site tectonic plate identifiers in `0..plate_count()`, in mesh order.
+    pub fn plate_id(&self) -> &[u32] {
+        &self.plate_id
+    }
+    /// Return per-plate rigid Euler angular velocity vectors on the unit sphere,
+    /// in Civ Atlas dimensionless speed units, indexed by `0..plate_count()`.
+    pub fn plate_angular_velocity(&self) -> &[[f32; 3]] {
+        &self.plate_angular_velocity
+    }
+    /// Return per-site normalized volcanic influence in `[0.0, 1.0]`, combining upstream
+    /// subduction volcanic arcs, mantle-plume hotspot tracks, and divergent ridges/rifts.
+    pub fn volcanic_influence(&self) -> &[f32] {
+        &self.volcanic_influence
     }
     /// Return original spherical triangle site indices, three consecutive indices per face.
     pub fn site_triangles(&self) -> &[usize] {
@@ -353,6 +390,8 @@ fn generate_on_mesh(
         .iter()
         .map(|&p| tect.plate_continental[p])
         .collect();
+    let plate_count = tect.plate_continental.len();
+    let plate_id = tect.plate.iter().map(|&p| p as u32).collect();
     let terrain = Terrain {
         params: params.clone(),
         mesh,
@@ -365,6 +404,10 @@ fn generate_on_mesh(
         initial_rivers,
         initial_receiver: flow.receiver,
         continental_origin,
+        plate_count,
+        plate_id,
+        plate_angular_velocity: tect.plate_angular_velocity,
+        volcanic_influence: tect.volcanic_influence,
         river_threshold,
         max_elevation,
     };
@@ -400,6 +443,38 @@ impl Terrain {
         if self.continental_origin.len() != n || self.continental_origin.iter().any(|&v| v > 1) {
             return Err(TerrainError::InvalidOutput {
                 field: "continental origin",
+            });
+        }
+        if self.plate_count == 0
+            || self.plate_id.len() != n
+            || self
+                .plate_id
+                .iter()
+                .any(|&plate| (plate as usize) >= self.plate_count)
+        {
+            return Err(TerrainError::InvalidOutput {
+                field: "tectonic plate id",
+            });
+        }
+        if self.plate_angular_velocity.len() != self.plate_count
+            || self
+                .plate_angular_velocity
+                .iter()
+                .flatten()
+                .any(|v| !v.is_finite())
+        {
+            return Err(TerrainError::InvalidOutput {
+                field: "plate angular velocity",
+            });
+        }
+        if self.volcanic_influence.len() != n
+            || self
+                .volcanic_influence
+                .iter()
+                .any(|v| !v.is_finite() || !(0.0..=1.0).contains(v))
+        {
+            return Err(TerrainError::InvalidOutput {
+                field: "volcanic influence",
             });
         }
         if self.initial_receiver.len() != n

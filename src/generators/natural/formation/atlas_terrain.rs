@@ -172,6 +172,7 @@ fn finish_current(
         &surface,
         &geometry.water,
         &geometry.fields,
+        &geometry.tectonics,
         depth,
     );
     log::debug!("Atlas terrain identity ms={}", phase.elapsed().as_millis());
@@ -201,6 +202,7 @@ fn finish_current(
     let geometry::BuiltGeometry {
         water,
         fields,
+        tectonics,
         mut lakes,
         lake_cells,
     } = geometry;
@@ -263,6 +265,7 @@ fn finish_current(
         support_depth: depth,
         initial_water_inventory_m3,
         fields,
+        tectonics,
         climate,
         climate_quality,
         lakes,

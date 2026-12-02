@@ -1,5 +1,9 @@
 # Atlas 配方与来源兼容
 
+## Atlas 当前态阶段 22 的球面板块构造暴露（草稿／标准／高）
+
+从固定上游 Civ Atlas `tectonics.rs` 零额外求解开销保留并发布现存球面板块构造真值字段：`plate_id`（板块编号）、`crust_kind`（洋壳／陆壳）、`plate_velocity`（板块速度，按 MORVEL 尺度映射为 `cm/year`，DeMets et al. 2010）、`boundary_kind`（7 类构造边界，基于源 Voronoi 边中点相对法向／切向速度与 Civ Atlas `±0.25` 汇聚阈值）、`boundary_strength`（`[0, 1]`）与 `volcanic_influence`（俯冲岛弧 + 地幔柱热点链 + 裂谷／洋中脊）。上游粗细地形、水体分类、气候与河网算法零改动；因新增权威产物字段并写入内容身份流，`ATLAS_TERRAIN_MODEL_VERSION` 升至 10，`ATLAS_CURRENT_VERSION` 升至 22，阶段 21 及更早版本的配方经现有流程提示升级副本。
+
 ## Atlas 当前态阶段 21 的海岸分级核查与诊断气候求解加速（草稿／标准／高）
 
 引入正交的海岸连通核查分级 `AtlasCoastProfile`（草稿 `12 / 12× / 1×`、标准 `6 / 4× / 4×`、高档保留全量 `4 / 1× / 16×`），窄于各档位声明核查尺度的海峡与分水岭属未解析细节并在 UI 中明示；同步优化细床符号早停、未分裂中点采样、分水岭阶梯筛选与二层 Galerkin 预条件器（粗网 V-cycle 容差/步数 `1e-1 / 8` 归口 `src/world/natural/global_circulation.rs` 并入 `v5` 气候模型指纹，外层仍严格校验真实相对残差 `≤ 1e-7`）。`ATLAS_TERRAIN_MODEL_VERSION` 升至 9，`ATLAS_CURRENT_VERSION` 升至 21，`diagnostic_seasonal_model_fingerprint` 升至 `v5`，阶段 20 及更早版本的配方经现有流程提示升级副本。[快速诊断气候规格](superpowers/specs/2026-11-30-atlas-diagnostic-climate-design.md)

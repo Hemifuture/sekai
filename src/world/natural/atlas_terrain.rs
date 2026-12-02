@@ -17,15 +17,29 @@ use super::{
 use crate::world::spatial::{dot, SphericalSurfaceSnapshot, SurfaceRef, UnitVector3};
 use crate::world::CellId;
 
-/// Identity version for fixed-bed water classes, material prior and current runoff.
-/// Version 9 introduces tiered coastal connectivity verification (`AtlasCoastProfile`:
-/// Draft 12x/1x, Standard 4x/4x, High 1x/16x) while keeping the fixed fine bed and
-/// quadrature rule unchanged.
-pub const ATLAS_TERRAIN_MODEL_VERSION: u32 = 9;
+/// Identity version for fixed-bed water classes, material prior, tectonics, and current runoff.
+/// Version 10 exposes Civ Atlas's authoritative present-day spherical plate-tectonic fields
+/// (`plate_id`, `crust_kind`, `plate_velocity`, `boundary_kind`, `boundary_strength`,
+/// `volcanic_influence`) without altering the fixed fine bed, water classes, or quadrature rule.
+pub const ATLAS_TERRAIN_MODEL_VERSION: u32 = 10;
 /// Atomic Atlas product epoch.
-/// Version 21 pairs terrain model v9 (tiered coastal connectivity verification) with
+/// Version 22 pairs terrain model v10 (exposed Civ Atlas spherical plate tectonics) with
 /// accelerated `DiagnosticSeasonalV1` (`diagnostic_seasonal_model_fingerprint` v5).
-pub const ATLAS_CURRENT_VERSION: u32 = 21;
+pub const ATLAS_CURRENT_VERSION: u32 = 22;
+/// Scale converting Civ Atlas dimensionless plate centroid speed (`0.3..=1.0`, mean `0.65`)
+/// into Earth-equivalent plate speed in centimeters per year.
+///
+/// With `8.0 cm/yr`, plate centroids span `2.4..=8.0 cm/yr` (mean `5.2 cm/yr`),
+/// matching Earth's MORVEL global plate-speed distribution (`1..=10 cm/yr`,
+/// mean `~5 cm/yr`; DeMets, Gordon & Argus 2010, *GJI* 181, 1–80).
+pub const ATLAS_PLATE_VELOCITY_SCALE_CM_PER_YEAR: f32 = 8.0;
+/// Dimensionless relative normal-velocity threshold separating converging (`> +0.25`)
+/// and diverging (`< -0.25`) plate boundaries from transform/weak margins, matching
+/// pinned Civ Atlas `tectonics.rs` (`build_tectonics`, revision `176cc9168`).
+pub const ATLAS_BOUNDARY_CONVERGENCE_THRESHOLD: f64 = 0.25;
+/// Dimensionless relative-speed normalization divisor mapping boundary motion onto
+/// `[0.0, 1.0]`, matching pinned Civ Atlas `tectonics.rs` (`|c| / 0.9`).
+pub const ATLAS_BOUNDARY_STRENGTH_SCALE: f64 = 0.9;
 /// Measured Atlas Standard C2 face resolution (2026-11-20 work-grid comparisons).
 pub(crate) const ATLAS_STANDARD_CLIMATE_FACE_RESOLUTION: u16 = 16;
 /// Keep the measured Standard FAS grid independently of the fine work resolution.
@@ -217,6 +231,104 @@ impl AtlasCellFields {
     /// A4 basement endmember prior; not measured absolute permeability.
     pub fn relative_permeability(&self) -> &[f32] {
         &self.relative_permeability
+    }
+}
+
+/// Authoritative present-day plate-tectonic fields exposed from pinned Civ Atlas
+/// `tectonics.rs` on the source Voronoi surface.
+#[derive(Debug, Clone, Serialize)]
+pub struct AtlasTectonicFields {
+    pub(crate) plate_count: u16,
+    pub(crate) plate_id: Vec<u32>,
+    pub(crate) crust_kind: Vec<u32>,
+    pub(crate) plate_velocity_cm_per_year: Vec<[f32; 2]>,
+    pub(crate) boundary_kind: Vec<u32>,
+    pub(crate) boundary_strength: Vec<f32>,
+    pub(crate) volcanic_influence: Vec<f32>,
+}
+
+impl AtlasTectonicFields {
+    fn validate(
+        &self,
+        cell_count: usize,
+        edge_count: usize,
+    ) -> Result<(), AtlasTerrainValidationError> {
+        if !(super::MIN_PLATE_COUNT..=super::MAX_PLATE_COUNT).contains(&self.plate_count) {
+            return Err(AtlasTerrainValidationError::InvalidPayload);
+        }
+        let max_plate = u32::from(self.plate_count);
+        if self.plate_id.len() != cell_count
+            || self.plate_id.iter().any(|&plate| plate >= max_plate)
+            || self.crust_kind.len() != cell_count
+            || self
+                .crust_kind
+                .iter()
+                .any(|&kind| super::CrustKind::try_from_raw(kind).is_err())
+            || self.plate_velocity_cm_per_year.len() != cell_count
+            || self
+                .plate_velocity_cm_per_year
+                .iter()
+                .flatten()
+                .any(|value| !value.is_finite())
+            || self.volcanic_influence.len() != cell_count
+            || self
+                .volcanic_influence
+                .iter()
+                .any(|value| !value.is_finite() || !(0.0..=1.0).contains(value))
+        {
+            return Err(AtlasTerrainValidationError::InvalidPayload);
+        }
+        if self.boundary_kind.len() != edge_count || self.boundary_strength.len() != edge_count {
+            return Err(AtlasTerrainValidationError::InvalidPayload);
+        }
+        let max_boundary_kind = super::BoundaryKind::Transform.raw();
+        let none_kind = super::BoundaryKind::None.raw();
+        for (&kind, &strength) in self.boundary_kind.iter().zip(&self.boundary_strength) {
+            if kind > max_boundary_kind
+                || !strength.is_finite()
+                || !(0.0..=1.0).contains(&strength)
+                || (kind == none_kind && strength != 0.0)
+            {
+                return Err(AtlasTerrainValidationError::InvalidPayload);
+            }
+        }
+        Ok(())
+    }
+
+    /// Number of realized tectonic plates (`MIN_PLATE_COUNT..=MAX_PLATE_COUNT`).
+    pub const fn plate_count(&self) -> u16 {
+        self.plate_count
+    }
+
+    /// Per-cell tectonic plate identifiers in `0..plate_count()`.
+    pub fn plate_id(&self) -> &[u32] {
+        &self.plate_id
+    }
+
+    /// Per-cell raw crust category (`0 = oceanic`, `1 = continental`).
+    pub fn crust_kind(&self) -> &[u32] {
+        &self.crust_kind
+    }
+
+    /// Per-cell local `[east, north]` rigid-plate velocity in centimeters per year.
+    pub fn plate_velocity_cm_per_year(&self) -> &[[f32; 2]] {
+        &self.plate_velocity_cm_per_year
+    }
+
+    /// Per-edge raw boundary classification matching [`super::BoundaryKind::raw`].
+    pub fn boundary_kind(&self) -> &[u32] {
+        &self.boundary_kind
+    }
+
+    /// Per-edge normalized boundary activity strength in `[0.0, 1.0]`.
+    pub fn boundary_strength(&self) -> &[f32] {
+        &self.boundary_strength
+    }
+
+    /// Per-cell normalized volcanic influence in `[0.0, 1.0]` from subduction arcs,
+    /// mantle-plume hotspot tracks, and divergent ridges/rifts.
+    pub fn volcanic_influence(&self) -> &[f32] {
+        &self.volcanic_influence
     }
 }
 
@@ -501,6 +613,7 @@ pub struct AtlasTerrainSnapshot {
     pub(crate) support_depth: u8,
     pub(crate) initial_water_inventory_m3: f64,
     pub(crate) fields: AtlasCellFields,
+    pub(crate) tectonics: AtlasTectonicFields,
     pub(crate) climate: GlobalCirculationSnapshot,
     pub(crate) climate_quality: NaturalQualityReport,
     pub(crate) vegetation: super::biome::PotentialVegetation,
@@ -542,6 +655,10 @@ impl AtlasTerrainSnapshot {
     /// Integrated source-cell fields.
     pub const fn fields(&self) -> &AtlasCellFields {
         &self.fields
+    }
+    /// Present-day spherical plate-tectonic fields exposed from the pinned Civ Atlas source.
+    pub const fn tectonics(&self) -> &AtlasTectonicFields {
+        &self.tectonics
     }
     /// Build the source-site water classes for source-scale fields and regional sampling.
     pub(crate) fn source_water_field(&self) -> SurfaceWaterField {
@@ -684,6 +801,7 @@ impl AtlasTerrainSnapshot {
         self.validate_binding()?;
         let n = self.surface.cells().len();
         self.fields.validate(n)?;
+        self.tectonics.validate(n, self.surface.edges().len())?;
         if self.vegetation.categories.len() != n
             || self.vegetation.extrapolated.len() != n
             || self.fine.coarse_terrain().site_xyz().len() != 3 * n
@@ -730,6 +848,7 @@ impl AtlasTerrainSnapshot {
                 &self.surface,
                 &self.site_water,
                 &self.fields,
+                &self.tectonics,
                 self.support_depth,
             )
         {
@@ -833,6 +952,7 @@ pub(crate) fn terrain_identity(
     surface: &SphericalSurfaceSnapshot,
     water: &AtlasSiteWater,
     fields: &AtlasCellFields,
+    tectonics: &AtlasTectonicFields,
     depth: u8,
 ) -> [u8; 32] {
     use std::io::Write;
@@ -850,6 +970,8 @@ pub(crate) fn terrain_identity(
         serde_json::to_writer(&mut buffered, water).expect("finite site classes hash in memory");
         serde_json::to_writer(&mut buffered, fields)
             .expect("finite initialized fields hash in memory");
+        serde_json::to_writer(&mut buffered, tectonics)
+            .expect("finite tectonic fields hash in memory");
         buffered
             .flush()
             .expect("in-memory BLAKE3 writer is infallible");
@@ -974,6 +1096,34 @@ mod tests {
             fields.validate(1),
             Err(AtlasTerrainValidationError::InvalidPayload)
         ));
+    }
+
+    #[test]
+    fn tectonic_fields_reject_out_of_range_plates_and_inconsistent_boundaries() {
+        let mut tect = AtlasTectonicFields {
+            plate_count: 2,
+            plate_id: vec![0, 1],
+            crust_kind: vec![0, 1],
+            plate_velocity_cm_per_year: vec![[3.0, -1.0], [-2.0, 4.0]],
+            boundary_kind: vec![super::super::BoundaryKind::Subduction.raw()],
+            boundary_strength: vec![0.65],
+            volcanic_influence: vec![0.0, 0.8],
+        };
+        tect.validate(2, 1).unwrap();
+        assert!(tect.validate(1, 1).is_err());
+        assert!(tect.validate(2, 2).is_err());
+
+        tect.plate_id[1] = 2;
+        assert!(tect.validate(2, 1).is_err());
+        tect.plate_id[1] = 1;
+
+        tect.boundary_kind[0] = super::super::BoundaryKind::None.raw();
+        assert!(tect.validate(2, 1).is_err());
+        tect.boundary_strength[0] = 0.0;
+        tect.validate(2, 1).unwrap();
+
+        tect.volcanic_influence[0] = 1.2;
+        assert!(tect.validate(2, 1).is_err());
     }
 
     #[test]

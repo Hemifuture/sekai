@@ -87,6 +87,8 @@ pub(crate) struct Tectonics {
     pub(crate) ocean_depth: Vec<f32>,
     pub(crate) plateau: Vec<f32>,
     pub(crate) plate_continental: Vec<u8>,
+    pub(crate) plate_angular_velocity: Vec<[f32; 3]>,
+    pub(crate) volcanic_influence: Vec<f32>,
     pub(crate) dist_div: Vec<f32>,
     pub(crate) strength_div: Vec<f32>,
 }
@@ -514,6 +516,11 @@ pub(crate) fn build_tectonics(
         sorted[((1.0 - p.land_fraction.clamp(0.02, 0.95)) * (n - 1) as f64).floor() as usize];
     let mut land: Vec<_> = l_field.iter().map(|&l| u8::from(l > threshold)).collect();
     crate::inland_sea::connect_inland_seas(mesh, &mut land, cancel)?;
+    let plate_angular_velocity: Vec<[f32; 3]> = motion
+        .omega
+        .chunks_exact(3)
+        .map(|w| [w[0], w[1], w[2]])
+        .collect();
     finish_tectonics(
         mesh,
         geo,
@@ -522,6 +529,7 @@ pub(crate) fn build_tectonics(
             plate,
             land,
             plate_continental,
+            plate_angular_velocity,
             div,
             conv,
             side,
@@ -542,6 +550,7 @@ struct FinishInput<'a> {
     plate: Vec<usize>,
     land: Vec<u8>,
     plate_continental: Vec<u8>,
+    plate_angular_velocity: Vec<[f32; 3]>,
     div: DistanceField,
     conv: DistanceField,
     side: Vec<u8>,
@@ -565,6 +574,7 @@ fn finish_tectonics(
         plate,
         land,
         plate_continental,
+        plate_angular_velocity,
         div,
         conv,
         side,
@@ -718,6 +728,19 @@ fn finish_tectonics(
             * smoothstep(0.1, 0.5, f64::from(b_field[i]));
         plateau[i] = (pb * smoothstep(3.0, 30.0, f64::from(d_sea[i]))) as f32;
     }
+    // Combine upstream subduction arc, mantle plume hotspot, and divergent ridge/rift
+    // volcanic footprints without altering any upstream terrain or RNG state.
+    let mut volcanic_influence = vec![0.0_f32; n];
+    for (i, slot) in volcanic_influence.iter_mut().enumerate() {
+        let arc = if side_of(i) == SIDE_ARC {
+            f64::from(conv.strength[i]) * band(f64::from(conv.dist[i]) - 9.0, 9.0)
+        } else {
+            0.0
+        };
+        let plume = f64::from(hot[i]);
+        let rift = 0.6 * f64::from(div.strength[i]) * band(f64::from(div.dist[i]), 14.0);
+        *slot = arc.max(plume).max(rift).clamp(0.0, 1.0) as f32;
+    }
     Ok(Tectonics {
         plate,
         land,
@@ -725,6 +748,8 @@ fn finish_tectonics(
         ocean_depth,
         plateau,
         plate_continental,
+        plate_angular_velocity,
+        volcanic_influence,
         dist_div: div.dist,
         strength_div: div.strength,
     })

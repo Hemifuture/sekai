@@ -562,6 +562,15 @@ mod tests {
                 crate::world::natural::atlas_terrain::lakes::LakeMap::empty(0),
                 Vec::new(),
             ),
+            tectonics: crate::world::natural::AtlasTectonicFields {
+                plate_count: 2,
+                plate_id: vec![0; n],
+                crust_kind: vec![0; n],
+                plate_velocity_cm_per_year: vec![[0.0, 0.0]; n],
+                boundary_kind: vec![0; surface.edges().len()],
+                boundary_strength: vec![0.0; surface.edges().len()],
+                volcanic_influence: vec![0.0; n],
+            },
             lakes: Vec::new(),
             lake_cells: Vec::new(),
         };

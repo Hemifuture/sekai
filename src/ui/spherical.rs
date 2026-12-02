@@ -1669,6 +1669,10 @@ fn show_quick_overlay_bar(
     let elev_id = surface_elevation_m_field_id();
     let slope_id = surface_terrain_slope_deg_field_id();
     let water_id = surface_water_kind_field_id();
+    let plate_id = plate_id_field_id();
+    let crust_id = crust_kind_field_id();
+    let volcanic_id = volcanic_influence_field_id();
+    let boundary_id = boundary_kind_field_id();
     let koppen_id = circulation_koppen_climate_field_id();
     let biome_id = potential_biome_field_id();
     let temp_mean = circulation_mean_air_temperature_c_field_id();
@@ -1698,6 +1702,8 @@ fn show_quick_overlay_bar(
     let cur_fill = state.field_state().fill_field();
     let is_terrain =
         matches!(cur_fill, Some(f) if *f == elev_id || *f == slope_id || *f == water_id);
+    let is_tectonics =
+        matches!(cur_fill, Some(f) if *f == plate_id || *f == crust_id || *f == volcanic_id);
     let is_temp = matches!(cur_fill, Some(f) if *f == temp_mean || *f == temp_jan || *f == temp_jul || *f == temp_amp);
     let is_rain = matches!(cur_fill, Some(f) if *f == rain_ann || *f == rain_jan || *f == rain_jul || *f == rain_oro || *f == aridity_id || *f == rh_id || *f == wb_id || *f == runoff_id);
     let is_wind = matches!(cur_fill, Some(f) if *f == monsoon_id || *f == pres_jan || *f == pres_jul || *f == eady_id);
@@ -1710,6 +1716,12 @@ fn show_quick_overlay_bar(
         && !is_terrain
     {
         push_quick_view(actions, elev_id, None);
+    }
+    if has(&plate_id)
+        && theme::domain_chip(ui, is_tectonics, "构造", DomainAccent::Warn).clicked()
+        && !is_tectonics
+    {
+        push_quick_view(actions, plate_id, has(&boundary_id).then_some(boundary_id));
     }
     if has(&koppen_id)
         && theme::domain_chip(
@@ -1999,6 +2011,12 @@ fn show_contextual_subribbon(
     let elev_id = surface_elevation_m_field_id();
     let slope_id = surface_terrain_slope_deg_field_id();
     let water_id = surface_water_kind_field_id();
+    let plate_id = plate_id_field_id();
+    let crust_id = crust_kind_field_id();
+    let volcanic_id = volcanic_influence_field_id();
+    let boundary_kind_id = boundary_kind_field_id();
+    let boundary_strength_id = boundary_strength_field_id();
+    let plate_velocity_id = plate_velocity_field_id();
     let temp_mean = circulation_mean_air_temperature_c_field_id();
     let temp_jan = circulation_january_air_temperature_c_field_id();
     let temp_jul = circulation_july_air_temperature_c_field_id();
@@ -2030,14 +2048,19 @@ fn show_contextual_subribbon(
 
     let is_terrain =
         matches!(cur_fill, Some(f) if *f == elev_id || *f == slope_id || *f == water_id);
+    let is_tectonics =
+        matches!(cur_fill, Some(f) if *f == plate_id || *f == crust_id || *f == volcanic_id);
     let is_temp = matches!(cur_fill, Some(f) if *f == temp_mean || *f == temp_jan || *f == temp_jul || *f == temp_amp);
     let is_rain = matches!(cur_fill, Some(f) if *f == rain_ann || *f == rain_jan || *f == rain_jul || *f == rain_oro || *f == aridity_id || *f == rh_id || *f == wb_id || *f == runoff_id);
     let is_wind = matches!(cur_fill, Some(f) if *f == monsoon_id || *f == pres_jan || *f == pres_jul || *f == eady_id);
     let is_ocean = matches!(cur_fill, Some(f) if *f == sst_anom || *f == ssh_anom);
     let is_rad = matches!(cur_fill, Some(f) if *f == albedo_id || *f == asr_id || *f == olr_id);
 
-    let has_submodes = is_terrain || is_temp || is_rain || is_wind || is_ocean || is_rad;
-    if !has_submodes && !has_climate {
+    let has_submodes =
+        is_terrain || is_tectonics || is_temp || is_rain || is_wind || is_ocean || is_rad;
+    let has_tectonic_overlays =
+        has(&boundary_kind_id) || has(&boundary_strength_id) || has(&plate_velocity_id);
+    if !has_submodes && !has_climate && !has_tectonic_overlays {
         return;
     }
 
@@ -2070,6 +2093,30 @@ fn show_contextual_subribbon(
                                 cur_fill == Some(field),
                                 label,
                                 DomainAccent::Terrain,
+                            )
+                            .clicked()
+                        {
+                            actions.push(SphericalCanvasAction::SelectFill(field.clone()));
+                        }
+                    }
+                } else if is_tectonics {
+                    ui.label(
+                        egui::RichText::new("构造")
+                            .size(11.5)
+                            .strong()
+                            .color(DomainAccent::Warn.color(p)),
+                    );
+                    for (field, label) in [
+                        (&plate_id, "板块编号"),
+                        (&crust_id, "地壳类型"),
+                        (&volcanic_id, "火山影响度"),
+                    ] {
+                        if has(field)
+                            && theme::soft_pill(
+                                ui,
+                                cur_fill == Some(field),
+                                label,
+                                DomainAccent::Warn,
                             )
                             .clicked()
                         {
@@ -2346,6 +2393,36 @@ fn show_contextual_subribbon(
                         }
                     }
                 }
+
+                if has_tectonic_overlays {
+                    if has_submodes || has_climate {
+                        ui.separator();
+                    }
+                    ui.label(
+                        egui::RichText::new("构造叠层")
+                            .size(11.5)
+                            .strong()
+                            .color(DomainAccent::Warn.color(p)),
+                    );
+                    let overlay_vis = state.field_state().overlay_visible();
+                    for (field, label, accent) in [
+                        (&boundary_kind_id, "板块边界", DomainAccent::Warn),
+                        (&boundary_strength_id, "边界强度", DomainAccent::Temp),
+                        (&plate_velocity_id, "板块速度", DomainAccent::Primary),
+                    ] {
+                        let selected = cur_overlay == Some(field) && overlay_vis;
+                        if has(field) && theme::soft_pill(ui, selected, label, accent).clicked() {
+                            if selected {
+                                actions.push(SphericalCanvasAction::SelectOverlay(None));
+                            } else {
+                                actions.push(SphericalCanvasAction::SelectOverlay(Some(
+                                    field.clone(),
+                                )));
+                                actions.push(SphericalCanvasAction::SetOverlayVisible(true));
+                            }
+                        }
+                    }
+                }
             });
         });
 }
@@ -2523,26 +2600,80 @@ pub fn paint_spherical_canvas_legend(
         format!("{display_title} ({unit})")
     };
 
+    enum CanvasOverlayLegend<'a> {
+        ScalarBar {
+            label: String,
+            bounds: (f32, f32),
+            palette: &'a [crate::view::LinearRgba],
+        },
+        CategoryEdges {
+            label: String,
+            entries: Vec<(crate::view::LinearRgba, String)>,
+        },
+    }
+
+    let overlay_label_for = |field_id: &FieldId| {
+        catalog
+            .get(field_id)
+            .map(|e| {
+                let s = e.schema();
+                let name = localized_field_key(s.display.label_key());
+                let u = s.unit.symbol();
+                if u.is_empty() {
+                    name.into_owned()
+                } else {
+                    format!("{name} ({u})")
+                }
+            })
+            .unwrap_or_default()
+    };
+
     let overlay_info = if state.field_state().overlay_visible() {
+        let palette = layers.overlay_palette().unwrap_or(&[]);
         match layers.overlay() {
             Some(crate::view::PreparedSphericalOverlay::Vector(vec_field)) => {
-                let ov_label = catalog
-                    .get(vec_field.field_id())
-                    .map(|e| {
-                        let s = e.schema();
-                        let name = localized_field_key(s.display.label_key());
-                        let u = s.unit.symbol();
-                        if u.is_empty() {
-                            name.into_owned()
-                        } else {
-                            format!("{name} ({u})")
-                        }
-                    })
-                    .unwrap_or_default();
-                let palette = layers.overlay_palette().unwrap_or(&[]);
-                Some((ov_label, vec_field.display_range().bounds(), palette))
+                Some(CanvasOverlayLegend::ScalarBar {
+                    label: overlay_label_for(vec_field.field_id()),
+                    bounds: vec_field.display_range().bounds(),
+                    palette,
+                })
             }
-            _ => None,
+            Some(crate::view::PreparedSphericalOverlay::Edge(edge_field)) => {
+                match edge_field.kind() {
+                    crate::view::PreparedFieldKind::Scalar => {
+                        edge_field
+                            .display_range()
+                            .map(|range| CanvasOverlayLegend::ScalarBar {
+                                label: overlay_label_for(edge_field.field_id()),
+                                bounds: range.bounds(),
+                                palette,
+                            })
+                    }
+                    crate::view::PreparedFieldKind::Category => {
+                        let edge_schema = catalog.get(edge_field.field_id()).map(|e| e.schema());
+                        let entries: Vec<_> = edge_field
+                            .category_keys()
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(compact_idx, &key)| {
+                                if key == 0 {
+                                    return None;
+                                }
+                                let label_key = edge_schema?.category_labels.get(&key)?;
+                                Some((
+                                    crate::view::category_color(compact_idx as u32, palette),
+                                    localized_field_key(label_key).into_owned(),
+                                ))
+                            })
+                            .collect();
+                        (!entries.is_empty()).then(|| CanvasOverlayLegend::CategoryEdges {
+                            label: overlay_label_for(edge_field.field_id()),
+                            entries,
+                        })
+                    }
+                }
+            }
+            None => None,
         }
     } else {
         None
@@ -2594,11 +2725,61 @@ pub fn paint_spherical_canvas_legend(
     } else {
         0.0
     });
-    let overlay_extra_h = (if overlay_info.is_some() {
-        38.0_f32
-    } else {
-        0.0
-    }) + extra_notes_h;
+    let overlay_section_h = match &overlay_info {
+        Some(CanvasOverlayLegend::ScalarBar { .. }) => 38.0_f32,
+        Some(CanvasOverlayLegend::CategoryEdges { entries, .. }) => {
+            16.0 + entries.len().div_ceil(2) as f32 * 15.0 + 4.0
+        }
+        None => 0.0,
+    };
+    let overlay_extra_h = overlay_section_h + extra_notes_h;
+
+    let paint_overlay_section = |painter: &egui::Painter, origin: egui::Pos2, width: f32| -> f32 {
+        match &overlay_info {
+            Some(CanvasOverlayLegend::ScalarBar {
+                label,
+                bounds: (ov_min, ov_max),
+                palette,
+            }) => {
+                paint_vector_legend_row(
+                    painter, origin, width, label, *ov_min, *ov_max, palette, &font_tick, ink,
+                    muted, to_color32,
+                );
+                38.0
+            }
+            Some(CanvasOverlayLegend::CategoryEdges { label, entries }) => {
+                painter.text(
+                    origin,
+                    egui::Align2::LEFT_TOP,
+                    label,
+                    font_tick.clone(),
+                    ink,
+                );
+                let rows = entries.len().div_ceil(2);
+                let col_w = (width / 2.0).max(112.0);
+                for (idx, (color, text)) in entries.iter().enumerate() {
+                    let col = idx / rows;
+                    let row = idx % rows;
+                    let x = origin.x + col as f32 * col_w;
+                    let ry = origin.y + 16.0 + row as f32 * 15.0;
+                    let line_y = ry + 6.5;
+                    painter.line_segment(
+                        [egui::pos2(x, line_y), egui::pos2(x + 12.0, line_y)],
+                        egui::Stroke::new(3.0_f32, to_color32(*color)),
+                    );
+                    painter.text(
+                        egui::pos2(x + 17.0, ry),
+                        egui::Align2::LEFT_TOP,
+                        text,
+                        font_tick.clone(),
+                        muted,
+                    );
+                }
+                16.0 + rows as f32 * 15.0 + 4.0
+            }
+            None => 0.0,
+        }
+    };
 
     match fill.kind() {
         crate::view::PreparedFieldKind::Scalar => {
@@ -2686,22 +2867,7 @@ pub fn paint_spherical_canvas_legend(
             }
             y = bar_rect.max.y + 20.0;
 
-            if let Some((ov_label, (ov_min, ov_max), ov_palette)) = overlay_info {
-                paint_vector_legend_row(
-                    &painter,
-                    egui::pos2(box_rect.min.x + pad, y),
-                    bar_w,
-                    &ov_label,
-                    ov_min,
-                    ov_max,
-                    ov_palette,
-                    &font_tick,
-                    ink,
-                    muted,
-                    to_color32,
-                );
-                y += 38.0;
-            }
+            y += paint_overlay_section(&painter, egui::pos2(box_rect.min.x + pad, y), bar_w);
             if let Some(summary) = &composite_summary {
                 painter.text(
                     egui::pos2(box_rect.min.x + pad, y),
@@ -2723,26 +2889,41 @@ pub fn paint_spherical_canvas_legend(
             }
         }
         crate::view::PreparedFieldKind::Category => {
-            let entries: Vec<_> = layers
-                .fill_palette()
-                .iter()
-                .zip(schema.category_labels.values())
-                .collect();
-            if entries.is_empty() {
+            let total_categories = schema.category_labels.len();
+            let high_cardinality = total_categories > layers.fill_palette().len();
+            let entries: Vec<_> = if high_cardinality {
+                Vec::new()
+            } else {
+                layers
+                    .fill_palette()
+                    .iter()
+                    .zip(schema.category_labels.values())
+                    .collect()
+            };
+            if !high_cardinality && entries.is_empty() {
                 return;
             }
-            let cols = if entries.len() > 10 {
-                3
-            } else if entries.len() > 4 {
-                2
+            let (cols, rows, col_w, body_h) = if high_cardinality {
+                (1, 1, 240.0_f32, 16.0_f32)
             } else {
-                1
+                let cols = if entries.len() > 10 {
+                    3
+                } else if entries.len() > 4 {
+                    2
+                } else {
+                    1
+                };
+                let rows = entries.len().div_ceil(cols);
+                let col_w = if cols == 3 { 126.0_f32 } else { 148.0_f32 };
+                (cols, rows, col_w, rows as f32 * 16.0_f32)
             };
-            let rows = entries.len().div_ceil(cols);
-            let col_w = if cols == 3 { 126.0_f32 } else { 148.0_f32 };
-            let row_h = 16.0_f32;
-            let box_w = cols as f32 * col_w + 2.0 * pad;
-            let box_h = pad + 18.0 + rows as f32 * row_h + overlay_extra_h + pad;
+            let min_overlay_w = if overlay_info.is_some() {
+                240.0_f32
+            } else {
+                0.0
+            };
+            let box_w = (cols as f32 * col_w).max(min_overlay_w) + 2.0 * pad;
+            let box_h = pad + 18.0 + body_h + overlay_extra_h + pad;
             let box_rect = egui::Rect::from_min_size(
                 egui::pos2(rect.min.x + margin, rect.max.y - margin - box_h),
                 egui::vec2(box_w, box_h),
@@ -2759,39 +2940,38 @@ pub fn paint_spherical_canvas_legend(
                 ink,
             );
             y += 18.0;
-            for (idx, (color, key)) in entries.iter().enumerate() {
-                let col = idx / rows;
-                let row = idx % rows;
-                let x = box_rect.min.x + pad + col as f32 * col_w;
-                let ry = y + row as f32 * row_h;
-                let swatch =
-                    egui::Rect::from_min_size(egui::pos2(x, ry + 2.0), egui::vec2(10.0, 10.0));
-                painter.rect_filled(swatch, 3.0, to_color32(**color));
+            if high_cardinality {
                 painter.text(
-                    egui::pos2(x + 15.0, ry),
+                    egui::pos2(box_rect.min.x + pad, y),
                     egui::Align2::LEFT_TOP,
-                    localized_field_key(key),
+                    format!("共 {total_categories} 个分区（悬停右侧面板查看详情）"),
                     font_tick.clone(),
                     muted,
                 );
+            } else {
+                for (idx, (color, key)) in entries.iter().enumerate() {
+                    let col = idx / rows;
+                    let row = idx % rows;
+                    let x = box_rect.min.x + pad + col as f32 * col_w;
+                    let ry = y + row as f32 * 16.0;
+                    let swatch =
+                        egui::Rect::from_min_size(egui::pos2(x, ry + 2.0), egui::vec2(10.0, 10.0));
+                    painter.rect_filled(swatch, 3.0, to_color32(**color));
+                    painter.text(
+                        egui::pos2(x + 15.0, ry),
+                        egui::Align2::LEFT_TOP,
+                        localized_field_key(key),
+                        font_tick.clone(),
+                        muted,
+                    );
+                }
             }
-            let mut extra_y = y + rows as f32 * row_h + 4.0;
-            if let Some((ov_label, (ov_min, ov_max), ov_palette)) = overlay_info {
-                paint_vector_legend_row(
-                    &painter,
-                    egui::pos2(box_rect.min.x + pad, extra_y),
-                    box_w - 2.0 * pad,
-                    &ov_label,
-                    ov_min,
-                    ov_max,
-                    ov_palette,
-                    &font_tick,
-                    ink,
-                    muted,
-                    to_color32,
-                );
-                extra_y += 38.0;
-            }
+            let mut extra_y = y + body_h + 4.0;
+            extra_y += paint_overlay_section(
+                &painter,
+                egui::pos2(box_rect.min.x + pad, extra_y),
+                box_w - 2.0 * pad,
+            );
             if let Some(summary) = &composite_summary {
                 painter.text(
                     egui::pos2(box_rect.min.x + pad, extra_y),
@@ -3030,6 +3210,47 @@ pub fn show_spherical_hover_panel(
                         });
                 },
             );
+
+            // 1b. Plate Tectonics (shown when tectonic fields are published)
+            let plate = category_label_at_index(&plate_id_field_id(), idx);
+            let crust = category_label_at_index(&crust_kind_field_id(), idx);
+            let plate_vel = vector_at(&plate_velocity_field_id());
+            let volcanic = scalar_at(&volcanic_influence_field_id());
+            if plate.is_some() || crust.is_some() || plate_vel.is_some() || volcanic.is_some() {
+                ui.add_space(2.0);
+                theme::section_card(
+                    ui,
+                    Some(DomainAccent::Warn),
+                    Some("板块构造"),
+                    |ui| {
+                        egui::Grid::new("hover_tectonics_grid")
+                            .num_columns(2)
+                            .spacing([8.0, 2.0])
+                            .show(ui, |ui| {
+                                if let Some((_, plate_name)) = plate {
+                                    metric_label(ui, "所属板块");
+                                    ui.monospace(plate_name);
+                                    ui.end_row();
+                                }
+                                if let Some((_, crust_name)) = crust {
+                                    metric_label(ui, "地壳类型");
+                                    ui.label(egui::RichText::new(crust_name).strong());
+                                    ui.end_row();
+                                }
+                                if let Some(vel) = plate_vel {
+                                    metric_label(ui, "板块速度");
+                                    ui.monospace(format_vector_compass(vel, "cm/年"));
+                                    ui.end_row();
+                                }
+                                if let Some(volc) = volcanic {
+                                    metric_label(ui, "火山影响度");
+                                    ui.monospace(format!("{volc:.2}"));
+                                    ui.end_row();
+                                }
+                            });
+                    },
+                );
+            }
 
             // 2. Highlighted Active Translucent Overlay Stack
             if !state.composite_layers.is_empty() {

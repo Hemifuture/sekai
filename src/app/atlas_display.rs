@@ -16,8 +16,10 @@ use crate::world::natural::atlas_terrain::{
     atlas_climate_face_resolution, atlas_climate_model_profile,
 };
 use crate::world::natural::{
-    atlas_field_registry, circulation_surface_albedo_field_id, land_ocean_field_id,
-    surface_elevation_m_field_id, surface_water_kind_field_id, AtlasTerrainSnapshot,
+    atlas_field_registry, boundary_kind_field_id, boundary_strength_field_id,
+    circulation_surface_albedo_field_id, crust_kind_field_id, land_ocean_field_id,
+    plate_id_field_id, plate_velocity_field_id, surface_elevation_m_field_id,
+    surface_water_kind_field_id, volcanic_influence_field_id, AtlasTerrainSnapshot,
     ClimateModelProfile, NaturalQualityProfile, SurfaceWaterField,
 };
 use crate::world::spatial::{SphericalSurfaceSnapshot, SurfaceRef};
@@ -59,7 +61,8 @@ impl AtlasFieldDocument {
             *provenance.result_hash(),
             1,
         );
-        let registry = atlas_field_registry().map_err(|e| e.to_string())?;
+        let registry =
+            atlas_field_registry(snapshot.tectonics().plate_count()).map_err(|e| e.to_string())?;
         let cache = FormationDisplayCache::build(
             surface,
             snapshot.climate(),
@@ -132,6 +135,7 @@ impl AtlasFieldDocument {
 impl FieldDocument for AtlasFieldDocument {
     fn catalog(&self) -> Result<FieldCatalog<'_>, FieldViewError> {
         let mut payloads = self.cache.payloads();
+        let tectonics = self.snapshot().tectonics();
         payloads.extend([
             (
                 crate::world::natural::potential_biome_field_id(),
@@ -152,6 +156,30 @@ impl FieldDocument for AtlasFieldDocument {
             (
                 circulation_surface_albedo_field_id(),
                 FieldPayloadRef::ScalarF32(self.snapshot().climate().fields().surface_albedo()),
+            ),
+            (
+                plate_id_field_id(),
+                FieldPayloadRef::CategoryU32(tectonics.plate_id()),
+            ),
+            (
+                crust_kind_field_id(),
+                FieldPayloadRef::CategoryU32(tectonics.crust_kind()),
+            ),
+            (
+                plate_velocity_field_id(),
+                FieldPayloadRef::Vector2F32(tectonics.plate_velocity_cm_per_year()),
+            ),
+            (
+                boundary_kind_field_id(),
+                FieldPayloadRef::CategoryU32(tectonics.boundary_kind()),
+            ),
+            (
+                boundary_strength_field_id(),
+                FieldPayloadRef::ScalarF32(tectonics.boundary_strength()),
+            ),
+            (
+                volcanic_influence_field_id(),
+                FieldPayloadRef::ScalarF32(tectonics.volcanic_influence()),
             ),
         ]);
         FieldCatalog::from_payloads(&self.registry, payloads)
@@ -212,6 +240,17 @@ pub(super) fn show_summary(ui: &mut egui::Ui, document: &AtlasFieldDocument) {
                     document.climate_face_resolution(),
                 ))
                 .size(11.0),
+            );
+            ui.end_row();
+            label_col(ui, "板块数量");
+            ui.label(
+                egui::RichText::new(format!(
+                    "{}（请求 {}）",
+                    snapshot.tectonics().plate_count(),
+                    params.plates
+                ))
+                .monospace()
+                .size(11.5),
             );
             ui.end_row();
             label_col(ui, "河段 / 湖泊");

@@ -5,8 +5,10 @@ pub(crate) mod biome;
 mod circulation;
 pub use atlas_terrain::{
     AtlasCellFields, AtlasLake, AtlasRiverSegment, AtlasRunoffBudget, AtlasSurfaceSample,
-    AtlasTerrainSnapshot, AtlasTerrainValidationError, ATLAS_CURRENT_VERSION, ATLAS_FINE_SCALE,
-    ATLAS_SUPPORT_DEPTH, ATLAS_TERRAIN_MODEL_VERSION,
+    AtlasTectonicFields, AtlasTerrainSnapshot, AtlasTerrainValidationError,
+    ATLAS_BOUNDARY_CONVERGENCE_THRESHOLD, ATLAS_BOUNDARY_STRENGTH_SCALE, ATLAS_CURRENT_VERSION,
+    ATLAS_FINE_SCALE, ATLAS_PLATE_VELOCITY_SCALE_CM_PER_YEAR, ATLAS_SUPPORT_DEPTH,
+    ATLAS_TERRAIN_MODEL_VERSION,
 };
 pub(crate) use biome::classify_koppen_peel_2007;
 mod climate;
