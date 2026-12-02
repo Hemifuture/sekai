@@ -711,46 +711,12 @@ mod tests {
     }
 
     fn request_spherical_test_device() -> Option<(wgpu::Device, wgpu::Queue)> {
-        pollster::block_on(async {
-            let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default());
-            let adapter = instance
-                .request_adapter(&wgpu::RequestAdapterOptions {
-                    power_preference: wgpu::PowerPreference::LowPower,
-                    force_fallback_adapter: true,
-                    compatible_surface: None,
-                })
-                .await;
-            let adapter = match adapter {
-                Some(adapter) => adapter,
-                None => {
-                    let adapter = instance
-                        .request_adapter(&wgpu::RequestAdapterOptions {
-                            power_preference: wgpu::PowerPreference::LowPower,
-                            force_fallback_adapter: false,
-                            compatible_surface: None,
-                        })
-                        .await;
-                    let Some(adapter) = adapter else {
-                        return gpu_unavailable("no fallback or hardware adapter is available");
-                    };
-                    adapter
-                }
-            };
-            match adapter
-                .request_device(
-                    &wgpu::DeviceDescriptor {
-                        label: Some("Spherical Camera Reconciliation Test Device"),
-                        required_limits: wgpu::Limits::downlevel_defaults(),
-                        ..Default::default()
-                    },
-                    None,
-                )
-                .await
-            {
-                Ok(device) => Some(device),
-                Err(error) => gpu_unavailable(&format!("test device request failed: {error}")),
+        match crate::gpu::spherical::shared_test_gpu_device() {
+            Some((_adapter, device, queue)) => Some((device, queue)),
+            None => {
+                gpu_unavailable("no compatible fallback or hardware adapter/device is available")
             }
-        })
+        }
     }
 
     fn gpu_unavailable<T>(reason: &str) -> Option<T> {

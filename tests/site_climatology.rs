@@ -256,7 +256,9 @@ fn export(profile: ClimateModelProfile) -> SiteClimatology {
         climate_face_resolution: FACE_RESOLUTION,
     };
     let region = SiteRegion::new(midlatitude_anchor(surface), 0.0, 1.0, 8_192.0).unwrap();
-    sample_site_climatology(&inputs, &region, source()).unwrap()
+    let mut src = source();
+    src.climate_profile = profile;
+    sample_site_climatology(&inputs, &region, src).unwrap()
 }
 
 /// Contracts: area-weighted means of uniform fields reproduce the field;

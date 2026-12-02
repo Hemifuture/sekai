@@ -9,4 +9,4 @@ pub use renderer::{
 };
 
 #[cfg(test)]
-pub(crate) use renderer::{installed_overlay_arc_ids, validation_probe};
+pub(crate) use renderer::{installed_overlay_arc_ids, shared_test_gpu_device, validation_probe};

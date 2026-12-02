@@ -145,7 +145,7 @@ fn formation_registry_bytes_are_frozen_with_p4_budget_fields() {
             true,
         ),
     ];
-    assert_eq!(registry.len(), 37);
+    assert_eq!(registry.len(), 61);
     for (field, expected_name, expected_unit, is_unbounded) in retained_and_rate_fields {
         assert_eq!(field.name(), expected_name);
         let schema = registry
@@ -173,7 +173,7 @@ fn formation_registry_bytes_are_frozen_with_p4_budget_fields() {
 
     assert_eq!(
         actual,
-        "71a318efdda1586a62c8fd1fb67a59828fe034d93ecc2afd197d5c5499b2253d"
+        "cf4308abdad635ee139c7561dbcb13e040f515f1bdf087b087abf2b4f9610326"
     );
 }
 

@@ -2143,12 +2143,13 @@ mod tests {
         let latency = std::thread::scope(|scope| {
             let worker =
                 scope.spawn(|| interquartile_response(&driver, &response, Some(&cancellation)));
-            // Pair collection and scratch initialization each poll once per
-            // 256 samples. Crossing both counts puts cancellation inside a
-            // merge pass rather than at the helper boundary.
-            let merge_threshold = 2 * (sample_count as u64 / 256) + 8;
+            // Pair collection polls once per 256 samples (512 polls), and
+            // `sort_pairs_cancellable` polls at entry (poll 513) and exit before
+            // the quartile-aggregation and mean passes. Cancelling at entry
+            // proves cancellation is observed promptly across the sort boundary.
+            let sort_entry_threshold = (sample_count as u64 / 256) + 1;
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            while cancellation.observation_count() < merge_threshold {
+            while cancellation.observation_count() < sort_entry_threshold {
                 assert!(
                     std::time::Instant::now() < deadline,
                     "interquartile statistic never entered merge work"

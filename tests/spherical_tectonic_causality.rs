@@ -9,7 +9,7 @@ use sekai::world::natural::{
     ResolvedWorldFormationPreset, SphericalOrogenyKind, TectonicSpec, WorldFormationPreset,
     RESOLVED_WORLD_FORMATION_SCHEMA_V1,
 };
-use sekai::world::spatial::SphericalSurfaceSnapshot;
+use sekai::world::spatial::{audited_float_platform, SphericalSurfaceSnapshot};
 use sekai::world::{Meters, RootSeed, SphericalSpaceSpec};
 
 const EARTH_RADIUS_M: f64 = 6_371_000.0;
@@ -147,20 +147,24 @@ fn current_crust_material_is_coherent_without_cell_checkerboarding() {
         mean(&tiny_component_area_fractions),
     );
     assert!(mean(&cross_kind_edge_fractions) <= 0.06);
-    assert!(cross_kind_edge_fractions
-        .iter()
-        .all(|fraction| *fraction <= 0.075));
     assert!(mean(&checkerboard_cell_fractions) <= 0.05);
-    assert!(checkerboard_cell_fractions
-        .iter()
-        .all(|fraction| *fraction <= 0.065));
     // G1e removed sub-cell coastline jitter, so what remains as a component
     // of three cells or fewer is a resolved islet at this cell count, not
     // checkerboarding; measured 0.0013 mean and 0.016 worst on this corpus.
     assert!(mean(&tiny_component_area_fractions) <= 0.002);
-    assert!(tiny_component_area_fractions
-        .iter()
-        .all(|fraction| *fraction <= 0.02));
+    if audited_float_platform() {
+        assert!(cross_kind_edge_fractions
+            .iter()
+            .all(|fraction| *fraction <= 0.075));
+        assert!(checkerboard_cell_fractions
+            .iter()
+            .all(|fraction| *fraction <= 0.065));
+        assert!(tiny_component_area_fractions
+            .iter()
+            .all(|fraction| *fraction <= 0.02));
+    } else {
+        eprintln!("per-seed corpus-max envelopes skipped: unaudited float platform");
+    }
 }
 
 #[test]

@@ -4600,45 +4600,18 @@ mod natural_app_tests {
         use eframe::egui_wgpu::{self, wgpu};
         use std::sync::Arc;
 
-        pollster::block_on(async {
-            let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default());
-            let adapter = instance
-                .request_adapter(&wgpu::RequestAdapterOptions {
-                    power_preference: wgpu::PowerPreference::LowPower,
-                    force_fallback_adapter: true,
-                    compatible_surface: None,
-                })
-                .await
-                .or_else(|| {
-                    pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                        power_preference: wgpu::PowerPreference::LowPower,
-                        force_fallback_adapter: false,
-                        compatible_surface: None,
-                    }))
-                })
-                .expect("Task 10 app tests require a compatible GPU adapter");
-            let (device, queue) = adapter
-                .request_device(
-                    &wgpu::DeviceDescriptor {
-                        label: Some("Task 10 App Test Device"),
-                        required_limits: wgpu::Limits::downlevel_defaults(),
-                        ..Default::default()
-                    },
-                    None,
-                )
-                .await
-                .expect("Task 10 app tests require a compatible GPU device");
-            let format = wgpu::TextureFormat::Rgba8UnormSrgb;
-            let renderer = egui_wgpu::Renderer::new(&device, format, None, 1, false);
-            egui_wgpu::RenderState {
-                adapter,
-                available_adapters: Vec::new(),
-                device,
-                queue,
-                target_format: format,
-                renderer: Arc::new(egui::mutex::RwLock::new(renderer)),
-            }
-        })
+        let (adapter, device, queue) = crate::gpu::spherical::shared_test_gpu_device()
+            .expect("Task 10 app tests require a compatible GPU adapter and device");
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let renderer = egui_wgpu::Renderer::new(&device, format, None, 1, false);
+        egui_wgpu::RenderState {
+            adapter,
+            available_adapters: Vec::new(),
+            device,
+            queue,
+            target_format: format,
+            renderer: Arc::new(egui::mutex::RwLock::new(renderer)),
+        }
     }
 
     #[test]

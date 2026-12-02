@@ -95,39 +95,57 @@ fn request_test_device() -> (
     eframe::egui_wgpu::wgpu::Queue,
 ) {
     use eframe::egui_wgpu::wgpu;
+    use std::sync::OnceLock;
 
-    pollster::block_on(async {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default());
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::LowPower,
-                force_fallback_adapter: true,
-                compatible_surface: None,
-            })
-            .await;
-        let adapter = match adapter {
-            Some(adapter) => adapter,
-            None => instance
+    struct SharedDevice {
+        _instance: wgpu::Instance,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+    }
+
+    // Reuse one process-wide WGPU device so parallel integration tests never race on
+    // Mesa lavapipe Vulkan instance/device creation and teardown.
+    static SHARED: OnceLock<SharedDevice> = OnceLock::new();
+    let shared = SHARED.get_or_init(|| {
+        pollster::block_on(async {
+            let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default());
+            let adapter = instance
                 .request_adapter(&wgpu::RequestAdapterOptions {
                     power_preference: wgpu::PowerPreference::LowPower,
-                    force_fallback_adapter: false,
+                    force_fallback_adapter: true,
                     compatible_surface: None,
                 })
+                .await;
+            let adapter = match adapter {
+                Some(adapter) => adapter,
+                None => instance
+                    .request_adapter(&wgpu::RequestAdapterOptions {
+                        power_preference: wgpu::PowerPreference::LowPower,
+                        force_fallback_adapter: false,
+                        compatible_surface: None,
+                    })
+                    .await
+                    .expect("Task 9 integration requires a fallback or hardware GPU adapter"),
+            };
+            let (device, queue) = adapter
+                .request_device(
+                    &wgpu::DeviceDescriptor {
+                        label: Some("Spherical Presentation Integration Device"),
+                        required_limits: wgpu::Limits::downlevel_defaults(),
+                        ..Default::default()
+                    },
+                    None,
+                )
                 .await
-                .expect("Task 9 integration requires a fallback or hardware GPU adapter"),
-        };
-        adapter
-            .request_device(
-                &wgpu::DeviceDescriptor {
-                    label: Some("Spherical Presentation Integration Device"),
-                    required_limits: wgpu::Limits::downlevel_defaults(),
-                    ..Default::default()
-                },
-                None,
-            )
-            .await
-            .expect("Task 9 integration requires a compatible GPU device")
-    })
+                .expect("Task 9 integration requires a compatible GPU device");
+            SharedDevice {
+                _instance: instance,
+                device,
+                queue,
+            }
+        })
+    });
+    (shared.device.clone(), shared.queue.clone())
 }
 
 fn assert_exact_spherical_external_set(external: &ExternalArtifacts) {
@@ -1494,7 +1512,7 @@ fn spherical_layer_visibility_controls_are_formal_and_emit_exact_actions() {
         &state,
     );
     assert!(layout_actions.is_empty());
-    for label in ["显示图层", "显示填色", "显示叠加", "显示诊断"] {
+    for label in ["字段与图层", "显示填色", "显示叠加"] {
         assert!(
             layout
                 .shapes
@@ -1547,23 +1565,6 @@ fn spherical_layer_visibility_controls_are_formal_and_emit_exact_actions() {
         vec![SphericalCanvasAction::SetOverlayVisible(false)]
     );
     state.apply(overlay.into_iter().next().unwrap()).unwrap();
-
-    let (_, diagnostic_layout) = run_spherical_controls_frame(
-        &context,
-        spherical_raw_input(Vec::new()),
-        &published,
-        &state,
-    );
-    let diagnostic_center = diagnostic_layout
-        .shapes
-        .iter()
-        .find_map(|shape| find_text_center(&shape.shape, "显示诊断"))
-        .unwrap();
-    let diagnostics = click_spherical_control(&context, diagnostic_center, &published, &state);
-    assert_eq!(
-        diagnostics,
-        vec![SphericalCanvasAction::SetDiagnosticsEnabled(false)]
-    );
 }
 
 #[test]
@@ -3087,7 +3088,7 @@ fn discover_public_canvas_layout(
     let globe_button = output
         .shapes
         .iter()
-        .find_map(|shape| find_text_center(&shape.shape, "三维球体"))
+        .find_map(|shape| find_text_center(&shape.shape, "三维"))
         .expect("the public globe tab is visible");
     (canvas_rect.unwrap(), globe_button)
 }

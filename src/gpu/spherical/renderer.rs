@@ -22,6 +22,67 @@ const OVERLAY_VERTICES_PER_INSTANCE: u32 = 18;
 const MAX_PALETTE_ENTRIES: usize = 65_536;
 
 #[cfg(test)]
+pub(crate) fn shared_test_gpu_device() -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
+    use std::sync::OnceLock;
+
+    struct SharedGpu {
+        _instance: wgpu::Instance,
+        adapter: wgpu::Adapter,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+    }
+
+    // Keep one process-wide WGPU instance/device alive across unit tests so
+    // parallel test threads never race on Mesa lavapipe Vulkan teardown.
+    static SHARED: OnceLock<Option<SharedGpu>> = OnceLock::new();
+    SHARED
+        .get_or_init(|| {
+            pollster::block_on(async {
+                let instance =
+                    wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default());
+                let adapter = match instance
+                    .request_adapter(&wgpu::RequestAdapterOptions {
+                        power_preference: wgpu::PowerPreference::LowPower,
+                        force_fallback_adapter: true,
+                        compatible_surface: None,
+                    })
+                    .await
+                {
+                    Some(adapter) => adapter,
+                    None => {
+                        instance
+                            .request_adapter(&wgpu::RequestAdapterOptions {
+                                power_preference: wgpu::PowerPreference::LowPower,
+                                force_fallback_adapter: false,
+                                compatible_surface: None,
+                            })
+                            .await?
+                    }
+                };
+                let (device, queue) = adapter
+                    .request_device(
+                        &wgpu::DeviceDescriptor {
+                            label: Some("Shared Unit Test GPU Device"),
+                            required_limits: wgpu::Limits::downlevel_defaults(),
+                            ..Default::default()
+                        },
+                        None,
+                    )
+                    .await
+                    .ok()?;
+                Some(SharedGpu {
+                    _instance: instance,
+                    adapter,
+                    device,
+                    queue,
+                })
+            })
+        })
+        .as_ref()
+        .map(|gpu| (gpu.adapter.clone(), gpu.device.clone(), gpu.queue.clone()))
+}
+
+#[cfg(test)]
 pub(crate) mod validation_probe {
     use std::cell::Cell;
 
@@ -4681,47 +4742,12 @@ mod tests {
     }
 
     fn request_test_device_with_info() -> Option<(wgpu::AdapterInfo, wgpu::Device, wgpu::Queue)> {
-        pollster::block_on(async {
-            let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default());
-            let adapter = instance
-                .request_adapter(&wgpu::RequestAdapterOptions {
-                    power_preference: wgpu::PowerPreference::LowPower,
-                    force_fallback_adapter: true,
-                    compatible_surface: None,
-                })
-                .await;
-            let adapter = match adapter {
-                Some(adapter) => adapter,
-                None => {
-                    let adapter = instance
-                        .request_adapter(&wgpu::RequestAdapterOptions {
-                            power_preference: wgpu::PowerPreference::LowPower,
-                            force_fallback_adapter: false,
-                            compatible_surface: None,
-                        })
-                        .await;
-                    let Some(adapter) = adapter else {
-                        return gpu_unavailable("no fallback or hardware adapter is available");
-                    };
-                    adapter
-                }
-            };
-            let info = adapter.get_info();
-            match adapter
-                .request_device(
-                    &wgpu::DeviceDescriptor {
-                        label: Some("Spherical Field Test Device"),
-                        required_limits: wgpu::Limits::downlevel_defaults(),
-                        ..Default::default()
-                    },
-                    None,
-                )
-                .await
-            {
-                Ok((device, queue)) => Some((info, device, queue)),
-                Err(error) => gpu_unavailable(&format!("fallback device request failed: {error}")),
+        match super::shared_test_gpu_device() {
+            Some((adapter, device, queue)) => Some((adapter.get_info(), device, queue)),
+            None => {
+                gpu_unavailable("no compatible fallback or hardware adapter/device is available")
             }
-        })
+        }
     }
 
     fn gpu_unavailable<T>(reason: &str) -> Option<T> {
