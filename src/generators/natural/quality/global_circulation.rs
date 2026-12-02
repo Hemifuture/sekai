@@ -1213,68 +1213,18 @@ fn sort_pairs_cancellable(
     pairs: &mut [(f64, f64)],
     cancellation: Option<&BuildCancellation>,
 ) -> Result<(), QualityBuildError> {
+    check_quality_cancelled(cancellation)?;
     if pairs.len() < 2 {
         return Ok(());
     }
-    let mut scratch = Vec::with_capacity(pairs.len());
-    for (index, pair) in pairs.iter().copied().enumerate() {
-        if index % 256 == 0 {
-            check_quality_cancelled(cancellation)?;
-        }
-        scratch.push(pair);
+    #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
+    {
+        use rayon::prelude::*;
+        pairs.par_sort_unstable_by(pair_order);
     }
-    let mut width = 1_usize;
-    let mut data_in_pairs = true;
-    while width < pairs.len() {
-        check_quality_cancelled(cancellation)?;
-        if data_in_pairs {
-            merge_pair_runs(pairs, &mut scratch, width, cancellation)?;
-        } else {
-            merge_pair_runs(&scratch, pairs, width, cancellation)?;
-        }
-        data_in_pairs = !data_in_pairs;
-        width = width.saturating_mul(2);
-    }
-    if !data_in_pairs {
-        for (index, (target, source)) in pairs.iter_mut().zip(scratch).enumerate() {
-            if index % 256 == 0 {
-                check_quality_cancelled(cancellation)?;
-            }
-            *target = source;
-        }
-    }
-    Ok(())
-}
-
-fn merge_pair_runs(
-    source: &[(f64, f64)],
-    target: &mut [(f64, f64)],
-    width: usize,
-    cancellation: Option<&BuildCancellation>,
-) -> Result<(), QualityBuildError> {
-    let mut start = 0_usize;
-    while start < source.len() {
-        let middle = start.saturating_add(width).min(source.len());
-        let end = middle.saturating_add(width).min(source.len());
-        let mut left = start;
-        let mut right = middle;
-        for (offset, slot) in target[start..end].iter_mut().enumerate() {
-            let output = start + offset;
-            if output % 256 == 0 {
-                check_quality_cancelled(cancellation)?;
-            }
-            let take_left = right >= end
-                || (left < middle && pair_order(&source[left], &source[right]).is_le());
-            if take_left {
-                *slot = source[left];
-                left += 1;
-            } else {
-                *slot = source[right];
-                right += 1;
-            }
-        }
-        start = end;
-    }
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+    pairs.sort_unstable_by(pair_order);
+    check_quality_cancelled(cancellation)?;
     Ok(())
 }
 

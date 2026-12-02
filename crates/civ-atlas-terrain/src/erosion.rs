@@ -34,7 +34,7 @@ pub(crate) fn erode(
                 continue;
             }
             let hr = if land[r] != 0 { f64::from(h[r]) } else { 0.0 };
-            let dist = geo.dist(r, i) / mesh.spacing;
+            let dist = d.receiver_dist[i] / mesh.spacing;
             let f = (1.0 * dt * f64::from(area[i]).powf(0.5)) / dist;
             h[i] = ((f64::from(h[i]) + dt * f64::from(uplift[i]) + f * hr) / (1.0 + f)) as f32;
         }
@@ -53,6 +53,9 @@ pub(crate) struct Drainage {
     pub order: Vec<usize>,
     pub receiver: Vec<usize>,
     pub filled: Vec<f32>,
+    receiver_dist: Vec<f64>,
+    state: Vec<u8>,
+    heap: MinHeap,
 }
 impl Drainage {
     pub fn new(n: usize) -> Self {
@@ -60,6 +63,9 @@ impl Drainage {
             order: Vec::with_capacity(n),
             receiver: vec![usize::MAX; n],
             filled: vec![0.0; n],
+            receiver_dist: vec![0.0; n],
+            state: vec![0_u8; n],
+            heap: MinHeap::new(n),
         }
     }
 }
@@ -102,38 +108,39 @@ impl<'a> DrainageRouter<'a> {
         let land = self.land;
         out.receiver.fill(usize::MAX);
         out.order.clear();
-        let mut state = vec![0_u8; mesh.n];
-        let mut heap = MinHeap::new(mesh.n);
+        out.state.fill(0);
+        out.heap.clear();
         for i in 0..mesh.n {
             if land[i] == 0 {
-                state[i] = 2;
+                out.state[i] = 2;
                 out.filled[i] = h[i].min(0.0);
             }
         }
         for &j in &self.shore {
-            state[j] = 1;
+            out.state[j] = 1;
             out.filled[j] = f64::from(h[j]).max(eps) as f32;
-            heap.push(j, f64::from(out.filled[j]));
+            out.heap.push(j, f64::from(out.filled[j]));
         }
-        while let Some((i, _)) = heap.pop() {
+        while let Some((i, _)) = out.heap.pop() {
             if out.order.len() % 256 == 0 {
                 check_cancel(cancel)?;
             }
-            state[i] = 2;
+            out.state[i] = 2;
             out.order.push(i);
             let fi = f64::from(out.filled[i]);
             for &j in &mesh.adj[mesh.adj_start[i]..mesh.adj_start[i + 1]] {
-                if state[j] != 0 {
+                if out.state[j] != 0 {
                     continue;
                 }
-                state[j] = 1;
+                out.state[j] = 1;
                 out.filled[j] = f64::from(h[j]).max(fi + eps) as f32;
-                heap.push(j, f64::from(out.filled[j]));
+                out.heap.push(j, f64::from(out.filled[j]));
             }
         }
         for &i in &out.order {
             let fi = f64::from(out.filled[i]);
             let mut best = usize::MAX;
+            let mut best_dist = 0.0;
             let mut best_s = f64::NEG_INFINITY;
             for k in mesh.adj_start[i]..mesh.adj_start[i + 1] {
                 let j = mesh.adj[k];
@@ -145,13 +152,16 @@ impl<'a> DrainageRouter<'a> {
                 if fj >= fi && land[j] != 0 {
                     continue;
                 }
-                let s = (fi - fj) / self.elen[k];
+                let elen = self.elen[k];
+                let s = (fi - fj) / elen;
                 if s > best_s {
                     best_s = s;
                     best = j;
+                    best_dist = elen;
                 }
             }
             out.receiver[i] = best;
+            out.receiver_dist[i] = best_dist;
         }
         Ok(())
     }

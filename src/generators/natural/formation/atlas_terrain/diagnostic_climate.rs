@@ -94,6 +94,7 @@ pub(super) fn solve(
 
     let topo = topology::VoronoiTopology::build(surface, &orography_m, cancellation)?;
     let ocean_coarse = topo.build_masked_coarse(&ocean_active);
+    let topo_ms = total_timer.elapsed().as_millis();
 
     let axial_tilt_rad = f64::from(spec.axial_tilt_degrees()).to_radians();
     let temperature_offset_c = f64::from(spec.temperature_offset_c());
@@ -114,6 +115,7 @@ pub(super) fn solve(
         &ocean_coarse,
         cancellation,
     )?;
+    let gyre_ms = total_timer.elapsed().as_millis() - topo_ms;
     let mut linear_stats = annual_gyre.stats;
 
     // 2. Converged periodic 12-month Fourier EBM with snow/ice albedo & ocean heat transport.
@@ -127,6 +129,7 @@ pub(super) fn solve(
         &annual_gyre.edge_heat_flux_w_k,
         cancellation,
     )?;
+    let ebm_ms = total_timer.elapsed().as_millis() - topo_ms - gyre_ms;
     linear_stats.merge(ebm_sol.stats);
 
     let layout = ClimateLayerLayout::for_profile(ClimateModelProfile::DiagnosticSeasonalV1);
@@ -194,6 +197,7 @@ pub(super) fn solve(
     let month_outputs = (0..CLIMATE_MONTH_COUNT)
         .map(solve_month)
         .collect::<Result<Vec<_>, _>>()?;
+    let months_ms = total_timer.elapsed().as_millis() - topo_ms - gyre_ms - ebm_ms;
 
     // Transpose month-major solutions into cell-major Monthly*Field containers.
     let mut near_wind = vec![[[0.0_f32; 3]; CLIMATE_MONTH_COUNT]; n];
@@ -214,12 +218,16 @@ pub(super) fn solve(
     let mut annual_evap = 0.0_f64;
     let mut annual_precip = 0.0_f64;
     let mut total_moisture_passes = 0u64;
-    for (m, out) in month_outputs.iter().enumerate() {
+    for out in &month_outputs {
         linear_stats.merge(out.moist.linear_stats);
         total_moisture_passes = total_moisture_passes.saturating_add(out.moist.newton_passes);
         annual_evap += out.moist.mean_evap_mm_day / CLIMATE_MONTH_COUNT as f64;
         annual_precip += out.moist.mean_precip_mm_day / CLIMATE_MONTH_COUNT as f64;
-        for i in 0..n {
+    }
+    let post_timer = StageTimer::now();
+    for i in 0..n {
+        let ssh_i = annual_gyre.ssh_anomaly_m[i];
+        for (m, out) in month_outputs.iter().enumerate() {
             near_wind[i][m] = out.winds.near_wind[i];
             upper_wind[i][m] = out.winds.upper_wind[i];
             shear[i][m] = out.winds.shear[i];
@@ -233,9 +241,10 @@ pub(super) fn solve(
             precip[i][m] = out.moist.precipitation_mm_day[i];
             oro_precip[i][m] = out.moist.orographic_mm_day[i];
             lower_height[i][m] = out.winds.lower_height_anomaly_m[i];
-            ssh_anomaly[i][m] = annual_gyre.ssh_anomaly_m[i];
+            ssh_anomaly[i][m] = ssh_i;
         }
     }
+    let transpose_ms = post_timer.elapsed().as_millis();
 
     let cancelled = || cancellation.is_cancelled();
     let map_climate_err = |e: crate::world::natural::ClimateValidationError| {
@@ -363,15 +372,24 @@ pub(super) fn solve(
     )
     .map_err(|e| AtlasGenerationError::Geometry(e.to_string()))?;
 
+    let seal_ms = post_timer.elapsed().as_millis() - transpose_ms;
     let quality_report = crate::generators::natural::quality::evaluate_diagnostic_climate_quality_for_atlas_cancellable(
         surface,
         (&geometry.fields, terrain_fingerprint),
         &snapshot,
         cancellation,
     )?;
+    let quality_ms = post_timer.elapsed().as_millis() - transpose_ms - seal_ms;
     log::debug!(
-        "Atlas diagnostic seasonal climate ms={} krylov_iters={} max_res={:.2e} moisture_passes={} toa_net={:+.4}W/m2 ep_imbalance={:.2e}",
+        "Atlas diagnostic seasonal climate ms={} (topo={} gyre={} ebm={} months={} transpose={} seal={} quality={}) krylov_iters={} max_res={:.2e} moisture_passes={} toa_net={:+.4}W/m2 ep_imbalance={:.2e}",
         total_timer.elapsed().as_millis(),
+        topo_ms,
+        gyre_ms,
+        ebm_ms,
+        months_ms,
+        transpose_ms,
+        seal_ms,
+        quality_ms,
         linear_stats.iterations,
         linear_stats.final_residual,
         total_moisture_passes,

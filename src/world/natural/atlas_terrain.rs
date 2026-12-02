@@ -22,9 +22,10 @@ use crate::world::CellId;
 /// Delaunay-edge cuts and disconnected puddles.
 pub const ATLAS_TERRAIN_MODEL_VERSION: u32 = 7;
 /// Atomic Atlas product epoch.
-/// Version 17 upgrades current runoff routing to depression-free Priority-Flood with
-/// Priestley–Taylor lake evaporation, Strahler stream orders, and hydraulic channel widths.
-pub const ATLAS_CURRENT_VERSION: u32 = 17;
+/// Version 18 upgrades the diagnostic seasonal climate solver with symmetric
+/// Gauss–Seidel coarse V-cycle preconditioning, Eisenstat–Walker adaptive
+/// Newton moisture forcing, and inexact intermediate EBM Picard tolerances.
+pub const ATLAS_CURRENT_VERSION: u32 = 18;
 /// Measured Atlas Standard C2 face resolution (2026-11-20 work-grid comparisons).
 pub(crate) const ATLAS_STANDARD_CLIMATE_FACE_RESOLUTION: u16 = 16;
 /// Keep the measured Standard FAS grid independently of the fine work resolution.
@@ -705,6 +706,7 @@ impl AtlasTerrainSnapshot {
     }
 
     pub(crate) fn calculate_fingerprint(&self) -> [u8; 32] {
+        use std::io::Write;
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"sekai.atlas-current.v1\0");
         hasher.update(&ATLAS_CURRENT_VERSION.to_le_bytes());
@@ -712,17 +714,23 @@ impl AtlasTerrainSnapshot {
         hasher.update(&self.forcing_fingerprint);
         hasher.update(self.climate.checkpoint().fingerprint());
         hasher.update(&self.initial_water_inventory_m3.to_bits().to_le_bytes());
-        serde_json::to_writer(
-            &mut hasher,
-            &(
-                &self.vegetation,
-                &self.lakes,
-                &self.rivers,
-                &self.runoff_budget,
-                &self.climate_quality,
-            ),
-        )
-        .expect("finite current fields and in-memory hashing cannot fail");
+        {
+            let mut buffered = std::io::BufWriter::with_capacity(64 * 1024, &mut hasher);
+            serde_json::to_writer(
+                &mut buffered,
+                &(
+                    &self.vegetation,
+                    &self.lakes,
+                    &self.rivers,
+                    &self.runoff_budget,
+                    &self.climate_quality,
+                ),
+            )
+            .expect("finite current fields and in-memory hashing cannot fail");
+            buffered
+                .flush()
+                .expect("in-memory BLAKE3 writer is infallible");
+        }
         *hasher.finalize().as_bytes()
     }
 }
@@ -739,17 +747,25 @@ pub(crate) fn terrain_identity(
     fields: &AtlasCellFields,
     depth: u8,
 ) -> [u8; 32] {
+    use std::io::Write;
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"sekai.atlas-terrain.v2\0");
     hasher.update(&ATLAS_TERRAIN_MODEL_VERSION.to_le_bytes());
     hasher.update(&civ_atlas_terrain::FINE_TERRAIN_VERSION.to_le_bytes());
     hasher.update(&[fine.scale().pixels_per_unit(), depth]);
     hasher.update(&surface.fingerprint());
-    fine.coarse_terrain()
-        .write_identity(&mut hasher)
-        .expect("in-memory BLAKE3 writer is infallible");
-    serde_json::to_writer(&mut hasher, water).expect("finite site classes hash in memory");
-    serde_json::to_writer(&mut hasher, fields).expect("finite initialized fields hash in memory");
+    {
+        let mut buffered = std::io::BufWriter::with_capacity(64 * 1024, &mut hasher);
+        fine.coarse_terrain()
+            .write_identity(&mut buffered)
+            .expect("in-memory BLAKE3 writer is infallible");
+        serde_json::to_writer(&mut buffered, water).expect("finite site classes hash in memory");
+        serde_json::to_writer(&mut buffered, fields)
+            .expect("finite initialized fields hash in memory");
+        buffered
+            .flush()
+            .expect("in-memory BLAKE3 writer is infallible");
+    }
     *hasher.finalize().as_bytes()
 }
 

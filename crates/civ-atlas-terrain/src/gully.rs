@@ -5,10 +5,17 @@ const LUT_N: usize = 1024;
 const MAX_OCT: usize = 7;
 // Squared support radius of the original Civ Atlas gully kernel.
 const SUPPORT_RADIUS_SQUARED: f64 = 3.;
-static LUT: LazyLock<[[f32; 2]; LUT_N + 1]> = LazyLock::new(|| {
-    std::array::from_fn(|i| {
+static LUT: LazyLock<[[f64; 4]; LUT_N]> = LazyLock::new(|| {
+    let raw: [[f32; 2]; LUT_N + 1] = std::array::from_fn(|i| {
         let a = i as f64 / LUT_N as f64 * TAU;
         [a.cos() as f32, a.sin() as f32]
+    });
+    std::array::from_fn(|i| {
+        let c0 = f64::from(raw[i][0]);
+        let n0 = f64::from(raw[i + 1][0]);
+        let c1 = f64::from(raw[i][1]);
+        let n1 = f64::from(raw[i + 1][1]);
+        [c0, n0 - c0, c1, n1 - c1]
     })
 });
 fn hash3(seed: u32, p: [i32; 3]) -> u32 {
@@ -20,25 +27,48 @@ fn hash3(seed: u32, p: [i32; 3]) -> u32 {
     h = (h ^ (h >> 16)).wrapping_mul(0x27d4eb2f);
     h ^ (h >> 15)
 }
+const LAYER_CACHE_SLOTS: usize = 16;
+
+#[derive(Debug)]
+struct LayerSlot {
+    cell: Option<[i32; 3]>,
+    // Jittered neighbours within kernel reach of the unit cell, in source order.
+    points: Vec<[f64; 3]>,
+}
+
 #[derive(Debug)]
 struct Layer {
     seed: u32,
-    cell: Option<[i32; 3]>,
-    // Jittered neighbours within kernel reach of the current unit cell, in source order.
-    points: Vec<[f64; 3]>,
+    slots: [LayerSlot; LAYER_CACHE_SLOTS],
 }
+
 impl Layer {
-    fn rebuild_points(&mut self, cell: [i32; 3]) {
-        self.cell = Some(cell);
-        self.points.clear();
+    fn new(seed: u32) -> Self {
+        Self {
+            seed,
+            slots: std::array::from_fn(|_| LayerSlot {
+                cell: None,
+                points: Vec::with_capacity(96),
+            }),
+        }
+    }
+
+    #[inline]
+    fn slot_index(cell: [i32; 3]) -> usize {
+        let h = (cell[0] as u32).wrapping_mul(73_856_093)
+            ^ (cell[1] as u32).wrapping_mul(19_349_663)
+            ^ (cell[2] as u32).wrapping_mul(83_492_791);
+        (h as usize) & (LAYER_CACHE_SLOTS - 1)
+    }
+
+    fn rebuild_points(seed: u32, slot: &mut LayerSlot, cell: [i32; 3]) {
+        slot.cell = Some(cell);
+        slot.points.clear();
         for ix in -2..=2 {
             for iy in -2..=2 {
                 for iz in -2..=2 {
                     let offset = [ix, iy, iz];
-                    let bits = hash3(
-                        self.seed,
-                        std::array::from_fn(|axis| cell[axis] + offset[axis]),
-                    );
+                    let bits = hash3(seed, std::array::from_fn(|axis| cell[axis] + offset[axis]));
                     let point = std::array::from_fn(|axis| {
                         f64::from(offset[axis]) + f64::from((bits >> (10 * axis)) & 1023) / 1024.
                     });
@@ -47,7 +77,7 @@ impl Layer {
                     let gap = point.map(|v| v - v.clamp(0., 1.));
                     if gap[0] * gap[0] + gap[1] * gap[1] + gap[2] * gap[2] < SUPPORT_RADIUS_SQUARED
                     {
-                        self.points.push(point);
+                        slot.points.push(point);
                     }
                 }
             }
@@ -56,14 +86,19 @@ impl Layer {
 
     fn at(&mut self, p: [f64; 3], d: [f64; 3]) -> [f64; 4] {
         let cell = p.map(|v| v.floor() as i32);
-        if self.cell != Some(cell) {
-            self.rebuild_points(cell);
+        let slot = &mut self.slots[Self::slot_index(cell)];
+        if slot.cell != Some(cell) {
+            Self::rebuild_points(self.seed, slot, cell);
         }
-        let f: [f64; 3] = std::array::from_fn(|i| p[i] - cell[i] as f64);
+        let fx = p[0] - cell[0] as f64;
+        let fy = p[1] - cell[1] as f64;
+        let fz = p[2] - cell[2] as f64;
         let (mut wt, mut h, mut g) = (0., 0., 0.);
         let lut = &*LUT;
-        for &point in &self.points {
-            let [vx, vy, vz]: [f64; 3] = std::array::from_fn(|i| f[i] - point[i]);
+        for &[px, py, pz] in &slot.points {
+            let vx = fx - px;
+            let vy = fy - py;
+            let vz = fz - pz;
             let d2 = vx * vx + vy * vy + vz * vz;
             if d2 >= SUPPORT_RADIUS_SQUARED {
                 continue;
@@ -73,13 +108,12 @@ impl Layer {
             wt += w;
             let mut m = vx * d[0] + vy * d[1] + vz * d[2];
             m -= m.floor();
-            let f = m * LUT_N as f64;
-            let i0 = f as usize;
-            let a = f - i0 as f64;
-            let c = lut[i0].map(f64::from);
-            let n = lut[i0 + 1].map(f64::from);
-            h += (c[0] + (n[0] - c[0]) * a) * w;
-            g -= (c[1] + (n[1] - c[1]) * a) * w;
+            let fm = m * LUT_N as f64;
+            let i0 = fm as usize;
+            let a = fm - i0 as f64;
+            let [c0, d0, c1, d1] = lut[i0];
+            h += (c0 + d0 * a) * w;
+            g -= (c1 + d1 * a) * w;
         }
         let inv = if wt > 0. { 1. / wt } else { 0. };
         let s = g * inv * TAU;
@@ -90,15 +124,15 @@ impl Layer {
 #[derive(Debug)]
 pub(crate) struct Gullies {
     layers: [Layer; MAX_OCT],
+    pub(crate) last_tri: usize,
 }
 impl Gullies {
     pub(crate) fn new(seed: u32) -> Self {
         Self {
-            layers: std::array::from_fn(|i| Layer {
-                seed: seed.wrapping_add((i as u32 + 1).wrapping_mul(0x632be5ab)),
-                cell: None,
-                points: Vec::new(),
+            layers: std::array::from_fn(|i| {
+                Layer::new(seed.wrapping_add((i as u32 + 1).wrapping_mul(0x632be5ab)))
             }),
+            last_tri: usize::MAX,
         }
     }
     pub(crate) fn height(&mut self, input: [f64; 11], scale: f64) -> f64 {

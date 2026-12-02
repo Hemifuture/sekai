@@ -22,7 +22,8 @@ struct Segment {
 #[derive(Debug)]
 pub(crate) struct Valleys {
     segments: Vec<Segment>,
-    bins: Vec<Vec<usize>>,
+    bin_offsets: Vec<u32>,
+    bin_segments: Vec<u32>,
     cols: usize,
     rows: usize,
     scale: f64,
@@ -34,14 +35,8 @@ impl Valleys {
     pub(crate) fn new(lines: &[DenseRiver], threshold: f64, scale: f64, size: [f64; 2]) -> Self {
         let cols = (size[0] / BIN).ceil() as usize;
         let rows = (size[1] / BIN).ceil() as usize;
-        let mut out = Self {
-            segments: Vec::new(),
-            bins: vec![Vec::new(); cols * rows],
-            cols,
-            rows,
-            scale,
-            width: size[0],
-        };
+        let mut segments = Vec::new();
+        let mut bins: Vec<Vec<u32>> = vec![Vec::new(); cols * rows];
         let min2 = (2. / scale).powi(2);
         for d in lines {
             let mut i = 0;
@@ -78,8 +73,8 @@ impl Valleys {
                     }
                     // A bin refers to the particular periodic image that intersects it.
                     // The closest-point projection can use its translated start directly.
-                    let idx = out.segments.len();
-                    out.segments.push(Segment {
+                    let idx = segments.len() as u32;
+                    segments.push(Segment {
                         a: [a[0] + shift * scale, a[1]],
                         d: delta,
                         length2: delta[0] * delta[0] + delta[1] * delta[1],
@@ -90,24 +85,43 @@ impl Valleys {
                     });
                     for y in y0 as isize..=y1 {
                         for x in x0.max(0)..=x1.min(cols as isize - 1) {
-                            out.bins[y as usize * cols + x as usize].push(idx);
+                            bins[y as usize * cols + x as usize].push(idx);
                         }
                     }
                 }
                 i = j;
             }
         }
-        out
+        let total: usize = bins.iter().map(Vec::len).sum();
+        let mut bin_offsets = Vec::with_capacity(bins.len() + 1);
+        let mut bin_segments = Vec::with_capacity(total);
+        for bin in &bins {
+            bin_offsets.push(bin_segments.len() as u32);
+            bin_segments.extend_from_slice(bin);
+        }
+        bin_offsets.push(bin_segments.len() as u32);
+        Self {
+            segments,
+            bin_offsets,
+            bin_segments,
+            cols,
+            rows,
+            scale,
+            width: size[0],
+        }
     }
     pub(crate) fn sample(&self, point: [f64; 2]) -> [f32; 2] {
         let x = point[0].rem_euclid(self.width);
         let y = point[1];
         let bx = (x / BIN).floor() as usize;
         let by = ((y / BIN).floor() as isize).clamp(0, self.rows as isize - 1) as usize;
+        let bin = by * self.cols + bx;
+        let start = self.bin_offsets[bin] as usize;
+        let end = self.bin_offsets[bin + 1] as usize;
         let mut carve = 0_f32;
         let mut calm = 0_f32;
-        for &id in &self.bins[by * self.cols + bx] {
-            let s = &self.segments[id];
+        for &id in &self.bin_segments[start..end] {
+            let s = &self.segments[id as usize];
             let qx = x * self.scale - s.a[0];
             let qy = y * self.scale - s.a[1];
             let t = if s.length2 > 0. {

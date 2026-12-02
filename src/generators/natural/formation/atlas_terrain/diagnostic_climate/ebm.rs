@@ -11,7 +11,7 @@ use rayon::prelude::*;
 use super::super::super::global_circulation::{daily_mean_insolation, LIQUID_MIXED_LAYER_MIN_C};
 use super::super::{check_cancelled, AtlasGenerationError};
 use super::topology::{
-    ComplexGraphMatrix, LinearSolveStats, RealGraphMatrix, VoronoiTopology, C64,
+    ComplexGraphMatrix, LinearSolveStats, RealBicgstabScratch, VoronoiTopology, C64,
 };
 use crate::engine::BuildCancellation;
 use crate::world::natural::{
@@ -98,6 +98,12 @@ pub(super) fn solve_periodic_ebm(
     let mut t_annual = vec![15.0_f64; n];
     let mut total_stats = LinearSolveStats::default();
 
+    // Precompute the Picard-invariant diffusion + ocean-advection operator once.
+    let (base_diag, off0) = build_annual_ebm_base(topo, diff_w_k, ocean_edge_heat_flux_w_k);
+    let mut diag0 = vec![0.0_f64; n];
+    let mut rhs0 = vec![0.0_f64; n];
+    let mut scratch0 = RealBicgstabScratch::new(n, &topo.global_coarse);
+
     // Annual k=0 Picard passes to settle the Sellers (1969) / North (1975) snow/ice line.
     for pass in 0..DIAGNOSTIC_ALBEDO_PICARD_PASSES {
         check_cancelled(cancellation)?;
@@ -112,28 +118,41 @@ pub(super) fn solve_periodic_ebm(
                 .clamp(P4_SURFACE_TARGET_RANGE_C[0], P4_SURFACE_TARGET_RANGE_C[1]);
             annual_asr[i] = ann;
             annual_sl_eq[i] = eq;
-            b_slope[i] = gray_longwave_slope_w_m2_k(eq);
+            let b = gray_longwave_slope_w_m2_k(eq);
+            b_slope[i] = b;
+            let ba = b * topo.areas_m2[i];
+            diag0[i] = base_diag[i] + ba;
+            rhs0[i] = ba * eq;
         }
-
-        let (mat0, rhs0) = build_annual_ebm_system(
-            topo,
-            &b_slope,
-            &annual_sl_eq,
-            diff_w_k,
-            ocean_edge_heat_flux_w_k,
-        );
-        let guess = if pass == 0 { &annual_sl_eq } else { &t_annual };
-        let (sol, stats) = topo.solve_real_bicgstab(
-            &mat0,
+        if pass == 0 {
+            t_annual.copy_from_slice(&annual_sl_eq);
+        }
+        // Intermediate snow/ice-line Picard passes only need a coarse solve; the
+        // final pass enforces the full `DIAGNOSTIC_LINEAR_RELATIVE_TOLERANCE`.
+        let picard_tol = if pass + 1 == DIAGNOSTIC_ALBEDO_PICARD_PASSES {
+            DIAGNOSTIC_LINEAR_RELATIVE_TOLERANCE
+        } else if pass == 0 {
+            1.0e-4
+        } else {
+            1.0e-5
+        };
+        let stats = topo.solve_real_bicgstab_in_place(
+            &diag0,
+            &off0,
             &rhs0,
-            guess,
+            &mut t_annual,
             &topo.global_coarse,
-            DIAGNOSTIC_LINEAR_RELATIVE_TOLERANCE,
+            &mut scratch0,
+            picard_tol,
             "ebm-annual",
             cancellation,
         )?;
-        t_annual = sol;
-        total_stats.merge(stats);
+        if pass + 1 == DIAGNOSTIC_ALBEDO_PICARD_PASSES {
+            total_stats.merge(stats);
+        } else {
+            total_stats.iterations = total_stats.iterations.saturating_add(stats.iterations);
+            total_stats.initial_residual = total_stats.initial_residual.max(stats.initial_residual);
+        }
 
         if pass + 1 < DIAGNOSTIC_ALBEDO_PICARD_PASSES {
             let span = DIAGNOSTIC_SNOW_ICE_ALBEDO_ONSET_C - DIAGNOSTIC_SNOW_ICE_ALBEDO_FULL_C;
@@ -279,22 +298,17 @@ pub(super) fn solve_periodic_ebm(
     })
 }
 
-fn build_annual_ebm_system(
+fn build_annual_ebm_base(
     topo: &VoronoiTopology,
-    b_slope: &[f64],
-    annual_sl_eq: &[f64],
     diff_w_k: f64,
     ocean_edge_heat_flux_w_k: &[f64],
-) -> (RealGraphMatrix, Vec<f64>) {
+) -> (Vec<f64>, Vec<f64>) {
     let n = topo.areas_m2.len();
-    let mut diag = vec![0.0_f64; n];
+    let mut base_diag = vec![0.0_f64; n];
     let mut off = vec![0.0_f64; topo.neighbors.len()];
-    let mut rhs = vec![0.0_f64; n];
 
     for i in 0..n {
-        let ba = b_slope[i] * topo.areas_m2[i];
-        rhs[i] = ba * annual_sl_eq[i];
-        let mut d = ba;
+        let mut d = 0.0_f64;
         for k in topo.offsets[i]..topo.offsets[i + 1] {
             let (_, edge_idx_u32, sign) = topo.neighbors[k];
             let e = edge_idx_u32 as usize;
@@ -310,9 +324,9 @@ fn build_annual_ebm_system(
                 off[k] += q_oc;
             }
         }
-        diag[i] = d;
+        base_diag[i] = d;
     }
-    (RealGraphMatrix { diag, off }, rhs)
+    (base_diag, off)
 }
 
 fn build_harmonic_ebm_system(

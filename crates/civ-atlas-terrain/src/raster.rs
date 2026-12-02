@@ -29,10 +29,16 @@ pub(crate) struct Triangle {
     pub nodes: [usize; 3],
     pub normals: [[f64; 3]; 3],
 }
+#[derive(Debug, Clone, Copy)]
+struct BinEntry {
+    tri: u32,
+    normals: [[f64; 3]; 3],
+}
 #[derive(Debug)]
 pub(crate) struct Coverage {
     pub triangles: Vec<Triangle>,
-    bins: Vec<Vec<usize>>,
+    bin_offsets: Vec<u32>,
+    bin_entries: Vec<BinEntry>,
 }
 pub(crate) fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [
@@ -67,28 +73,47 @@ fn arc_z(p: [f64; 3], q: [f64; 3], n: [f64; 3], ext: &mut [f64; 2]) {
 impl Coverage {
     #[cfg(test)]
     pub(crate) fn support_tiles(&self, active: &[f64]) -> Vec<[usize; 2]> {
-        self.bins
-            .iter()
-            .enumerate()
-            .filter_map(|(k, bin)| {
-                bin.iter()
-                    .any(|&t| self.triangles[t].nodes.iter().any(|&i| active[i] != 0.))
+        (0..self.bin_offsets.len() - 1)
+            .filter_map(|k| {
+                let start = self.bin_offsets[k] as usize;
+                let end = self.bin_offsets[k + 1] as usize;
+                self.bin_entries[start..end]
+                    .iter()
+                    .any(|entry| {
+                        self.triangles[entry.tri as usize]
+                            .nodes
+                            .iter()
+                            .any(|&i| active[i] != 0.)
+                    })
                     .then_some([k % (WIDTH / BIN) * BIN, k / (WIDTH / BIN) * BIN])
             })
             .collect()
     }
+    pub(crate) fn residual_bins(&self, residual: &[f64]) -> Vec<bool> {
+        (0..self.bin_offsets.len() - 1)
+            .map(|k| {
+                let start = self.bin_offsets[k] as usize;
+                let end = self.bin_offsets[k + 1] as usize;
+                self.bin_entries[start..end].iter().any(|entry| {
+                    self.triangles[entry.tri as usize]
+                        .nodes
+                        .iter()
+                        .any(|&i| residual[i] != 0.)
+                })
+            })
+            .collect()
+    }
     pub(crate) fn new(mesh: &Mesh, cancel: &dyn Fn() -> bool) -> Result<Self, TerrainError> {
-        let mut out = Self {
-            triangles: Vec::with_capacity(mesh.triangles.len() / 3),
-            bins: vec![Vec::new(); WIDTH / BIN * (HEIGHT / BIN)],
-        };
+        let bin_count = WIDTH / BIN * (HEIGHT / BIN);
+        let mut triangles = Vec::with_capacity(mesh.triangles.len() / 3);
+        let mut bins: Vec<Vec<u32>> = vec![Vec::new(); bin_count];
         for ids in mesh.triangles.chunks_exact(3) {
             check_cancel(cancel)?;
             let p: [[_; 3]; 3] =
                 std::array::from_fn(|i| std::array::from_fn(|j| mesh.xyz[3 * ids[i] + j] as f64));
             let mut normals = [cross(p[0], p[1]), cross(p[1], p[2]), cross(p[2], p[0])];
             let vol = dot(p[0], normals[1]);
-            let t = out.triangles.len();
+            let t = triangles.len();
             let mut ext = [
                 p[0][2].max(p[1][2]).max(p[2][2]),
                 p[0][2].min(p[1][2]).min(p[2][2]),
@@ -103,7 +128,7 @@ impl Coverage {
                     }
                 }
             }
-            out.triangles.push(Triangle {
+            triangles.push(Triangle {
                 nodes: [ids[0], ids[1], ids[2]],
                 normals,
             });
@@ -160,32 +185,85 @@ impl Coverage {
             }
             for y in y0..=y1 {
                 for x in x0..=x1 {
-                    out.bins[y * (WIDTH / BIN) + x.rem_euclid((WIDTH / BIN) as isize) as usize]
-                        .push(t);
+                    bins[y * (WIDTH / BIN) + x.rem_euclid((WIDTH / BIN) as isize) as usize]
+                        .push(t as u32);
                 }
             }
         }
-        Ok(out)
+        let total_entries: usize = bins.iter().map(Vec::len).sum();
+        let mut bin_offsets = Vec::with_capacity(bin_count + 1);
+        let mut bin_entries = Vec::with_capacity(total_entries);
+        for bin in &bins {
+            bin_offsets.push(bin_entries.len() as u32);
+            // Store in reverse triangle order so scans match original overwrite priority sequentially.
+            for &tri in bin.iter().rev() {
+                bin_entries.push(BinEntry {
+                    tri,
+                    normals: triangles[tri as usize].normals,
+                });
+            }
+        }
+        bin_offsets.push(bin_entries.len() as u32);
+        Ok(Self {
+            triangles,
+            bin_offsets,
+            bin_entries,
+        })
     }
+    #[inline]
     pub(crate) fn locate(&self, xy: [f64; 2], q: [f64; 3]) -> Option<(usize, [f64; 3])> {
-        // Source scan overwrites shared-edge pixels in triangle order.
-        self.bins[bin_index(xy)].iter().rev().find_map(|&t| {
-            let n = &self.triangles[t].normals;
+        let b = bin_index(xy);
+        let start = self.bin_offsets[b] as usize;
+        let end = self.bin_offsets[b + 1] as usize;
+        for entry in &self.bin_entries[start..end] {
+            let n = &entry.normals;
             let dc = dot(n[0], q);
             if dc < 0. {
-                return None;
+                continue;
             }
             let da = dot(n[1], q);
             if da < 0. {
-                return None;
+                continue;
             }
             let db = dot(n[2], q);
             if db < 0. {
-                return None;
+                continue;
             }
             let sum = da + db + dc;
-            (sum > 0.).then(|| (t, [da / sum, db / sum, dc / sum]))
-        })
+            if sum > 0. {
+                return Some((entry.tri as usize, [da / sum, db / sum, dc / sum]));
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub(crate) fn locate_cached(
+        &self,
+        xy: [f64; 2],
+        q: [f64; 3],
+        last_tri: &mut usize,
+    ) -> Option<(usize, [f64; 3])> {
+        let lt = *last_tri;
+        if lt < self.triangles.len() {
+            let n = &self.triangles[lt].normals;
+            let dc = dot(n[0], q);
+            if dc > 0. {
+                let da = dot(n[1], q);
+                if da > 0. {
+                    let db = dot(n[2], q);
+                    if db > 0. {
+                        let sum = da + db + dc;
+                        return Some((lt, [da / sum, db / sum, dc / sum]));
+                    }
+                }
+            }
+        }
+        let found = self.locate(xy, q);
+        if let Some((t, _)) = found {
+            *last_tri = t;
+        }
+        found
     }
 
     /// Arbitrary directions can lie at source vertices where rounded dot/cross
@@ -198,30 +276,59 @@ impl Coverage {
         q: [f64; 3],
         xyz: &[f32],
     ) -> Option<(usize, [f64; 3])> {
-        self.locate(xy, q).or_else(|| {
-            let determinant = |a: [f64; 3], b: [f64; 3], c: [f64; 3]| {
-                let coord = |p: [f64; 3]| robust::Coord3D {
-                    x: p[0],
-                    y: p[1],
-                    z: p[2],
-                };
-                robust::orient3d(coord(a), coord(b), coord(c), coord([0.0; 3]))
+        self.locate(xy, q)
+            .or_else(|| self.locate_direction_robust(xy, q, xyz))
+    }
+
+    #[inline]
+    pub(crate) fn locate_direction_cached(
+        &self,
+        xy: [f64; 2],
+        q: [f64; 3],
+        xyz: &[f32],
+        last_tri: &mut usize,
+    ) -> Option<(usize, [f64; 3])> {
+        self.locate_cached(xy, q, last_tri).or_else(|| {
+            let found = self.locate_direction_robust(xy, q, xyz);
+            if let Some((t, _)) = found {
+                *last_tri = t;
+            }
+            found
+        })
+    }
+
+    #[cold]
+    fn locate_direction_robust(
+        &self,
+        xy: [f64; 2],
+        q: [f64; 3],
+        xyz: &[f32],
+    ) -> Option<(usize, [f64; 3])> {
+        let determinant = |a: [f64; 3], b: [f64; 3], c: [f64; 3]| {
+            let coord = |p: [f64; 3]| robust::Coord3D {
+                x: p[0],
+                y: p[1],
+                z: p[2],
             };
-            self.bins[bin_index(xy)].iter().rev().find_map(|&t| {
-                let p = self.triangles[t]
-                    .nodes
-                    .map(|i| std::array::from_fn(|j| f64::from(xyz[3 * i + j])));
-                let orientation = determinant(p[0], p[1], p[2]).signum();
-                let weights = [
-                    determinant(p[1], p[2], q),
-                    determinant(p[2], p[0], q),
-                    determinant(p[0], p[1], q),
-                ]
-                .map(|v| v * orientation);
-                let sum = weights.iter().sum::<f64>();
-                (weights.iter().all(|&v| v >= 0.0) && sum > 0.0)
-                    .then(|| (t, weights.map(|v| v / sum)))
-            })
+            robust::orient3d(coord(a), coord(b), coord(c), coord([0.0; 3]))
+        };
+        let b = bin_index(xy);
+        let start = self.bin_offsets[b] as usize;
+        let end = self.bin_offsets[b + 1] as usize;
+        self.bin_entries[start..end].iter().find_map(|entry| {
+            let t = entry.tri as usize;
+            let p = self.triangles[t]
+                .nodes
+                .map(|i| std::array::from_fn(|j| f64::from(xyz[3 * i + j])));
+            let orientation = determinant(p[0], p[1], p[2]).signum();
+            let weights = [
+                determinant(p[1], p[2], q),
+                determinant(p[2], p[0], q),
+                determinant(p[0], p[1], q),
+            ]
+            .map(|v| v * orientation);
+            let sum = weights.iter().sum::<f64>();
+            (weights.iter().all(|&v| v >= 0.0) && sum > 0.0).then(|| (t, weights.map(|v| v / sum)))
         })
     }
 }
@@ -340,10 +447,11 @@ impl RasterBase {
         let rows = elevation.chunks_mut(WIDTH);
         rows.enumerate().try_for_each(|(y, row)| {
             check_cancel(cancel)?;
+            let mut last_tri = usize::MAX;
             for (x, sample) in row.iter_mut().enumerate() {
                 let xy = [x as f64 + 0.5, y as f64 + 0.5];
                 let (t, w) = cover
-                    .locate_direction(xy, direction(frame(xy)), &m.xyz)
+                    .locate_direction_cached(xy, direction(frame(xy)), &m.xyz, &mut last_tri)
                     .ok_or(TerrainError::InvalidOutput {
                         field: "sphere coverage",
                     })?;
@@ -373,24 +481,30 @@ fn blur(
     src: &mut [f32],
     tmp: &mut [f32],
     r: usize,
-    cancel: &dyn Fn() -> bool,
+    cancel: &(dyn Fn() -> bool + Sync),
 ) -> Result<(), TerrainError> {
-    for y in 0..HEIGHT {
+    let blur_row = |(y, out_row): (usize, &mut [f32])| {
         check_cancel(cancel)?;
-        let row = y * WIDTH;
+        let in_row = &src[y * WIDTH..(y + 1) * WIDTH];
         let cl = frame([0.5, y as f64 + 0.5])[2];
         let rx = ((r as f64 / cl.max(1e-3) + 0.5).floor() as usize).min((WIDTH - 1) / 2);
         let inv = 1. / (2 * rx + 1) as f64;
         let mut acc = 0.;
         for x in -(rx as isize)..=rx as isize {
-            acc += src[row + x.rem_euclid(WIDTH as isize) as usize] as f64;
+            acc += in_row[x.rem_euclid(WIDTH as isize) as usize] as f64;
         }
         for x in 0..WIDTH {
-            tmp[row + x] = (acc * inv) as f32;
-            acc +=
-                src[row + (x + rx + 1) % WIDTH] as f64 - src[row + (x + WIDTH - rx) % WIDTH] as f64;
+            out_row[x] = (acc * inv) as f32;
+            acc += in_row[(x + rx + 1) % WIDTH] as f64 - in_row[(x + WIDTH - rx) % WIDTH] as f64;
         }
-    }
+        Ok::<_, TerrainError>(())
+    };
+    #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
+    tmp.par_chunks_mut(WIDTH)
+        .enumerate()
+        .try_for_each(blur_row)?;
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+    tmp.chunks_mut(WIDTH).enumerate().try_for_each(blur_row)?;
     let mut acc = vec![0_f64; WIDTH];
     for y in -(r as isize)..=r as isize {
         let row = y.clamp(0, HEIGHT as isize - 1) as usize * WIDTH;
@@ -411,7 +525,9 @@ fn blur(
     }
     Ok(())
 }
+#[inline]
 pub(crate) fn spline(base: &[f32], xy: [f64; 2]) -> f64 {
+    const MASK: usize = WIDTH - 1;
     let [sx, sy] = xy;
     let xf = sx.floor();
     let yf = sy.floor();
@@ -425,20 +541,21 @@ pub(crate) fn spline(base: &[f32], xy: [f64; 2]) -> f64 {
         (-3. * tx * tx * tx + 3. * tx * tx + 3. * tx + 1.) / 6.,
         tx * tx * tx / 6.,
     ];
-    let x0 = (xf as isize - 1).rem_euclid(WIDTH as isize) as usize;
-    let x1 = (x0 + 1) % WIDTH;
-    let x2 = (x1 + 1) % WIDTH;
-    let x3 = (x2 + 1) % WIDTH;
+    let by = [
+        uy * uy * uy / 6.,
+        (3. * ty * ty * ty - 6. * ty * ty + 4.) / 6.,
+        (-3. * ty * ty * ty + 3. * ty * ty + 3. * ty + 1.) / 6.,
+        (ty * ty * ty) / 6.,
+    ];
+    let x0 = ((xf as isize - 1) as usize) & MASK;
+    let x1 = (x0 + 1) & MASK;
+    let x2 = (x1 + 1) & MASK;
+    let x3 = (x2 + 1) & MASK;
+    let y_base = yf as isize - 1;
     let mut v = 0.;
-    for j in 0..4 {
-        let r = (yf as isize - 1 + j).clamp(0, HEIGHT as isize - 1) as usize * WIDTH;
-        let by = match j {
-            0 => uy * uy * uy / 6.,
-            1 => (3. * ty * ty * ty - 6. * ty * ty + 4.) / 6.,
-            2 => (-3. * ty * ty * ty + 3. * ty * ty + 3. * ty + 1.) / 6.,
-            _ => (ty * ty * ty) / 6.,
-        };
-        v += by
+    for (j, &wy) in by.iter().enumerate() {
+        let r = (y_base + j as isize).clamp(0, HEIGHT as isize - 1) as usize * WIDTH;
+        v += wy
             * (bx[0] * base[r + x0] as f64
                 + bx[1] * base[r + x1] as f64
                 + bx[2] * base[r + x2] as f64
@@ -446,13 +563,15 @@ pub(crate) fn spline(base: &[f32], xy: [f64; 2]) -> f64 {
     }
     v
 }
+#[inline]
 pub(crate) fn bilinear(base: &[f32], xy: [f64; 2]) -> f64 {
+    const MASK: usize = WIDTH - 1;
     let [sx, sy] = xy;
     let sy = sy.clamp(0., (HEIGHT - 1) as f64);
     let xf = sx.floor();
     let tx = sx - xf;
-    let x0 = (xf as isize).rem_euclid(WIDTH as isize) as usize;
-    let x1 = (x0 + 1) % WIDTH;
+    let x0 = (xf as isize as usize) & MASK;
+    let x1 = (x0 + 1) & MASK;
     let y0 = sy.floor() as usize;
     let y1 = (y0 + 1).min(HEIGHT - 1);
     let ty = sy - y0 as f64;

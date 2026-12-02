@@ -49,6 +49,9 @@ impl MinHeap {
             entries: Vec::with_capacity(capacity),
         }
     }
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+    }
     pub(crate) fn push(&mut self, id: usize, p: f64) {
         let mut i = self.entries.len();
         self.entries.push((id, p));

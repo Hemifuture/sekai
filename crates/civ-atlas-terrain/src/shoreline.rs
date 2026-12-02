@@ -17,6 +17,8 @@ pub(crate) struct Detail {
     tile: Vec<f32>,
     seed: u32,
     spacing: f64,
+    rot_c: f64,
+    rot_s: f64,
 }
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Raw {
@@ -28,11 +30,14 @@ struct TriNoise<'a> {
     tile: &'a [f32],
     p: [f64; 3],
     weights: [f64; 3],
+    c: f64,
+    s: f64,
 }
 impl TriNoise<'_> {
+    #[inline]
     fn at(&self, f: f64, o: f64) -> f64 {
-        let c = 0.61_f64.cos();
-        let s = 0.61_f64.sin();
+        let c = self.c;
+        let s = self.s;
         let mut out = 0.;
         for p in 0..3 {
             let wp = self.weights[p];
@@ -80,6 +85,8 @@ impl Detail {
             tile,
             seed,
             spacing,
+            rot_c: 0.61_f64.cos(),
+            rot_s: 0.61_f64.sin(),
         }
     }
     pub(crate) fn workspace(&self) -> Gullies {
@@ -103,7 +110,7 @@ impl Detail {
         let [clon, slon, cl, sl] = f;
         let q = raster::direction(f);
         let (t, w) = cover
-            .locate_direction(xy, q, xyz)
+            .locate_direction_cached(xy, q, xyz, &mut gullies.last_tri)
             .ok_or(TerrainError::InvalidOutput {
                 field: "fine coverage",
             })?;
@@ -127,6 +134,8 @@ impl Detail {
             tile: &self.tile,
             p,
             weights,
+            c: self.rot_c,
+            s: self.rot_s,
         };
         let base_height = || {
             if zoom {

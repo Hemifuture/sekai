@@ -113,13 +113,113 @@ pub(super) struct ComplexGraphMatrix {
     pub(super) off: Vec<f64>,
 }
 
-/// Unstructured greedy 3-hop aggregation for Galerkin 2-level V-cycle preconditioning.
+/// Sentinel in `CoarseGraph::fine_edge_to_coarse` for an inactive fine edge.
+const COARSE_SLOT_INACTIVE: u32 = u32::MAX;
+/// Sentinel in `CoarseGraph::fine_edge_to_coarse` for an edge inside one coarse aggregate (`cj == ci`).
+const COARSE_SLOT_DIAG: u32 = u32::MAX - 1;
+
+/// Unstructured greedy 2-hop aggregation for Galerkin 2-level V-cycle preconditioning.
 pub(super) struct CoarseGraph {
     pub(super) coarse_count: usize,
     /// `u32::MAX` denotes an inactive (Dirichlet-excluded) fine cell.
     pub(super) cell_to_coarse: Vec<u32>,
     pub(super) coarse_offsets: Vec<usize>,
     pub(super) coarse_neighbors: Vec<u32>,
+    /// Direct map from fine CSR edge index `k` to `coarse_mat.off` index (or `COARSE_SLOT_DIAG`/`COARSE_SLOT_INACTIVE`).
+    fine_edge_to_coarse: Vec<u32>,
+}
+
+/// Reusable workspace for real BiCGSTAB + 2-level Galerkin V-cycle across Newton passes.
+pub(super) struct RealBicgstabScratch {
+    inv_diag: Vec<f64>,
+    ax: Vec<f64>,
+    r: Vec<f64>,
+    r_hat: Vec<f64>,
+    p: Vec<f64>,
+    v: Vec<f64>,
+    s: Vec<f64>,
+    t: Vec<f64>,
+    y: Vec<f64>,
+    z: Vec<f64>,
+    coarse_diag: Vec<f64>,
+    coarse_inv_diag: Vec<f64>,
+    coarse_off: Vec<f64>,
+    rc: Vec<f64>,
+    c_x: Vec<f64>,
+    c_r: Vec<f64>,
+    c_r_hat: Vec<f64>,
+    c_p: Vec<f64>,
+    c_v: Vec<f64>,
+    c_s: Vec<f64>,
+    c_t: Vec<f64>,
+    c_y: Vec<f64>,
+    c_z: Vec<f64>,
+}
+
+impl RealBicgstabScratch {
+    pub(super) fn new(n: usize, coarse: &CoarseGraph) -> Self {
+        let nc = coarse.coarse_count;
+        Self {
+            inv_diag: vec![0.0; n],
+            ax: vec![0.0; n],
+            r: vec![0.0; n],
+            r_hat: vec![0.0; n],
+            p: vec![0.0; n],
+            v: vec![0.0; n],
+            s: vec![0.0; n],
+            t: vec![0.0; n],
+            y: vec![0.0; n],
+            z: vec![0.0; n],
+            coarse_diag: vec![0.0; nc],
+            coarse_inv_diag: vec![0.0; nc],
+            coarse_off: vec![0.0; coarse.coarse_neighbors.len()],
+            rc: vec![0.0; nc],
+            c_x: vec![0.0; nc],
+            c_r: vec![0.0; nc],
+            c_r_hat: vec![0.0; nc],
+            c_p: vec![0.0; nc],
+            c_v: vec![0.0; nc],
+            c_s: vec![0.0; nc],
+            c_t: vec![0.0; nc],
+            c_y: vec![0.0; nc],
+            c_z: vec![0.0; nc],
+        }
+    }
+}
+
+struct ComplexCoarseScratch {
+    fine_inv_diag: Vec<C64>,
+    coarse_inv_diag: Vec<C64>,
+    rc: Vec<C64>,
+    x: Vec<C64>,
+    r: Vec<C64>,
+    r_hat: Vec<C64>,
+    p: Vec<C64>,
+    v: Vec<C64>,
+    s: Vec<C64>,
+    t: Vec<C64>,
+    y: Vec<C64>,
+    z: Vec<C64>,
+}
+
+impl ComplexCoarseScratch {
+    fn new(fine_diag: &[C64], coarse_diag: &[C64]) -> Self {
+        let nc = coarse_diag.len();
+        Self {
+            fine_inv_diag: fine_diag.iter().map(|&d| C64::ONE.div(d)).collect(),
+            coarse_inv_diag: coarse_diag.iter().map(|&d| C64::ONE.div(d)).collect(),
+            rc: vec![C64::ZERO; nc],
+            x: vec![C64::ZERO; nc],
+            r: vec![C64::ZERO; nc],
+            r_hat: vec![C64::ZERO; nc],
+            p: vec![C64::ZERO; nc],
+            v: vec![C64::ZERO; nc],
+            s: vec![C64::ZERO; nc],
+            t: vec![C64::ZERO; nc],
+            y: vec![C64::ZERO; nc],
+            z: vec![C64::ZERO; nc],
+        }
+    }
 }
 
 /// Immutable source-surface geometry and finite-volume topology.
@@ -127,6 +227,8 @@ pub(super) struct VoronoiTopology {
     pub(super) offsets: Vec<usize>,
     /// `(neighbor_cell, edge_index, sign_from_i_to_j)` in CSR order.
     pub(super) neighbors: Vec<(u32, u32, f32)>,
+    /// Compact neighbor cell IDs parallel to `neighbors` for dense SpMV / V-cycle cache locality.
+    neighbor_cells: Vec<u32>,
     pub(super) areas_m2: Vec<f64>,
     pub(super) total_area_m2: f64,
     pub(super) radius_m: f64,
@@ -234,9 +336,11 @@ impl VoronoiTopology {
         }
 
         let global_coarse = build_coarse_graph(&offsets, &neighbors, n, None);
+        let neighbor_cells: Vec<u32> = neighbors.iter().map(|&(j, _, _)| j).collect();
         let mut topo = Self {
             offsets,
             neighbors,
+            neighbor_cells,
             areas_m2,
             total_area_m2,
             radius_m,
@@ -353,46 +457,79 @@ impl VoronoiTopology {
         label: &str,
         cancellation: &BuildCancellation,
     ) -> Result<(Vec<f64>, LinearSolveStats), AtlasGenerationError> {
-        let n = self.areas_m2.len();
         let mut x = initial_guess.to_vec();
+        let mut scratch = RealBicgstabScratch::new(self.areas_m2.len(), coarse);
+        let stats = self.solve_real_bicgstab_in_place(
+            &mat.diag,
+            &mat.off,
+            rhs,
+            &mut x,
+            coarse,
+            &mut scratch,
+            rel_tol,
+            label,
+            cancellation,
+        )?;
+        Ok((x, stats))
+    }
+
+    /// In-place BiCGSTAB reusing caller-owned matrix slices and Krylov/V-cycle scratch buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn solve_real_bicgstab_in_place(
+        &self,
+        diag: &[f64],
+        off: &[f64],
+        rhs: &[f64],
+        x: &mut [f64],
+        coarse: &CoarseGraph,
+        scratch: &mut RealBicgstabScratch,
+        rel_tol: f64,
+        label: &str,
+        cancellation: &BuildCancellation,
+    ) -> Result<LinearSolveStats, AtlasGenerationError> {
+        let n = self.areas_m2.len();
         let b_norm = l2_norm_real(rhs);
         if b_norm == 0.0 {
             x.fill(0.0);
-            return Ok((
-                x,
-                LinearSolveStats {
-                    iterations: 1,
-                    initial_residual: 0.0,
-                    final_residual: 0.0,
-                },
-            ));
+            return Ok(LinearSolveStats {
+                iterations: 1,
+                initial_residual: 0.0,
+                final_residual: 0.0,
+            });
         }
-        let mut ax = vec![0.0_f64; n];
-        self.spmv_real(mat, &x, &mut ax);
-        let mut r = vec![0.0_f64; n];
+        self.spmv_real(diag, off, x, &mut scratch.ax);
         for i in 0..n {
-            r[i] = rhs[i] - ax[i];
+            scratch.r[i] = rhs[i] - scratch.ax[i];
         }
-        let initial_residual = l2_norm_real(&r) / b_norm;
+        let initial_residual = l2_norm_real(&scratch.r) / b_norm;
         if initial_residual <= rel_tol {
-            return Ok((
-                x,
-                LinearSolveStats {
-                    iterations: 1,
-                    initial_residual,
-                    final_residual: initial_residual,
-                },
-            ));
+            return Ok(LinearSolveStats {
+                iterations: 1,
+                initial_residual,
+                final_residual: initial_residual,
+            });
         }
 
-        let coarse_mat = self.assemble_coarse_real(mat, coarse);
-        let r_hat = r.clone();
-        let mut p = vec![0.0_f64; n];
-        let mut v = vec![0.0_f64; n];
-        let mut s = vec![0.0_f64; n];
-        let mut t = vec![0.0_f64; n];
-        let mut y = vec![0.0_f64; n];
-        let mut z = vec![0.0_f64; n];
+        self.assemble_coarse_real(
+            diag,
+            off,
+            coarse,
+            &mut scratch.coarse_diag,
+            &mut scratch.coarse_off,
+        );
+        for (slot, &d) in scratch.inv_diag.iter_mut().zip(diag.iter()) {
+            *slot = if d != 0.0 { 1.0 / d } else { 0.0 };
+        }
+        for (slot, &d) in scratch
+            .coarse_inv_diag
+            .iter_mut()
+            .zip(scratch.coarse_diag.iter())
+        {
+            *slot = if d != 0.0 { 1.0 / d } else { 0.0 };
+        }
+        scratch.r_hat.copy_from_slice(&scratch.r);
+        scratch.p.fill(0.0);
+        scratch.v.fill(0.0);
         let mut rho_prev = 1.0_f64;
         let mut alpha = 1.0_f64;
         let mut omega = 1.0_f64;
@@ -404,52 +541,52 @@ impl VoronoiTopology {
                 check_cancelled(cancellation)?;
             }
             iterations = u64::from(iter);
-            let rho = dot_real(&r_hat, &r);
+            let rho = dot_real(&scratch.r_hat, &scratch.r);
             if rho.abs() <= 1.0e-300 {
                 break;
             }
             if iter == 1 {
-                p.copy_from_slice(&r);
+                scratch.p.copy_from_slice(&scratch.r);
             } else {
                 let beta = (rho / rho_prev) * (alpha / omega);
                 for i in 0..n {
-                    p[i] = r[i] + beta * (p[i] - omega * v[i]);
+                    scratch.p[i] = scratch.r[i] + beta * (scratch.p[i] - omega * scratch.v[i]);
                 }
             }
-            self.apply_vcycle_real(mat, coarse, &coarse_mat, &p, &mut y);
-            self.spmv_real(mat, &y, &mut v);
-            let r_hat_v = dot_real(&r_hat, &v);
+            self.apply_vcycle_real(diag, off, coarse, scratch, true);
+            self.spmv_real(diag, off, &scratch.y, &mut scratch.v);
+            let r_hat_v = dot_real(&scratch.r_hat, &scratch.v);
             if r_hat_v.abs() <= 1.0e-300 {
                 break;
             }
             alpha = rho / r_hat_v;
             for i in 0..n {
-                s[i] = r[i] - alpha * v[i];
+                scratch.s[i] = scratch.r[i] - alpha * scratch.v[i];
             }
-            let s_rel = l2_norm_real(&s) / b_norm;
+            let s_rel = l2_norm_real(&scratch.s) / b_norm;
             if s_rel <= rel_tol {
                 for i in 0..n {
-                    x[i] += alpha * y[i];
+                    x[i] += alpha * scratch.y[i];
                 }
                 rel_res = s_rel;
                 break;
             }
-            self.apply_vcycle_real(mat, coarse, &coarse_mat, &s, &mut z);
-            self.spmv_real(mat, &z, &mut t);
-            let tt = dot_real(&t, &t);
+            self.apply_vcycle_real(diag, off, coarse, scratch, false);
+            self.spmv_real(diag, off, &scratch.z, &mut scratch.t);
+            let tt = dot_real(&scratch.t, &scratch.t);
             if tt <= 1.0e-300 {
                 for i in 0..n {
-                    x[i] += alpha * y[i];
+                    x[i] += alpha * scratch.y[i];
                 }
                 rel_res = s_rel;
                 break;
             }
-            omega = dot_real(&t, &s) / tt;
+            omega = dot_real(&scratch.t, &scratch.s) / tt;
             for i in 0..n {
-                x[i] += alpha * y[i] + omega * z[i];
-                r[i] = s[i] - omega * t[i];
+                x[i] += alpha * scratch.y[i] + omega * scratch.z[i];
+                scratch.r[i] = scratch.s[i] - omega * scratch.t[i];
             }
-            rel_res = l2_norm_real(&r) / b_norm;
+            rel_res = l2_norm_real(&scratch.r) / b_norm;
             if rel_res <= rel_tol {
                 break;
             }
@@ -460,10 +597,10 @@ impl VoronoiTopology {
         }
 
         // Verify true unpreconditioned residual directly against `A x - b`.
-        self.spmv_real(mat, &x, &mut ax);
+        self.spmv_real(diag, off, x, &mut scratch.ax);
         let mut true_sq = 0.0_f64;
         for i in 0..n {
-            let d = rhs[i] - ax[i];
+            let d = rhs[i] - scratch.ax[i];
             true_sq += d * d;
         }
         let true_res = true_sq.sqrt() / b_norm;
@@ -472,14 +609,11 @@ impl VoronoiTopology {
                 "diagnostic {label} linear solve failed to converge: rel_res={true_res:.3e} (iter={iterations}, last_krylov={rel_res:.3e})"
             )));
         }
-        Ok((
-            x,
-            LinearSolveStats {
-                iterations,
-                initial_residual,
-                final_residual: true_res.min(initial_residual),
-            },
-        ))
+        Ok(LinearSolveStats {
+            iterations,
+            initial_residual,
+            final_residual: true_res.min(initial_residual),
+        })
     }
 
     /// Solves complex sparse linear system `A z = b` via 2-level Galerkin-preconditioned
@@ -508,6 +642,7 @@ impl VoronoiTopology {
         let mut r = rhs.to_vec();
         let initial_residual = 1.0;
         let coarse_mat = self.assemble_coarse_complex(mat, coarse);
+        let mut c_scratch = ComplexCoarseScratch::new(&mat.diag, &coarse_mat.diag);
 
         let r_hat = r.clone();
         let mut p = vec![C64::ZERO; n];
@@ -539,7 +674,7 @@ impl VoronoiTopology {
                     p[i] = r[i].add(beta.mul(p[i].sub(omega.mul(v[i]))));
                 }
             }
-            self.apply_vcycle_complex(mat, coarse, &coarse_mat, &p, &mut y);
+            self.apply_vcycle_complex(mat, coarse, &coarse_mat, &p, &mut y, &mut c_scratch);
             self.spmv_complex(mat, &y, &mut v);
             let r_hat_v = dot_hermitian(&r_hat, &v);
             if r_hat_v.norm_sq() <= 1.0e-300 {
@@ -557,7 +692,7 @@ impl VoronoiTopology {
                 rel_res = s_rel;
                 break;
             }
-            self.apply_vcycle_complex(mat, coarse, &coarse_mat, &s, &mut z);
+            self.apply_vcycle_complex(mat, coarse, &coarse_mat, &s, &mut z, &mut c_scratch);
             self.spmv_complex(mat, &z, &mut t);
             let tt = dot_hermitian(&t, &t);
             if tt.norm_sq() <= 1.0e-300 {
@@ -604,21 +739,23 @@ impl VoronoiTopology {
         ))
     }
 
-    fn spmv_real(&self, mat: &RealGraphMatrix, x: &[f64], out: &mut [f64]) {
-        for i in 0..mat.diag.len() {
-            let mut acc = mat.diag[i] * x[i];
+    fn spmv_real(&self, diag: &[f64], off: &[f64], x: &[f64], out: &mut [f64]) {
+        let nb = &self.neighbor_cells;
+        for i in 0..diag.len() {
+            let mut acc = diag[i] * x[i];
             for k in self.offsets[i]..self.offsets[i + 1] {
-                acc += mat.off[k] * x[self.neighbors[k].0 as usize];
+                acc += off[k] * x[nb[k] as usize];
             }
             out[i] = acc;
         }
     }
 
     fn spmv_complex(&self, mat: &ComplexGraphMatrix, x: &[C64], out: &mut [C64]) {
+        let nb = &self.neighbor_cells;
         for i in 0..mat.diag.len() {
             let mut acc = mat.diag[i].mul(x[i]);
             for k in self.offsets[i]..self.offsets[i + 1] {
-                acc = acc.add(x[self.neighbors[k].0 as usize].scale(mat.off[k]));
+                acc = acc.add(x[nb[k] as usize].scale(mat.off[k]));
             }
             out[i] = acc;
         }
@@ -626,36 +763,34 @@ impl VoronoiTopology {
 
     fn assemble_coarse_real(
         &self,
-        mat: &RealGraphMatrix,
+        fine_diag: &[f64],
+        fine_off: &[f64],
         coarse: &CoarseGraph,
-    ) -> CoarseRealMatrix {
-        let nc = coarse.coarse_count;
-        let mut diag = vec![0.0_f64; nc];
-        let mut off = vec![0.0_f64; coarse.coarse_neighbors.len()];
-        for i in 0..mat.diag.len() {
+        diag: &mut [f64],
+        off: &mut [f64],
+    ) {
+        diag.fill(0.0);
+        off.fill(0.0);
+        let fine_to_coarse = &coarse.fine_edge_to_coarse;
+        for (i, &d) in fine_diag.iter().enumerate() {
             let ci = coarse.cell_to_coarse[i];
             if ci == u32::MAX {
                 continue;
             }
             let ci_u = ci as usize;
-            diag[ci_u] += mat.diag[i];
+            diag[ci_u] += d;
             for k in self.offsets[i]..self.offsets[i + 1] {
-                let cj = coarse.cell_to_coarse[self.neighbors[k].0 as usize];
-                if cj == u32::MAX {
+                let slot = fine_to_coarse[k];
+                if slot == COARSE_SLOT_INACTIVE {
                     continue;
                 }
-                if cj == ci {
-                    diag[ci_u] += mat.off[k];
+                if slot == COARSE_SLOT_DIAG {
+                    diag[ci_u] += fine_off[k];
                 } else {
-                    let row = &coarse.coarse_neighbors
-                        [coarse.coarse_offsets[ci_u]..coarse.coarse_offsets[ci_u + 1]];
-                    if let Ok(pos) = row.binary_search(&cj) {
-                        off[coarse.coarse_offsets[ci_u] + pos] += mat.off[k];
-                    }
+                    off[slot as usize] += fine_off[k];
                 }
             }
         }
-        CoarseRealMatrix { diag, off }
     }
 
     fn assemble_coarse_complex(
@@ -666,6 +801,7 @@ impl VoronoiTopology {
         let nc = coarse.coarse_count;
         let mut diag = vec![C64::ZERO; nc];
         let mut off = vec![0.0_f64; coarse.coarse_neighbors.len()];
+        let fine_to_coarse = &coarse.fine_edge_to_coarse;
         for i in 0..mat.diag.len() {
             let ci = coarse.cell_to_coarse[i];
             if ci == u32::MAX {
@@ -674,18 +810,14 @@ impl VoronoiTopology {
             let ci_u = ci as usize;
             diag[ci_u] = diag[ci_u].add(mat.diag[i]);
             for k in self.offsets[i]..self.offsets[i + 1] {
-                let cj = coarse.cell_to_coarse[self.neighbors[k].0 as usize];
-                if cj == u32::MAX {
+                let slot = fine_to_coarse[k];
+                if slot == COARSE_SLOT_INACTIVE {
                     continue;
                 }
-                if cj == ci {
+                if slot == COARSE_SLOT_DIAG {
                     diag[ci_u].re += mat.off[k];
                 } else {
-                    let row = &coarse.coarse_neighbors
-                        [coarse.coarse_offsets[ci_u]..coarse.coarse_offsets[ci_u + 1]];
-                    if let Ok(pos) = row.binary_search(&cj) {
-                        off[coarse.coarse_offsets[ci_u] + pos] += mat.off[k];
-                    }
+                    off[slot as usize] += mat.off[k];
                 }
             }
         }
@@ -694,59 +826,80 @@ impl VoronoiTopology {
 
     fn apply_vcycle_real(
         &self,
-        mat: &RealGraphMatrix,
+        diag: &[f64],
+        off: &[f64],
         coarse: &CoarseGraph,
-        coarse_mat: &CoarseRealMatrix,
-        rhs: &[f64],
-        out: &mut [f64],
+        scratch: &mut RealBicgstabScratch,
+        use_p_to_y: bool,
     ) {
-        let n = mat.diag.len();
+        let (rhs, out): (&[f64], &mut [f64]) = if use_p_to_y {
+            (&scratch.p, &mut scratch.y)
+        } else {
+            (&scratch.s, &mut scratch.z)
+        };
+        let n = diag.len();
+        let nb = &self.neighbor_cells;
         out.fill(0.0);
         // Forward Gauss–Seidel pre-smooth.
         for i in 0..n {
-            let d = mat.diag[i];
-            if d == 0.0 {
+            let inv_d = scratch.inv_diag[i];
+            if inv_d == 0.0 {
                 continue;
             }
             let mut sum = rhs[i];
             for k in self.offsets[i]..self.offsets[i + 1] {
-                sum -= mat.off[k] * out[self.neighbors[k].0 as usize];
+                sum -= off[k] * out[nb[k] as usize];
             }
-            out[i] = sum / d;
+            out[i] = sum * inv_d;
         }
         // Restrict residual `r_c = P^T (rhs - A out)`.
         if coarse.coarse_count > 0 {
-            let mut rc = vec![0.0_f64; coarse.coarse_count];
+            scratch.rc.fill(0.0);
             for i in 0..n {
                 let ci = coarse.cell_to_coarse[i];
                 if ci == u32::MAX {
                     continue;
                 }
-                let mut ax_i = mat.diag[i] * out[i];
+                let mut ax_i = diag[i] * out[i];
                 for k in self.offsets[i]..self.offsets[i + 1] {
-                    ax_i += mat.off[k] * out[self.neighbors[k].0 as usize];
+                    ax_i += off[k] * out[nb[k] as usize];
                 }
-                rc[ci as usize] += rhs[i] - ax_i;
+                scratch.rc[ci as usize] += rhs[i] - ax_i;
             }
-            let ec = solve_coarse_real(coarse, coarse_mat, &rc);
+            solve_coarse_real_in_place(
+                coarse,
+                &scratch.coarse_diag,
+                &scratch.coarse_inv_diag,
+                &scratch.coarse_off,
+                &scratch.rc,
+                &mut scratch.c_x,
+                &mut scratch.c_r,
+                &mut scratch.c_r_hat,
+                &mut scratch.c_p,
+                &mut scratch.c_v,
+                &mut scratch.c_s,
+                &mut scratch.c_t,
+                &mut scratch.c_y,
+                &mut scratch.c_z,
+            );
             for i in 0..n {
                 let ci = coarse.cell_to_coarse[i];
                 if ci != u32::MAX {
-                    out[i] += ec[ci as usize];
+                    out[i] += scratch.c_x[ci as usize];
                 }
             }
         }
         // Backward Gauss–Seidel post-smooth.
         for i in (0..n).rev() {
-            let d = mat.diag[i];
-            if d == 0.0 {
+            let inv_d = scratch.inv_diag[i];
+            if inv_d == 0.0 {
                 continue;
             }
             let mut sum = rhs[i];
             for k in self.offsets[i]..self.offsets[i + 1] {
-                sum -= mat.off[k] * out[self.neighbors[k].0 as usize];
+                sum -= off[k] * out[nb[k] as usize];
             }
-            out[i] = sum / d;
+            out[i] = sum * inv_d;
         }
     }
 
@@ -757,22 +910,24 @@ impl VoronoiTopology {
         coarse_mat: &CoarseComplexMatrix,
         rhs: &[C64],
         out: &mut [C64],
+        c_scratch: &mut ComplexCoarseScratch,
     ) {
         let n = mat.diag.len();
+        let nb = &self.neighbor_cells;
         out.fill(C64::ZERO);
         for i in 0..n {
-            let d = mat.diag[i];
-            if d.norm_sq() == 0.0 {
+            let inv_d = c_scratch.fine_inv_diag[i];
+            if inv_d.norm_sq() == 0.0 {
                 continue;
             }
             let mut sum = rhs[i];
             for k in self.offsets[i]..self.offsets[i + 1] {
-                sum = sum.sub(out[self.neighbors[k].0 as usize].scale(mat.off[k]));
+                sum = sum.sub(out[nb[k] as usize].scale(mat.off[k]));
             }
-            out[i] = sum.div(d);
+            out[i] = sum.mul(inv_d);
         }
         if coarse.coarse_count > 0 {
-            let mut rc = vec![C64::ZERO; coarse.coarse_count];
+            c_scratch.rc.fill(C64::ZERO);
             for i in 0..n {
                 let ci = coarse.cell_to_coarse[i];
                 if ci == u32::MAX {
@@ -780,35 +935,30 @@ impl VoronoiTopology {
                 }
                 let mut ax_i = mat.diag[i].mul(out[i]);
                 for k in self.offsets[i]..self.offsets[i + 1] {
-                    ax_i = ax_i.add(out[self.neighbors[k].0 as usize].scale(mat.off[k]));
+                    ax_i = ax_i.add(out[nb[k] as usize].scale(mat.off[k]));
                 }
-                rc[ci as usize] = rc[ci as usize].add(rhs[i].sub(ax_i));
+                c_scratch.rc[ci as usize] = c_scratch.rc[ci as usize].add(rhs[i].sub(ax_i));
             }
-            let ec = solve_coarse_complex(coarse, coarse_mat, &rc);
+            solve_coarse_complex_in_place(coarse, coarse_mat, c_scratch);
             for i in 0..n {
                 let ci = coarse.cell_to_coarse[i];
                 if ci != u32::MAX {
-                    out[i] = out[i].add(ec[ci as usize]);
+                    out[i] = out[i].add(c_scratch.x[ci as usize]);
                 }
             }
         }
         for i in (0..n).rev() {
-            let d = mat.diag[i];
-            if d.norm_sq() == 0.0 {
+            let inv_d = c_scratch.fine_inv_diag[i];
+            if inv_d.norm_sq() == 0.0 {
                 continue;
             }
             let mut sum = rhs[i];
             for k in self.offsets[i]..self.offsets[i + 1] {
-                sum = sum.sub(out[self.neighbors[k].0 as usize].scale(mat.off[k]));
+                sum = sum.sub(out[nb[k] as usize].scale(mat.off[k]));
             }
-            out[i] = sum.div(d);
+            out[i] = sum.mul(inv_d);
         }
     }
-}
-
-struct CoarseRealMatrix {
-    diag: Vec<f64>,
-    off: Vec<f64>,
 }
 
 struct CoarseComplexMatrix {
@@ -816,55 +966,86 @@ struct CoarseComplexMatrix {
     off: Vec<f64>,
 }
 
-fn solve_coarse_real(coarse: &CoarseGraph, mat: &CoarseRealMatrix, rhs: &[f64]) -> Vec<f64> {
+#[allow(clippy::too_many_arguments)]
+fn solve_coarse_real_in_place(
+    coarse: &CoarseGraph,
+    diag: &[f64],
+    inv_diag: &[f64],
+    off: &[f64],
+    rhs: &[f64],
+    x: &mut [f64],
+    r: &mut [f64],
+    r_hat: &mut [f64],
+    p: &mut [f64],
+    v: &mut [f64],
+    s: &mut [f64],
+    t: &mut [f64],
+    y: &mut [f64],
+    z: &mut [f64],
+) {
     let nc = coarse.coarse_count;
-    let mut x = vec![0.0_f64; nc];
+    x.fill(0.0);
     let b_norm = l2_norm_real(rhs);
     if b_norm == 0.0 {
-        return x;
+        return;
     }
-    let spmv = |v: &[f64], out: &mut [f64]| {
+    let spmv = |vec_in: &[f64], out: &mut [f64]| {
         for i in 0..nc {
-            let mut acc = mat.diag[i] * v[i];
+            let mut acc = diag[i] * vec_in[i];
             for k in coarse.coarse_offsets[i]..coarse.coarse_offsets[i + 1] {
-                acc += mat.off[k] * v[coarse.coarse_neighbors[k] as usize];
+                acc += off[k] * vec_in[coarse.coarse_neighbors[k] as usize];
             }
             out[i] = acc;
         }
     };
-    let mut r = rhs.to_vec();
-    let r_hat = r.clone();
-    let mut p = vec![0.0_f64; nc];
-    let mut v = vec![0.0_f64; nc];
-    let mut s = vec![0.0_f64; nc];
-    let mut t = vec![0.0_f64; nc];
-    let mut y = vec![0.0_f64; nc];
-    let mut z = vec![0.0_f64; nc];
+    let sgs_precond = |rhs_vec: &[f64], out: &mut [f64]| {
+        out.fill(0.0);
+        for i in 0..nc {
+            let inv_d = inv_diag[i];
+            if inv_d == 0.0 {
+                continue;
+            }
+            let mut sum = rhs_vec[i];
+            for k in coarse.coarse_offsets[i]..coarse.coarse_offsets[i + 1] {
+                sum -= off[k] * out[coarse.coarse_neighbors[k] as usize];
+            }
+            out[i] = sum * inv_d;
+        }
+        for i in (0..nc).rev() {
+            let inv_d = inv_diag[i];
+            if inv_d == 0.0 {
+                continue;
+            }
+            let mut sum = rhs_vec[i];
+            for k in coarse.coarse_offsets[i]..coarse.coarse_offsets[i + 1] {
+                sum -= off[k] * out[coarse.coarse_neighbors[k] as usize];
+            }
+            out[i] = sum * inv_d;
+        }
+    };
+    r.copy_from_slice(rhs);
+    r_hat.copy_from_slice(rhs);
+    p.fill(0.0);
+    v.fill(0.0);
     let mut rho_prev = 1.0_f64;
     let mut alpha = 1.0_f64;
     let mut omega = 1.0_f64;
-    for iter in 1..=32 {
-        let rho = dot_real(&r_hat, &r);
+    for iter in 1..=24 {
+        let rho = dot_real(r_hat, r);
         if rho.abs() <= 1.0e-300 {
             break;
         }
         if iter == 1 {
-            p.copy_from_slice(&r);
+            p.copy_from_slice(r);
         } else {
             let beta = (rho / rho_prev) * (alpha / omega);
             for i in 0..nc {
                 p[i] = r[i] + beta * (p[i] - omega * v[i]);
             }
         }
-        for i in 0..nc {
-            y[i] = if mat.diag[i] != 0.0 {
-                p[i] / mat.diag[i]
-            } else {
-                0.0
-            };
-        }
-        spmv(&y, &mut v);
-        let r_hat_v = dot_real(&r_hat, &v);
+        sgs_precond(p, y);
+        spmv(y, v);
+        let r_hat_v = dot_real(r_hat, v);
         if r_hat_v.abs() <= 1.0e-300 {
             break;
         }
@@ -872,46 +1053,43 @@ fn solve_coarse_real(coarse: &CoarseGraph, mat: &CoarseRealMatrix, rhs: &[f64]) 
         for i in 0..nc {
             s[i] = r[i] - alpha * v[i];
         }
-        if l2_norm_real(&s) <= 1.0e-2 * b_norm {
+        if l2_norm_real(s) <= 1.0e-2 * b_norm {
             for i in 0..nc {
                 x[i] += alpha * y[i];
             }
             break;
         }
-        for i in 0..nc {
-            z[i] = if mat.diag[i] != 0.0 {
-                s[i] / mat.diag[i]
-            } else {
-                0.0
-            };
-        }
-        spmv(&z, &mut t);
-        let tt = dot_real(&t, &t);
+        sgs_precond(s, z);
+        spmv(z, t);
+        let tt = dot_real(t, t);
         if tt <= 1.0e-300 {
             for i in 0..nc {
                 x[i] += alpha * y[i];
             }
             break;
         }
-        omega = dot_real(&t, &s) / tt;
+        omega = dot_real(t, s) / tt;
         for i in 0..nc {
             x[i] += alpha * y[i] + omega * z[i];
             r[i] = s[i] - omega * t[i];
         }
-        if l2_norm_real(&r) <= 1.0e-2 * b_norm || omega.abs() <= 1.0e-300 {
+        if l2_norm_real(r) <= 1.0e-2 * b_norm || omega.abs() <= 1.0e-300 {
             break;
         }
         rho_prev = rho;
     }
-    x
 }
 
-fn solve_coarse_complex(coarse: &CoarseGraph, mat: &CoarseComplexMatrix, rhs: &[C64]) -> Vec<C64> {
+fn solve_coarse_complex_in_place(
+    coarse: &CoarseGraph,
+    mat: &CoarseComplexMatrix,
+    sc: &mut ComplexCoarseScratch,
+) {
     let nc = coarse.coarse_count;
-    let mut x = vec![C64::ZERO; nc];
-    let b_norm = l2_norm_complex(rhs);
+    sc.x.fill(C64::ZERO);
+    let b_norm = l2_norm_complex(&sc.rc);
     if b_norm == 0.0 {
-        return x;
+        return;
     }
     let spmv = |v: &[C64], out: &mut [C64]| {
         for i in 0..nc {
@@ -922,70 +1100,86 @@ fn solve_coarse_complex(coarse: &CoarseGraph, mat: &CoarseComplexMatrix, rhs: &[
             out[i] = acc;
         }
     };
-    let mut r = rhs.to_vec();
-    let r_hat = r.clone();
-    let mut p = vec![C64::ZERO; nc];
-    let mut v = vec![C64::ZERO; nc];
-    let mut s = vec![C64::ZERO; nc];
-    let mut t = vec![C64::ZERO; nc];
-    let mut y = vec![C64::ZERO; nc];
-    let mut z = vec![C64::ZERO; nc];
+    let sgs_precond = |rhs_vec: &[C64], inv_diag: &[C64], out: &mut [C64]| {
+        out.fill(C64::ZERO);
+        for i in 0..nc {
+            let inv_d = inv_diag[i];
+            if inv_d.norm_sq() == 0.0 {
+                continue;
+            }
+            let mut sum = rhs_vec[i];
+            for k in coarse.coarse_offsets[i]..coarse.coarse_offsets[i + 1] {
+                sum = sum.sub(out[coarse.coarse_neighbors[k] as usize].scale(mat.off[k]));
+            }
+            out[i] = sum.mul(inv_d);
+        }
+        for i in (0..nc).rev() {
+            let inv_d = inv_diag[i];
+            if inv_d.norm_sq() == 0.0 {
+                continue;
+            }
+            let mut sum = rhs_vec[i];
+            for k in coarse.coarse_offsets[i]..coarse.coarse_offsets[i + 1] {
+                sum = sum.sub(out[coarse.coarse_neighbors[k] as usize].scale(mat.off[k]));
+            }
+            out[i] = sum.mul(inv_d);
+        }
+    };
+    sc.r.copy_from_slice(&sc.rc);
+    sc.r_hat.copy_from_slice(&sc.rc);
+    sc.p.fill(C64::ZERO);
+    sc.v.fill(C64::ZERO);
     let mut rho_prev = C64::ONE;
     let mut alpha = C64::ONE;
     let mut omega = C64::ONE;
-    for iter in 1..=32 {
-        let rho = dot_hermitian(&r_hat, &r);
+    for iter in 1..=24 {
+        let rho = dot_hermitian(&sc.r_hat, &sc.r);
         if rho.norm_sq() <= 1.0e-300 {
             break;
         }
         if iter == 1 {
-            p.copy_from_slice(&r);
+            sc.p.copy_from_slice(&sc.r);
         } else {
             let beta = rho.div(rho_prev).mul(alpha.div(omega));
             for i in 0..nc {
-                p[i] = r[i].add(beta.mul(p[i].sub(omega.mul(v[i]))));
+                sc.p[i] = sc.r[i].add(beta.mul(sc.p[i].sub(omega.mul(sc.v[i]))));
             }
         }
-        for i in 0..nc {
-            y[i] = p[i].div(mat.diag[i]);
-        }
-        spmv(&y, &mut v);
-        let r_hat_v = dot_hermitian(&r_hat, &v);
+        sgs_precond(&sc.p, &sc.coarse_inv_diag, &mut sc.y);
+        spmv(&sc.y, &mut sc.v);
+        let r_hat_v = dot_hermitian(&sc.r_hat, &sc.v);
         if r_hat_v.norm_sq() <= 1.0e-300 {
             break;
         }
         alpha = rho.div(r_hat_v);
         for i in 0..nc {
-            s[i] = r[i].sub(alpha.mul(v[i]));
+            sc.s[i] = sc.r[i].sub(alpha.mul(sc.v[i]));
         }
-        if l2_norm_complex(&s) <= 1.0e-2 * b_norm {
+        if l2_norm_complex(&sc.s) <= 1.0e-2 * b_norm {
             for i in 0..nc {
-                x[i] = x[i].add(alpha.mul(y[i]));
+                sc.x[i] = sc.x[i].add(alpha.mul(sc.y[i]));
             }
             break;
         }
-        for i in 0..nc {
-            z[i] = s[i].div(mat.diag[i]);
-        }
-        spmv(&z, &mut t);
-        let tt = dot_hermitian(&t, &t);
+        sgs_precond(&sc.s, &sc.coarse_inv_diag, &mut sc.z);
+        spmv(&sc.z, &mut sc.t);
+        let tt = dot_hermitian(&sc.t, &sc.t);
         if tt.norm_sq() <= 1.0e-300 {
             for i in 0..nc {
-                x[i] = x[i].add(alpha.mul(y[i]));
+                sc.x[i] = sc.x[i].add(alpha.mul(sc.y[i]));
             }
             break;
         }
-        omega = dot_hermitian(&t, &s).div(tt);
+        omega = dot_hermitian(&sc.t, &sc.s).div(tt);
         for i in 0..nc {
-            x[i] = x[i].add(alpha.mul(y[i])).add(omega.mul(z[i]));
-            r[i] = s[i].sub(omega.mul(t[i]));
+            sc.x[i] = sc.x[i].add(alpha.mul(sc.y[i])).add(omega.mul(sc.z[i]));
+            sc.r[i] = sc.s[i].sub(omega.mul(sc.t[i]));
         }
-        if l2_norm_complex(&r) <= 1.0e-2 * b_norm || omega.norm_sq() <= 1.0e-300 {
+        if l2_norm_complex(&sc.r) <= 1.0e-2 * b_norm || omega.norm_sq() <= 1.0e-300 {
             break;
         }
         rho_prev = rho;
     }
-    x
 }
 
 /// Deterministic greedy 2-hop graph aggregation producing `~n / 18` coarse nodes.
@@ -1047,11 +1241,33 @@ fn build_coarse_graph(
         coarse_neighbors.extend_from_slice(row);
     }
     coarse_offsets.push(coarse_neighbors.len());
+    let mut fine_edge_to_coarse = vec![COARSE_SLOT_INACTIVE; neighbors.len()];
+    for i in 0..n {
+        let ci = cell_to_coarse[i];
+        if ci == u32::MAX {
+            continue;
+        }
+        let ci_u = ci as usize;
+        let row_start = coarse_offsets[ci_u];
+        let row = &coarse_neighbors[row_start..coarse_offsets[ci_u + 1]];
+        for k in offsets[i]..offsets[i + 1] {
+            let cj = cell_to_coarse[neighbors[k].0 as usize];
+            if cj == u32::MAX {
+                continue;
+            }
+            if cj == ci {
+                fine_edge_to_coarse[k] = COARSE_SLOT_DIAG;
+            } else if let Ok(pos) = row.binary_search(&cj) {
+                fine_edge_to_coarse[k] = (row_start + pos) as u32;
+            }
+        }
+    }
     CoarseGraph {
         coarse_count: nc,
         cell_to_coarse,
         coarse_offsets,
         coarse_neighbors,
+        fine_edge_to_coarse,
     }
 }
 

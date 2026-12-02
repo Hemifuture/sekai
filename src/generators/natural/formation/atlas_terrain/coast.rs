@@ -159,12 +159,18 @@ fn potentially_marine(
     // This preliminary footprint is allowed to overestimate. The verified final flood
     // can still promote any additional inland face that actually admits water.
     let step = fine.canonical_angular_step_radians();
-    band.flood(&adjacency, (fine, beds), cancel, &|sampler, _, passage| {
-        let ends = passage
-            .vertices
-            .map(|vertex| mesh.directions[vertex as usize]);
-        BedArc::new(ends).has_water(sampler, step, cancel)
-    })?;
+    band.flood(
+        &adjacency,
+        (fine, beds),
+        None,
+        cancel,
+        &|sampler, _, passage| {
+            let ends = passage
+                .vertices
+                .map(|vertex| mesh.directions[vertex as usize]);
+            BedArc::new(ends).has_water(sampler, step, cancel)
+        },
+    )?;
     Ok(band.reached)
 }
 
@@ -178,19 +184,23 @@ struct WorkingBed<'a> {
 /// fixed world can reuse a terrain survey; native and fine divide checks stay distinct.
 #[derive(Default)]
 struct PassageReadings {
-    native: FxHashMap<[u32; 2], bool>,
-    divides: FxHashMap<[u32; 2], Vec<[f64; 3]>>,
-    native_windows: FxHashMap<[u32; 2], Vec<[f64; 3]>>,
+    native: FxHashMap<u64, bool>,
+    divides: FxHashMap<u64, Vec<[f64; 3]>>,
+    native_windows: FxHashMap<u64, Vec<[f64; 3]>>,
     inland_floors: Vec<Option<bool>>,
 }
 
 impl PassageReadings {
-    fn inherited(&self, mesh: &Mesh) -> FxHashMap<[u32; 2], Vec<[f64; 3]>> {
-        let mut result = FxHashMap::<[u32; 2], Vec<[f64; 3]>>::default();
-        for (&edge, points) in self.native_windows.iter().chain(&self.divides) {
+    fn inherited(&self, mesh: &Mesh) -> FxHashMap<u64, Vec<[f64; 3]>> {
+        let mut result = FxHashMap::<u64, Vec<[f64; 3]>>::default();
+        for (&edge_u64, points) in self.native_windows.iter().chain(&self.divides) {
+            if points.is_empty() {
+                continue;
+            }
+            let edge = [(edge_u64 >> 32) as u32, edge_u64 as u32];
             for &point in points {
                 result
-                    .entry(mesh.segment_at(edge, point))
+                    .entry(support::edge_key_u64(mesh.segment_at(edge, point)))
                     .or_default()
                     .push(point);
             }
@@ -202,6 +212,10 @@ impl PassageReadings {
         result
     }
 }
+
+const EDGE_UNKNOWN: u8 = 0;
+const EDGE_WET: u8 = 1;
+const EDGE_DRY: u8 = 2;
 
 fn resolve(
     (fine, sites): (&FineTerrain, &[Option<AtlasSiteBody>]),
@@ -220,41 +234,94 @@ fn resolve(
     let mut floor = vec![false; map.cell_count()];
     let inherited = readings.inherited(field.mesh);
     let mut openings = BTreeMap::<usize, Vec<[f64; 3]>>::new();
-    for (i, passage) in support.passages.iter().enumerate() {
-        if i % 4096 == 0 {
-            check_cancelled(cancel)?;
-        }
-        if passage.vertices.iter().any(|&v| seeded(v as usize)) {
-            for &cell in &passage.cells {
-                ocean.admit(cell as usize);
+    let mut clearance = vec![None; support.passages.len()];
+    let mut edge_known = vec![EDGE_UNKNOWN; support.passages.len()];
+    let has_readings =
+        !inherited.is_empty() || !readings.divides.is_empty() || !readings.native.is_empty();
+    if has_readings {
+        let classify = |passage: &Passage| {
+            let key = support::edge_key_u64(passage.vertices);
+            let known_wet = inherited.contains_key(&key);
+            let mut cl = None;
+            let mut ek = if known_wet { EDGE_WET } else { EDGE_UNKNOWN };
+            if let Some(points) = readings.divides.get(&key) {
+                let wet = !points.is_empty();
+                cl = Some(wet);
+                ek = if wet { EDGE_WET } else { EDGE_DRY };
+            } else if ek == EDGE_UNKNOWN {
+                if let Some(&false) = readings.native.get(&key) {
+                    ek = EDGE_DRY;
+                }
+            }
+            (cl, ek, known_wet)
+        };
+        #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
+        let classified: Vec<(Option<bool>, u8, bool)> =
+            support.passages.par_iter().map(classify).collect();
+        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+        let classified: Vec<(Option<bool>, u8, bool)> =
+            support.passages.iter().map(classify).collect();
+        for (i, (passage, (cl, ek, known_wet))) in
+            support.passages.iter().zip(classified).enumerate()
+        {
+            if i % 4096 == 0 {
+                check_cancelled(cancel)?;
+            }
+            if passage.vertices.iter().any(|&v| seeded(v as usize)) {
+                for &cell in &passage.cells {
+                    ocean.admit(cell as usize);
+                }
+            }
+            clearance[i] = cl;
+            edge_known[i] = ek;
+            if known_wet {
+                let key = support::edge_key_u64(passage.vertices);
+                openings.insert(i, inherited[&key].clone());
+            }
+            if known_wet || passage.vertices.iter().any(|&v| bed[v as usize] < 0.0) {
+                for &cell in &passage.cells {
+                    floor[cell as usize] = true;
+                }
             }
         }
-        let known = inherited.get(&support::edge_key(passage.vertices));
-        if let Some(points) = known {
-            openings.insert(i, points.clone());
-        }
-        if known.is_some() || passage.vertices.iter().any(|&v| bed[v as usize] < 0.0) {
-            for &cell in &passage.cells {
-                floor[cell as usize] = true;
+    } else {
+        for (i, passage) in support.passages.iter().enumerate() {
+            if i % 4096 == 0 {
+                check_cancelled(cancel)?;
+            }
+            if passage.vertices.iter().any(|&v| seeded(v as usize)) {
+                for &cell in &passage.cells {
+                    ocean.admit(cell as usize);
+                }
+            }
+            if passage.vertices.iter().any(|&v| bed[v as usize] < 0.0) {
+                for &cell in &passage.cells {
+                    floor[cell as usize] = true;
+                }
             }
         }
     }
     let adjacency = Adjacency::new(&support.passages, map.cell_count(), cancel)?;
-    let mut clearance = vec![None; support.passages.len()];
     let inspect = |sampler: &mut FineSurfaceSampler<'_>, edge: &Passage| {
-        let key = support::edge_key(edge.vertices);
+        let key = support::edge_key_u64(edge.vertices);
         if inherited.contains_key(&key) {
             return Ok(true);
         }
         if let Some(&wet) = readings.native.get(&key) {
             return Ok(wet);
         }
-        let ends = key.map(|vertex| support.directions[vertex as usize]);
+        let ends =
+            support::edge_key(edge.vertices).map(|vertex| support.directions[vertex as usize]);
         BedArc::new(ends).has_water(sampler, native_step, cancel)
     };
-    let mut tested = ocean.flood(&adjacency, (fine, bed), cancel, &|sampler, _, edge| {
-        inspect(sampler, edge)
-    })?;
+    let mut tested = ocean.flood(
+        &adjacency,
+        (fine, bed),
+        Some(&edge_known),
+        cancel,
+        &|sampler, _, edge| inspect(sampler, edge),
+    )?;
+    ocean.newly_reached.clear();
     mark_inland_floors(
         (fine, field),
         &ocean.reached,
@@ -263,41 +330,81 @@ fn resolve(
         cancel,
     )?;
     let flood_ms = timer.elapsed().as_millis();
-    let closed_markers = |floor: &[bool], marine: &[bool]| -> Vec<bool> {
-        floor
-            .iter()
-            .zip(marine)
-            .map(|(&has_floor, &sea)| has_floor && !sea)
-            .collect()
-    };
-    let closed = closed_markers(&floor, &ocean.reached);
+    let mut closed: Vec<bool> = floor
+        .iter()
+        .zip(&ocean.reached)
+        .map(|(&has_floor, &sea)| has_floor && !sea)
+        .collect();
     let forest =
         basins::MarkerForest::new(&support.passages, bed, &ocean.reached, &closed, cancel)?;
+    let mut tracker = forest.tracker(&ocean.reached);
     let forest_ms = timer.elapsed().as_millis() - flood_ms;
     let mut checked = 0;
     let mut wet_divides = Vec::new();
     let mut iterations = 0;
+    let mut changed_cells = Vec::new();
     loop {
         check_cancelled(cancel)?;
         iterations += 1;
-        let closed = closed_markers(&floor, &ocean.reached);
-        let owners = forest.owners(&ocean.reached, &closed, cancel)?;
-        let boundary: Vec<_> = support
-            .passages
-            .iter()
-            .enumerate()
-            .filter_map(|(i, p)| {
-                let [a, b] = p.cells.map(|v| v as usize);
-                (owners[a] != owners[b] && clearance[i].is_none()).then_some(i)
-            })
-            .collect();
+        let boundary: Vec<usize> = if iterations == 1 {
+            let owners = tracker.owners();
+            #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
+            let b: Vec<usize> = support
+                .passages
+                .par_iter()
+                .enumerate()
+                .filter_map(|(i, p)| {
+                    if clearance[i].is_some() {
+                        return None;
+                    }
+                    let [a, b] = p.cells.map(|v| v as usize);
+                    (owners[a] != owners[b]).then_some(i)
+                })
+                .collect();
+            #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+            let b: Vec<usize> = support
+                .passages
+                .iter()
+                .enumerate()
+                .filter_map(|(i, p)| {
+                    if clearance[i].is_some() {
+                        return None;
+                    }
+                    let [a, b] = p.cells.map(|v| v as usize);
+                    (owners[a] != owners[b]).then_some(i)
+                })
+                .collect();
+            b
+        } else {
+            let (owners, flipped) =
+                tracker.update(&forest, &ocean.reached, &closed, &changed_cells, cancel)?;
+            let mut b = Vec::new();
+            for &cell in flipped {
+                for &edge_id in
+                    &adjacency.edges[adjacency.offsets[cell]..adjacency.offsets[cell + 1]]
+                {
+                    let i = edge_id as usize;
+                    if clearance[i].is_some() {
+                        continue;
+                    }
+                    let [a, c] = support.passages[i].cells.map(|v| v as usize);
+                    if owners[a] != owners[c] {
+                        b.push(i);
+                    }
+                }
+            }
+            b.sort_unstable();
+            b.dedup();
+            b
+        };
+        changed_cells.clear();
         checked += boundary.len();
         let inspect_divide = |sampler: &mut FineSurfaceSampler<'_>, &index: &usize| {
-            let key = support::edge_key(support.passages[index].vertices);
+            let key = support::edge_key_u64(support.passages[index].vertices);
             if let Some(points) = readings.divides.get(&key) {
                 return Ok(points.clone());
             }
-            let vertices = key.map(|v| v as usize);
+            let vertices = support::edge_key(support.passages[index].vertices).map(|v| v as usize);
             let arc = BedArc::new(vertices.map(|v| support.directions[v]));
             arc.divide_openings(sampler, vertices.map(|v| bed[v]), native_step, cancel)
         };
@@ -318,13 +425,27 @@ fn resolve(
         for (i, points) in boundary.into_iter().zip(wet?) {
             readings
                 .divides
-                .entry(support::edge_key(support.passages[i].vertices))
+                .entry(support::edge_key_u64(support.passages[i].vertices))
                 .or_insert_with(|| points.clone());
-            clearance[i] = Some(!points.is_empty());
-            if !points.is_empty() {
+            let has_water = !points.is_empty();
+            clearance[i] = Some(has_water);
+            edge_known[i] = if has_water { EDGE_WET } else { EDGE_DRY };
+            if has_water {
                 let [a, b] = support.passages[i].cells.map(|v| v as usize);
-                floor[a] = true;
-                floor[b] = true;
+                if !floor[a] {
+                    floor[a] = true;
+                    if !ocean.reached[a] {
+                        closed[a] = true;
+                        changed_cells.push(a);
+                    }
+                }
+                if !floor[b] {
+                    floor[b] = true;
+                    if !ocean.reached[b] {
+                        closed[b] = true;
+                        changed_cells.push(b);
+                    }
+                }
                 new_floor = true;
                 if ocean.reached[a] {
                     ocean.admit(b);
@@ -336,6 +457,7 @@ fn resolve(
             }
         }
         if !new_floor {
+            let owners = tracker.into_owners();
             for &i in openings.keys().chain(wet_divides.iter().map(|(i, _)| i)) {
                 let [a, b] = support.passages[i].cells.map(|c| c as usize);
                 if owners[a] != owners[b] {
@@ -354,16 +476,20 @@ fn resolve(
             break;
         }
         if !ocean.frontier.is_empty() {
-            tested +=
-                ocean.flood(
-                    &adjacency,
-                    (fine, bed),
-                    cancel,
-                    &|sampler, i, edge| match clearance[i] {
-                        Some(wet) => Ok(wet),
-                        None => inspect(sampler, edge),
-                    },
-                )?;
+            tested += ocean.flood(
+                &adjacency,
+                (fine, bed),
+                Some(&edge_known),
+                cancel,
+                &|sampler, i, edge| match clearance[i] {
+                    Some(wet) => Ok(wet),
+                    None => inspect(sampler, edge),
+                },
+            )?;
+        }
+        for cell in ocean.newly_reached.drain(..) {
+            closed[cell] = false;
+            changed_cells.push(cell);
         }
     }
     log::debug!("Atlas coast sites={} support_vertices={} compartments={} passages={} flooded_edges={} divide_edges={} added_wet_passages={} divide_rounds={} elapsed_ms={}",
@@ -378,8 +504,10 @@ fn resolve(
     for (i, points) in wet_divides {
         openings.entry(i).or_default().extend(points);
     }
+    let mut uncached_windows: Vec<(usize, u64, [u32; 2])> = Vec::new();
     for &(i, wet) in &ocean.tested {
-        let key = support::edge_key(support.passages[i].vertices);
+        let key_pair = support::edge_key(support.passages[i].vertices);
+        let key = support::edge_key_u64(key_pair);
         if inherited.contains_key(&key) || clearance[i].is_some() {
             continue;
         }
@@ -390,23 +518,45 @@ fn resolve(
         if let std::collections::btree_map::Entry::Vacant(entry) = openings.entry(i) {
             if let Some(points) = readings.native_windows.get(&key) {
                 entry.insert(points.clone());
-                continue;
+            } else {
+                uncached_windows.push((i, key, key_pair));
             }
-            let vertices = key.map(|v| v as usize);
-            let arc = BedArc::new(vertices.map(|v| support.directions[v]));
-            let n = arc.intervals(native_step);
-            let samples = arc.interior(fine, n, cancel)?;
-            let stations = std::iter::once((0, bed[vertices[0]]))
-                .chain(
-                    samples
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, s)| (i + 1, s.bed_elevation_m)),
-                )
-                .chain(std::iter::once((n, bed[vertices[1]])));
-            let points = arc.wet_runs(stations, n);
+        }
+    }
+    if !uncached_windows.is_empty() {
+        let sample_window =
+            |sampler: &mut FineSurfaceSampler<'_>, &(i, key, key_pair): &(usize, u64, [u32; 2])| {
+                let vertices = key_pair.map(|v| v as usize);
+                let arc = BedArc::new(vertices.map(|v| support.directions[v]));
+                let n = arc.intervals(native_step);
+                let mut stations = Vec::with_capacity(n + 1);
+                stations.push((0, bed[vertices[0]]));
+                if !arc.is_degenerate() {
+                    for s in 1..n {
+                        check_cancelled(cancel)?;
+                        let h = sampler.bed_elevation_m(arc.direction(s as f64 / n as f64))?;
+                        stations.push((s, h));
+                    }
+                }
+                stations.push((n, bed[vertices[1]]));
+                Ok::<_, AtlasGenerationError>((i, key, arc.wet_runs(stations, n)))
+            };
+        #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
+        let computed: Result<Vec<_>, _> = uncached_windows
+            .par_iter()
+            .map_init(|| fine.surface_sampler(), sample_window)
+            .collect();
+        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+        let computed: Result<Vec<_>, _> = {
+            let mut sampler = fine.surface_sampler();
+            uncached_windows
+                .iter()
+                .map(|item| sample_window(&mut sampler, item))
+                .collect()
+        };
+        for (i, key, points) in computed? {
             readings.native_windows.insert(key, points.clone());
-            entry.insert(points);
+            openings.entry(i).or_insert(points);
         }
     }
     let windows_ms = survey_timer.elapsed().as_millis();
@@ -441,49 +591,56 @@ impl MarineSurvey<'_> {
             }
         }
         let step = fine.canonical_angular_step_radians();
-        #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
-        let entries = cells.into_par_iter();
-        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
-        let entries = cells.into_iter();
-        let results: Result<Vec<_>, AtlasGenerationError> = entries
-            .map(|(cell, mut points)| {
-                check_cancelled(cancel)?;
-                let node = self.field.support.leaf_nodes[cell];
-                if leaf_diameter(self.field.mesh, node) <= step {
-                    return Ok(None);
-                }
-                let mut vertices = Vec::new();
-                for &id in &self.adj.edges[self.adj.offsets[cell]..self.adj.offsets[cell + 1]] {
-                    vertices.extend(
-                        self.field.support.passages[id as usize]
-                            .vertices
-                            .into_iter()
-                            .map(|v| v as usize)
-                            .filter(|&v| self.field.bed[v] < 0.0),
-                    );
-                }
-                vertices.sort_unstable();
-                vertices.dedup();
-                points.extend(vertices.into_iter().map(|v| self.field.mesh.directions[v]));
-                // The prospective midpoints and centroid count even when a leaf stayed coarse:
-                // two independently reached neighbours need never have tested their common edge.
-                let [a, b, c] = self.field.mesh.node_vertices(node);
-                let stencil = [
-                    self.field.mesh.edge_center([a, b]),
-                    self.field.mesh.edge_center([b, c]),
-                    self.field.mesh.edge_center([c, a]),
-                    self.field.mesh.node_center(node),
-                ];
-                let local = fine.sample_surface_batch(&stencil, &|| cancel.is_cancelled())?;
-                points.extend(
-                    stencil
+        let check_cell = |sampler: &mut FineSurfaceSampler<'_>,
+                          (cell, mut points): (usize, Vec<[f64; 3]>)| {
+            check_cancelled(cancel)?;
+            let node = self.field.support.leaf_nodes[cell];
+            if leaf_diameter(self.field.mesh, node) <= step {
+                return Ok(None);
+            }
+            let mut vertices = Vec::new();
+            for &id in &self.adj.edges[self.adj.offsets[cell]..self.adj.offsets[cell + 1]] {
+                vertices.extend(
+                    self.field.support.passages[id as usize]
+                        .vertices
                         .into_iter()
-                        .zip(local)
-                        .filter_map(|(p, s)| (s.bed_elevation_m < 0.0).then_some(p)),
+                        .map(|v| v as usize)
+                        .filter(|&v| self.field.bed[v] < 0.0),
                 );
-                Ok((!ports::connected(fine, &points, step, cancel)?).then_some(node))
-            })
+            }
+            vertices.sort_unstable();
+            vertices.dedup();
+            points.extend(vertices.into_iter().map(|v| self.field.mesh.directions[v]));
+            // The prospective midpoints and centroid count even when a leaf stayed coarse:
+            // two independently reached neighbours need never have tested their common edge.
+            let [a, b, c] = self.field.mesh.node_vertices(node);
+            let stencil = [
+                self.field.mesh.edge_center([a, b]),
+                self.field.mesh.edge_center([b, c]),
+                self.field.mesh.edge_center([c, a]),
+                self.field.mesh.node_center(node),
+            ];
+            for p in stencil {
+                check_cancelled(cancel)?;
+                if sampler.bed_elevation_m(p)? < 0.0 {
+                    points.push(p);
+                }
+            }
+            Ok((!ports::connected_with_sampler(sampler, &points, step, cancel)?).then_some(node))
+        };
+        #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
+        let results: Result<Vec<_>, AtlasGenerationError> = cells
+            .into_par_iter()
+            .map_init(|| fine.surface_sampler(), check_cell)
             .collect();
+        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+        let results: Result<Vec<_>, AtlasGenerationError> = {
+            let mut sampler = fine.surface_sampler();
+            cells
+                .into_iter()
+                .map(|entry| check_cell(&mut sampler, entry))
+                .collect()
+        };
         Ok(results?.into_iter().flatten().collect())
     }
 }
@@ -493,20 +650,28 @@ fn vertex_beds(
     directions: &[[f64; 3]],
     cancel: &BuildCancellation,
 ) -> Result<Vec<f64>, AtlasGenerationError> {
-    // A chunk owns a bounded evaluator scratch and never crosses threads.
+    // Each worker owns one evaluator scratch and never crosses threads.
     const BATCH: usize = 256;
     let mut bed = vec![0.0; directions.len()];
-    #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
-    let chunks = bed.par_chunks_mut(BATCH).zip(directions.par_chunks(BATCH));
-    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
-    let mut chunks = bed.chunks_mut(BATCH).zip(directions.chunks(BATCH));
-    chunks.try_for_each(|(values, chunk)| {
-        let samples = fine.sample_surface_batch(chunk, &|| cancel.is_cancelled())?;
-        for (value, sample) in values.iter_mut().zip(samples) {
-            *value = sample.bed_elevation_m;
+    let sample_chunk = |sampler: &mut FineSurfaceSampler<'_>,
+                        (values, chunk): (&mut [f64], &[[f64; 3]])| {
+        for (value, &dir) in values.iter_mut().zip(chunk) {
+            check_cancelled(cancel)?;
+            *value = sampler.bed_elevation_m(dir)?;
         }
         Ok::<_, AtlasGenerationError>(())
-    })?;
+    };
+    #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
+    bed.par_chunks_mut(BATCH)
+        .zip(directions.par_chunks(BATCH))
+        .try_for_each_init(|| fine.surface_sampler(), sample_chunk)?;
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+    {
+        let mut sampler = fine.surface_sampler();
+        for pair in bed.chunks_mut(BATCH).zip(directions.chunks(BATCH)) {
+            sample_chunk(&mut sampler, pair)?;
+        }
+    }
     Ok(bed)
 }
 
@@ -606,6 +771,8 @@ impl<'a> Adjacency<'a> {
 struct Inundation {
     reached: Vec<bool>,
     frontier: VecDeque<usize>,
+    /// Cells admitted since the caller last drained this buffer.
+    newly_reached: Vec<usize>,
     /// Completed passage observations, including successful openings between dry vertices.
     tested: Vec<(usize, bool)>,
 }
@@ -614,6 +781,7 @@ impl Inundation {
         Self {
             reached: vec![false; count],
             frontier: VecDeque::new(),
+            newly_reached: Vec::new(),
             tested: Vec::new(),
         }
     }
@@ -621,6 +789,7 @@ impl Inundation {
         if !self.reached[cell] {
             self.reached[cell] = true;
             self.frontier.push_back(cell);
+            self.newly_reached.push(cell);
         }
     }
     /// Drain the endpoint-connected frontier first, then check the actual interior
@@ -630,6 +799,7 @@ impl Inundation {
         &mut self,
         adjacency: &Adjacency<'_>,
         source: (&FineTerrain, &[f64]),
+        edge_known: Option<&[u8]>,
         cancel: &BuildCancellation,
         inspect: &(impl Fn(&mut FineSurfaceSampler<'_>, usize, &Passage) -> Result<bool, AtlasGenerationError>
               + Sync),
@@ -637,8 +807,10 @@ impl Inundation {
         let (fine, bed) = source;
         let mut inspected = 0;
         let mut fringe = Vec::new();
+        let mut known_wet = Vec::new();
         while !self.frontier.is_empty() {
             fringe.clear();
+            known_wet.clear();
             while let Some(i) = self.frontier.pop_front() {
                 check_cancelled(cancel)?;
                 for &k in &adjacency.edges[adjacency.offsets[i]..adjacency.offsets[i + 1]] {
@@ -650,34 +822,45 @@ impl Inundation {
                     }
                     if edge.vertices.iter().any(|&v| bed[v as usize] < 0.0) {
                         self.admit(j);
+                    } else if let Some(known) = edge_known {
+                        match known[k as usize] {
+                            EDGE_WET => known_wet.push(j),
+                            EDGE_DRY => {}
+                            _ => fringe.push((k, j)),
+                        }
                     } else {
                         fringe.push((k, j));
                     }
                 }
             }
             fringe.retain(|&(_, j)| !self.reached[j]);
-            inspected += fringe.len();
-            let check = |sampler: &mut FineSurfaceSampler<'_>, &(edge, _): &(u32, usize)| {
-                inspect(sampler, edge as usize, &adjacency.passages[edge as usize])
-            };
-            #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
-            let crossings: Result<Vec<_>, _> = fringe
-                .par_iter()
-                .map_init(|| fine.surface_sampler(), check)
-                .collect();
-            #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
-            let crossings: Result<Vec<_>, _> = {
-                let mut sampler = fine.surface_sampler();
-                fringe
-                    .iter()
-                    .map(|edge| check(&mut sampler, edge))
-                    .collect()
-            };
-            for ((k, j), wet) in fringe.iter().copied().zip(crossings?) {
-                self.tested.push((k as usize, wet));
-                if wet {
-                    self.admit(j);
+            if !fringe.is_empty() {
+                inspected += fringe.len();
+                let check = |sampler: &mut FineSurfaceSampler<'_>, &(edge, _): &(u32, usize)| {
+                    inspect(sampler, edge as usize, &adjacency.passages[edge as usize])
+                };
+                #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
+                let crossings: Result<Vec<_>, _> = fringe
+                    .par_iter()
+                    .map_init(|| fine.surface_sampler(), check)
+                    .collect();
+                #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+                let crossings: Result<Vec<_>, _> = {
+                    let mut sampler = fine.surface_sampler();
+                    fringe
+                        .iter()
+                        .map(|edge| check(&mut sampler, edge))
+                        .collect()
+                };
+                for ((k, j), wet) in fringe.iter().copied().zip(crossings?) {
+                    self.tested.push((k as usize, wet));
+                    if wet {
+                        self.admit(j);
+                    }
                 }
+            }
+            for &j in &known_wet {
+                self.admit(j);
             }
         }
         Ok(inspected)
@@ -719,15 +902,17 @@ impl BedArc {
             return Ok(false);
         }
         let intervals = self.intervals(spacing);
-        let mut wet = false;
         for station in 1..intervals {
             check_cancelled(cancel)?;
             let direction = self.direction(station as f64 / intervals as f64);
-            wet |= sampler.bed_elevation_m(direction)? < 0.0;
+            if sampler.bed_elevation_m(direction)? < 0.0 {
+                return Ok(true);
+            }
         }
-        Ok(wet)
+        Ok(false)
     }
 
+    #[cfg(test)]
     fn interior(
         &self,
         fine: &FineTerrain,
@@ -777,15 +962,46 @@ impl BedArc {
             return Ok(Vec::new());
         }
         let factor = usize::from(ATLAS_COAST_CLEARANCE_SUBDIVISIONS);
+        let n_coarse = self.intervals(native_step);
         let n = self.intervals(native_step / factor as f64);
+        let stride = (n / n_coarse).max(1);
         let mut sample = |station: usize, denominator: usize| {
             check_cancelled(cancel)?;
             let direction = self.direction(station as f64 / denominator as f64);
             Ok::<_, AtlasGenerationError>(sampler.bed_elevation_m(direction)?)
         };
-        let samples = (1..n)
-            .map(|station| sample(station, n))
-            .collect::<Result<Vec<_>, _>>()?;
+
+        // Stage 1: on longer divides (`n_coarse >= 4`), sample at the native raster step first
+        // (every `stride` stations of `0..=n`). Only high inland ridges far above sea level
+        // relative to their measured slope skip the 16x sub-pixel scan; all shorter coastal
+        // edges and near-shore/steep divides reuse these exact stations without re-sampling.
+        let mut coarse_samples = Vec::new();
+        if n_coarse >= 4 {
+            coarse_samples.reserve(n_coarse - 1);
+            let mut min_coarse = end_beds[0].min(end_beds[1]);
+            let mut max_coarse_jump = 0.0_f64;
+            let mut prev_h = end_beds[0];
+            for c in 1..n_coarse {
+                let h = sample(c * stride, n)?;
+                min_coarse = min_coarse.min(h);
+                max_coarse_jump = max_coarse_jump.max((h - prev_h).abs());
+                prev_h = h;
+                coarse_samples.push(h);
+            }
+            max_coarse_jump = max_coarse_jump.max((end_beds[1] - prev_h).abs());
+            if min_coarse > 200.0 && min_coarse > 8.0 * max_coarse_jump {
+                return Ok(Vec::new());
+            }
+        }
+
+        let mut samples = Vec::with_capacity(n.saturating_sub(1));
+        for station in 1..n {
+            if !coarse_samples.is_empty() && stride > 1 && station % stride == 0 {
+                samples.push(coarse_samples[station / stride - 1]);
+            } else {
+                samples.push(sample(station, n)?);
+            }
+        }
         // Extra samples bracket measured lows on separating ridges. The same exact
         // bed supplies these probes, so a narrow channel can reopen a candidate divide.
         let height = |i: usize| {
@@ -809,13 +1025,14 @@ impl BedArc {
         let largest_step = (0..n)
             .map(|i| (height(i + 1) - height(i)).abs())
             .fold(0.0, f64::max);
+        let low_ceiling = (4.0 * largest_step).max(10.0);
         let mut extra = Vec::new();
         for i in 0..n {
-            if (height(i) >= 0.0 && is_low(i))
-                || (height(i + 1) >= 0.0 && is_low(i + 1))
-                || (height(i) >= 0.0
-                    && height(i + 1) >= 0.0
-                    && height(i) + height(i + 1) <= largest_step)
+            let hi = height(i);
+            let hj = height(i + 1);
+            if (hi >= 0.0 && hi <= low_ceiling && is_low(i))
+                || (hj >= 0.0 && hj <= low_ceiling && is_low(i + 1))
+                || (hi >= 0.0 && hj >= 0.0 && hi + hj <= largest_step)
             {
                 extra.extend((1..factor).map(|j| i * factor + j));
             }

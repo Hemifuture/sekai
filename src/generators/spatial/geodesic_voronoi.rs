@@ -1,5 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+#[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
+use rayon::prelude::*;
+use rustc_hash::FxHashMap;
 use thiserror::Error;
 
 use crate::world::spatial::{
@@ -460,9 +463,7 @@ fn build_voronoi_vertices(
     cancellation: &mut CancellationPoll<'_>,
 ) -> Result<Vec<SphericalSurfaceVertex>, SphericalSurfaceBuildError> {
     cancellation.check_surface()?;
-    let mut vertices = Vec::with_capacity(mesh.triangles.len());
-    for (triangle_index, triangle) in mesh.triangles.iter().enumerate() {
-        cancellation.work_surface()?;
+    let compute = |(triangle_index, triangle): (usize, &OrientedTriangle)| -> Result<SphericalSurfaceVertex, SphericalSurfaceBuildError> {
         let [a, b, c] = triangle
             .sites
             .map(|id| mesh.sites[id.raw() as usize].direction.components());
@@ -477,11 +478,27 @@ fn build_voronoi_vertices(
         })?;
         let raw_id = u32::try_from(triangle_index)
             .map_err(|_| SphericalSurfaceBuildError::IdentifierOverflow)?;
-        vertices.push(SphericalSurfaceVertex {
+        Ok(SphericalSurfaceVertex {
             id: SurfaceVertexId::from_raw(raw_id),
             position,
-        });
-    }
+        })
+    };
+    #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
+    let vertices = mesh
+        .triangles
+        .par_iter()
+        .enumerate()
+        .map(compute)
+        .collect::<Result<Vec<_>, _>>()?;
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+    let vertices = {
+        let mut out = Vec::with_capacity(mesh.triangles.len());
+        for pair in mesh.triangles.iter().enumerate() {
+            cancellation.work_surface()?;
+            out.push(compute(pair)?);
+        }
+        out
+    };
     cancellation.check_surface()?;
     Ok(vertices)
 }
@@ -492,7 +509,16 @@ fn order_cell_boundaries(
     cancellation: &mut CancellationPoll<'_>,
 ) -> Result<Vec<Vec<SurfaceVertexId>>, SphericalSurfaceBuildError> {
     cancellation.check_surface()?;
-    let mut incident_triangles = vec![Vec::<SurfaceVertexId>::new(); mesh.sites.len()];
+    let mut degrees = vec![0u32; mesh.sites.len()];
+    for triangle in &mesh.triangles {
+        for site in triangle.sites {
+            degrees[site.raw() as usize] += 1;
+        }
+    }
+    let mut incident_triangles: Vec<Vec<SurfaceVertexId>> = degrees
+        .into_iter()
+        .map(|d| Vec::with_capacity(d as usize))
+        .collect();
     for (triangle_index, triangle) in mesh.triangles.iter().enumerate() {
         cancellation.work_surface()?;
         let raw_id = u32::try_from(triangle_index)
@@ -503,36 +529,40 @@ fn order_cell_boundaries(
         }
     }
 
-    for (site, boundary) in mesh.sites.iter().zip(&mut incident_triangles) {
-        cancellation.work_surface()?;
+    let order_one = |(site, boundary): (&GeodesicSite, &mut Vec<SurfaceVertexId>)| -> Result<(), SphericalSurfaceBuildError> {
         let (basis_x, basis_y) = deterministic_tangent_basis(site.direction)
             .ok_or(SphericalSurfaceBuildError::DegenerateCell { cell: site.id })?;
-        boundary.sort_by(|first_id, second_id| {
-            let first = vertices[first_id.raw() as usize].position;
-            let second = vertices[second_id.raw() as usize].position;
-            tangent_angle(first, basis_x, basis_y)
-                .total_cmp(&tangent_angle(second, basis_x, basis_y))
-                .then_with(|| first_id.cmp(second_id))
-        });
-
         if boundary.len() < 3 {
             return Err(SphericalSurfaceBuildError::DegenerateCell { cell: site.id });
         }
-        let signed_orientation = boundary
+        // Precompute tangent angle once per vertex instead of recomputing `atan2` on every compare.
+        let mut keyed: Vec<(f64, SurfaceVertexId)> = boundary
             .iter()
-            .copied()
-            .zip(boundary.iter().copied().cycle().skip(1))
-            .take(boundary.len())
-            .map(|(first, second)| {
-                dot(
-                    cross(
-                        vertices[first.raw() as usize].position.components(),
-                        vertices[second.raw() as usize].position.components(),
-                    ),
-                    site.direction.components(),
-                )
+            .map(|&id| {
+                let pos = vertices[id.raw() as usize].position;
+                (tangent_angle(pos, basis_x, basis_y), id)
             })
-            .sum::<f64>();
+            .collect();
+        keyed.sort_unstable_by(|(a_ang, a_id), (b_ang, b_id)| {
+            a_ang.total_cmp(b_ang).then_with(|| a_id.cmp(b_id))
+        });
+        for (slot, (_, id)) in boundary.iter_mut().zip(keyed) {
+            *slot = id;
+        }
+
+        let mut signed_orientation = 0.0_f64;
+        let site_dir = site.direction.components();
+        for side in 0..boundary.len() {
+            let first = boundary[side];
+            let second = boundary[(side + 1) % boundary.len()];
+            signed_orientation += dot(
+                cross(
+                    vertices[first.raw() as usize].position.components(),
+                    vertices[second.raw() as usize].position.components(),
+                ),
+                site_dir,
+            );
+        }
         if !signed_orientation.is_finite() || signed_orientation == 0.0 {
             return Err(SphericalSurfaceBuildError::DegenerateCell { cell: site.id });
         }
@@ -541,6 +571,17 @@ fn order_cell_boundaries(
             let final_position = boundary.len() - 1;
             boundary.rotate_left(final_position);
         }
+        Ok(())
+    };
+    #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
+    mesh.sites
+        .par_iter()
+        .zip(incident_triangles.par_iter_mut())
+        .try_for_each(order_one)?;
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+    for pair in mesh.sites.iter().zip(&mut incident_triangles) {
+        cancellation.work_surface()?;
+        order_one(pair)?;
     }
     cancellation.check_surface()?;
     Ok(incident_triangles)
@@ -567,9 +608,14 @@ fn tangent_angle(point: UnitVector3, basis_x: UnitVector3, basis_y: UnitVector3)
     point.dot(basis_y).atan2(point.dot(basis_x))
 }
 
+#[inline]
+fn vertex_pair_key(vertices: [SurfaceVertexId; 2]) -> u64 {
+    (u64::from(vertices[0].raw()) << 32) | u64::from(vertices[1].raw())
+}
+
 struct BuiltVoronoiEdges {
     records: Vec<SphericalSurfaceEdge>,
-    ids: BTreeMap<[SurfaceVertexId; 2], EdgeId>,
+    ids: FxHashMap<u64, EdgeId>,
 }
 
 fn build_voronoi_edges(
@@ -579,10 +625,7 @@ fn build_voronoi_edges(
     cancellation: &mut CancellationPoll<'_>,
 ) -> Result<BuiltVoronoiEdges, SphericalSurfaceBuildError> {
     cancellation.check_surface()?;
-    let mut edges = Vec::with_capacity(mesh.edge_incidence.len());
-    let mut edge_ids = BTreeMap::new();
-    for (edge_index, incidence) in mesh.edge_incidence.iter().enumerate() {
-        cancellation.work_surface()?;
+    let build_one = |(edge_index, incidence): (usize, &EdgeIncidence)| -> Result<SphericalSurfaceEdge, SphericalSurfaceBuildError> {
         let raw_id = u32::try_from(edge_index)
             .map_err(|_| SphericalSurfaceBuildError::IdentifierOverflow)?;
         let edge_id = EdgeId::from_raw(raw_id);
@@ -617,10 +660,7 @@ fn build_voronoi_edges(
         });
         let [first_midpoint_distance, second_midpoint_distance] = center_distances_to_midpoint;
 
-        if edge_ids.insert(vertex_ids, edge_id).is_some() {
-            return Err(SphericalSurfaceBuildError::DegenerateEdge { edge: edge_id });
-        }
-        edges.push(SphericalSurfaceEdge {
+        Ok(SphericalSurfaceEdge {
             id: edge_id,
             vertices: vertex_ids,
             cells,
@@ -629,7 +669,32 @@ fn build_voronoi_edges(
             center_distance,
             center_distances_to_midpoint: [first_midpoint_distance?, second_midpoint_distance?],
             normal_from_first,
-        });
+        })
+    };
+    #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
+    let edges = mesh
+        .edge_incidence
+        .par_iter()
+        .enumerate()
+        .map(build_one)
+        .collect::<Result<Vec<_>, _>>()?;
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+    let edges = {
+        let mut out = Vec::with_capacity(mesh.edge_incidence.len());
+        for pair in mesh.edge_incidence.iter().enumerate() {
+            cancellation.work_surface()?;
+            out.push(build_one(pair)?);
+        }
+        out
+    };
+    let mut edge_ids = FxHashMap::with_capacity_and_hasher(edges.len(), Default::default());
+    for edge in &edges {
+        if edge_ids
+            .insert(vertex_pair_key(edge.vertices), edge.id)
+            .is_some()
+        {
+            return Err(SphericalSurfaceBuildError::DegenerateEdge { edge: edge.id });
+        }
     }
     cancellation.check_surface()?;
     Ok(BuiltVoronoiEdges {
@@ -650,13 +715,11 @@ fn build_voronoi_cells(
     mesh: &GeodesicMesh,
     vertices: &[SphericalSurfaceVertex],
     boundaries: Vec<Vec<SurfaceVertexId>>,
-    edge_ids: &BTreeMap<[SurfaceVertexId; 2], EdgeId>,
+    edge_ids: &FxHashMap<u64, EdgeId>,
     cancellation: &mut CancellationPoll<'_>,
 ) -> Result<Vec<SphericalSurfaceCell>, SphericalSurfaceBuildError> {
     cancellation.check_surface()?;
-    let mut cells = Vec::with_capacity(mesh.sites.len());
-    for (site, boundary_vertices) in mesh.sites.iter().zip(boundaries) {
-        cancellation.work_surface()?;
+    let build_one = |(site, boundary_vertices): (&GeodesicSite, Vec<SurfaceVertexId>)| -> Result<SphericalSurfaceCell, SphericalSurfaceBuildError> {
         let polygon = boundary_vertices
             .iter()
             .map(|id| vertices[id.raw() as usize].position)
@@ -680,20 +743,36 @@ fn build_voronoi_cells(
             };
             boundary_edges.push(
                 *edge_ids
-                    .get(&endpoints)
+                    .get(&vertex_pair_key(endpoints))
                     .ok_or(SphericalSurfaceBuildError::MissingBoundaryEdge { cell: site.id })?,
             );
         }
 
-        cells.push(SphericalSurfaceCell {
+        Ok(SphericalSurfaceCell {
             id: site.id,
             site: site.direction,
             centroid,
             area,
             boundary_vertices,
             boundary_edges,
-        });
-    }
+        })
+    };
+    #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
+    let cells = mesh
+        .sites
+        .par_iter()
+        .zip(boundaries.into_par_iter())
+        .map(build_one)
+        .collect::<Result<Vec<_>, _>>()?;
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+    let cells = {
+        let mut out = Vec::with_capacity(mesh.sites.len());
+        for pair in mesh.sites.iter().zip(boundaries) {
+            cancellation.work_surface()?;
+            out.push(build_one(pair)?);
+        }
+        out
+    };
     cancellation.check_surface()?;
     Ok(cells)
 }
@@ -844,44 +923,50 @@ fn build_edge_incidence(
     cancellation: &mut CancellationPoll<'_>,
 ) -> Result<Vec<EdgeIncidence>, GeodesicMeshError> {
     cancellation.check_mesh()?;
-    let mut owners = BTreeMap::<[CellId; 2], [Option<u32>; 2]>::new();
+    if triangles.len() > u32::MAX as usize {
+        return Err(GeodesicMeshError::CountOverflow);
+    }
+    let mut half_edges = Vec::with_capacity(triangles.len() * 3);
     for (triangle_index, triangle) in triangles.iter().enumerate() {
         cancellation.work_mesh()?;
-        let triangle_id =
-            u32::try_from(triangle_index).map_err(|_| GeodesicMeshError::CountOverflow)?;
+        let triangle_id = triangle_index as u32;
         for [first, second] in [
             [triangle.sites[0], triangle.sites[1]],
             [triangle.sites[1], triangle.sites[2]],
             [triangle.sites[2], triangle.sites[0]],
         ] {
-            let sites = if first < second {
-                [first, second]
+            let (lo, hi) = if first < second {
+                (first.raw(), second.raw())
             } else {
-                [second, first]
+                (second.raw(), first.raw())
             };
-            let edge_owners = owners.entry(sites).or_insert([None, None]);
-            if edge_owners[0].is_none() {
-                edge_owners[0] = Some(triangle_id);
-            } else if edge_owners[1].is_none() && edge_owners[0] != Some(triangle_id) {
-                edge_owners[1] = Some(triangle_id);
-            } else {
-                return Err(GeodesicMeshError::NonManifoldEdge);
-            }
+            half_edges.push(((u64::from(lo) << 32) | u64::from(hi), triangle_id));
         }
     }
-
+    #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
+    half_edges.par_sort_unstable();
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+    half_edges.sort_unstable();
+    if half_edges.len() % 2 != 0 {
+        return Err(GeodesicMeshError::NonManifoldEdge);
+    }
     let mut incidence = Vec::with_capacity(expected_edges);
-    for (sites, triangle_owners) in owners {
+    let mut prev_key: Option<u64> = None;
+    for pair in half_edges.chunks_exact(2) {
         cancellation.work_mesh()?;
-        let [Some(first), Some(second)] = triangle_owners else {
+        let (k0, t0) = pair[0];
+        let (k1, t1) = pair[1];
+        if k0 != k1 || t0 == t1 || prev_key == Some(k0) {
             return Err(GeodesicMeshError::NonManifoldEdge);
-        };
-        let triangles = if first < second {
-            [first, second]
-        } else {
-            [second, first]
-        };
-        incidence.push(EdgeIncidence { sites, triangles });
+        }
+        prev_key = Some(k0);
+        incidence.push(EdgeIncidence {
+            sites: [
+                CellId::from_raw((k0 >> 32) as u32),
+                CellId::from_raw(k0 as u32),
+            ],
+            triangles: [t0, t1],
+        });
     }
     cancellation.check_mesh()?;
     Ok(incidence)

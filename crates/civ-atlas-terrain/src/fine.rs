@@ -136,6 +136,7 @@ pub struct FineTerrain {
     valleys: Valleys,
     mouth_index: estuary::MouthIndex,
     residual: Vec<f64>,
+    residual_bins: Vec<bool>,
     priors: Vec<LakePrior>,
 }
 
@@ -149,9 +150,18 @@ impl FineSurfaceSampler<'_> {
     /// Returns the bed elevation in metres at `direction`, with the same direction
     /// and coverage errors as [`FineTerrain::sample_surface`].
     pub fn bed_elevation_m(&mut self, direction: [f64; 3]) -> Result<f64, TerrainError> {
+        let xy = coordinates(direction)?;
+        let raw = self.terrain.raw(xy, &mut self.scratch)?;
+        if !self.terrain.residual_bins[crate::raster::bin_index(xy)] {
+            let bed = raw.height as f64;
+            if !bed.is_finite() {
+                return Err(TerrainError::InvalidOutput { field: "fine bed" });
+            }
+            return Ok(bed);
+        }
         Ok(self
             .terrain
-            .sample(direction, &mut self.scratch)?
+            .restored_sample(xy, direction, raw.height)?
             .bed_elevation_m)
     }
 }
@@ -215,6 +225,7 @@ impl FineTerrain {
             estuary::MouthIndex::new(&source.mouths, f64::from(scale.pixels_per_unit()));
         let mut out = Self {
             residual: vec![0.; source.terrain.mesh.n],
+            residual_bins: Vec::new(),
             source,
             scale,
             valleys,
@@ -240,6 +251,7 @@ impl FineTerrain {
                 surface_elevation_m: level,
             });
         }
+        out.residual_bins = out.source.cover.residual_bins(&out.residual);
         Ok(out)
     }
     /// Return the immutable canonical sampling scale.

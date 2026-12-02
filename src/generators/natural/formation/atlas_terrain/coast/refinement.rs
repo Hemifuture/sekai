@@ -8,9 +8,8 @@ use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
 use super::super::{check_cancelled, AtlasGenerationError};
-use super::ports::{add_path, submerged_path};
-use super::support::{edge_key, Mesh};
-use super::{leaf_diameter, vertex_beds};
+use super::support::{edge_key_u64, Mesh};
+use super::{leaf_diameter, vertex_beds, BedArc};
 use crate::engine::BuildCancellation;
 use crate::world::natural::atlas_terrain::ATLAS_COAST_PARENT_RASTER_INTERVALS;
 use crate::world::spatial::add;
@@ -55,23 +54,22 @@ impl WetStencil {
         add(add(a, b), c)
     }
 
-    fn rim_edge(&self, slot: usize) -> [u32; 2] {
+    fn rim_edge(&self, slot: usize) -> u64 {
         let [a, b, c] = self.vertices;
-        [[a, b], [b, a], [b, c], [c, b], [c, a], [a, c]][slot]
+        let [u, v] = [[a, b], [b, a], [b, c], [c, b], [c, a], [a, c]][slot];
+        (u64::from(u) << 32) | u64::from(v)
     }
 
     /// Connect observed wet stations only along wholly submerged great-circle segments.
-    /// Reuse the short segments already tested and try only links between separate groups.
-    fn connected<Beds>(
+    /// Reuse the short segments already tested and try only links between separate groups,
+    /// short-circuiting each transect at the first dry sample.
+    fn connected(
         &self,
         centre_wet: bool,
         spacing: f64,
         known: impl IntoIterator<Item = (usize, usize, bool)>,
-        sample: impl FnOnce(&[[f64; 3]]) -> Result<Beds, AtlasGenerationError>,
-    ) -> Result<bool, AtlasGenerationError>
-    where
-        Beds: IntoIterator<Item = f64>,
-    {
+        sample: &mut impl FnMut([f64; 3]) -> Result<f64, AtlasGenerationError>,
+    ) -> Result<bool, AtlasGenerationError> {
         let [a, ab, b, bc, c, ca] = self.rim();
         let positions = [a, ab, b, bc, c, ca, self.centre()];
         let mut wet = [false; 7];
@@ -85,8 +83,6 @@ impl WetStencil {
                 join(&mut groups, a, b);
             }
         }
-        let mut directions = Vec::new();
-        let mut links = Vec::new();
         for start in 0..7 {
             if !wet[start] {
                 continue;
@@ -100,14 +96,7 @@ impl WetStencil {
                 if end < 6 && ((start % 2 == 0 && end % 2 == 0) || end - start == 3) {
                     continue;
                 }
-                let count = add_path([positions[start], positions[end]], spacing, &mut directions);
-                links.push((start, end, count));
-            }
-        }
-        if !links.is_empty() {
-            let mut beds = sample(&directions)?.into_iter();
-            for (start, end, count) in links {
-                if submerged_path(&mut beds, count) {
+                if arc_submerged([positions[start], positions[end]], spacing, sample)? {
                     join(&mut groups, start, end);
                 }
             }
@@ -121,6 +110,24 @@ impl WetStencil {
     }
 }
 
+fn arc_submerged(
+    ends: [[f64; 3]; 2],
+    spacing: f64,
+    sample: &mut impl FnMut([f64; 3]) -> Result<f64, AtlasGenerationError>,
+) -> Result<bool, AtlasGenerationError> {
+    let arc = BedArc::new(ends);
+    if arc.is_degenerate() {
+        return Ok(true);
+    }
+    let intervals = arc.intervals(spacing);
+    for station in 1..intervals {
+        if sample(arc.direction(station as f64 / intervals as f64))? >= 0.0 {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn join(groups: &mut [usize; 7], start: usize, end: usize) {
     let (from, to) = (groups[end], groups[start]);
     for label in groups {
@@ -130,40 +137,38 @@ fn join(groups: &mut [usize; 7], start: usize, end: usize) {
     }
 }
 
-fn separate_water<Beds>(
+fn separate_water(
     stencils: &[WetStencil],
     spacing: f64,
-    sample: impl Fn(&[[f64; 3]]) -> Result<Beds, AtlasGenerationError>,
-) -> Result<Vec<bool>, AtlasGenerationError>
-where
-    Beds: IntoIterator<Item = f64>,
-{
+    mut sample: impl FnMut([f64; 3]) -> Result<f64, AtlasGenerationError>,
+) -> Result<Vec<bool>, AtlasGenerationError> {
     let mut separate = vec![false; stencils.len()];
     if stencils.is_empty() {
         return Ok(separate);
     }
-    let centres: Vec<_> = stencils.iter().map(WetStencil::centre).collect();
-    let mut single_runs = Vec::new();
-    let mut shared_paths = FxHashMap::default();
-    let mut links = Vec::new();
-    let mut counts = Vec::new();
-    let mut directions = Vec::new();
-    for (i, (stencil, bed)) in stencils.iter().zip(sample(&centres)?).enumerate() {
-        let wet_centre = bed < 0.0;
-        if stencil.require_wet_stencil && (!wet_centre || stencil.wet_rim.contains(&false)) {
-            separate[i] = true;
+    let mut shared_rim = FxHashMap::<u64, bool>::default();
+    let mut known = Vec::with_capacity(7);
+    for (idx, stencil) in stencils.iter().enumerate() {
+        if stencil.require_wet_stencil && stencil.wet_rim.contains(&false) {
+            separate[idx] = true;
+            continue;
+        }
+        let wet_centre = sample(stencil.centre())? < 0.0;
+        if stencil.require_wet_stencil && !wet_centre {
+            separate[idx] = true;
             continue;
         }
         match perimeter(stencil.wet_rim) {
             // Refining a submerged interior surrounded by dry samples preserves
             // the bowl as its own potential inland floor.
-            Perimeter::Empty => separate[i] = wet_centre,
+            Perimeter::Empty => separate[idx] = wet_centre,
             Perimeter::SeparateWetRuns => {
-                separate[i] = !stencil.connected(wet_centre, spacing, [], &sample)?;
+                separate[idx] = !stencil.connected(wet_centre, spacing, [], &mut sample)?;
             }
             Perimeter::SingleWetRun => {
                 let rim = stencil.rim();
-                let first = links.len();
+                known.clear();
+                let mut any_dry = false;
                 // Five short links suffice for an entirely wet ring. A partial run may
                 // cross the last-to-first link, so certify every consecutive wet pair.
                 let end = if stencil.wet_rim.contains(&false) {
@@ -176,51 +181,45 @@ where
                     if !stencil.wet_rim[i] || !stencil.wet_rim[j] {
                         continue;
                     }
-                    let path = *shared_paths.entry(stencil.rim_edge(i)).or_insert_with(|| {
-                        let path = counts.len();
-                        counts.push(add_path([rim[i], rim[j]], spacing, &mut directions));
-                        path
-                    });
-                    links.push((i, j, path));
+                    let key = stencil.rim_edge(i);
+                    let wet = if let Some(&cached) = shared_rim.get(&key) {
+                        cached
+                    } else {
+                        let w = arc_submerged([rim[i], rim[j]], spacing, &mut sample)?;
+                        shared_rim.insert(key, w);
+                        w
+                    };
+                    known.push((i, j, wet));
+                    if !wet {
+                        any_dry = true;
+                        if stencil.require_wet_stencil {
+                            break;
+                        }
+                    }
                 }
-                if wet_centre {
+                if !(any_dry && stencil.require_wet_stencil) && wet_centre {
                     let port = [1, 3, 5, 0, 2, 4]
                         .into_iter()
                         .find(|&i| stencil.wet_rim[i])
                         .expect("a wet run contains a wet rim station");
-                    links.push((port, 6, counts.len()));
-                    counts.push(add_path(
-                        [rim[port], stencil.centre()],
-                        spacing,
-                        &mut directions,
-                    ));
+                    let wet = arc_submerged([rim[port], stencil.centre()], spacing, &mut sample)?;
+                    known.push((port, 6, wet));
+                    if !wet {
+                        any_dry = true;
+                    }
                 }
-                if first != links.len() {
-                    single_runs.push((i, stencil, wet_centre, first..links.len()));
+                if any_dry
+                    && (stencil.require_wet_stencil
+                        || !stencil.connected(
+                            wet_centre,
+                            spacing,
+                            known.iter().copied(),
+                            &mut sample,
+                        )?)
+                {
+                    separate[idx] = true;
                 }
             }
-        }
-    }
-    if single_runs.is_empty() {
-        return Ok(separate);
-    }
-    let mut beds = sample(&directions)?.into_iter();
-    let submerged: Vec<_> = counts
-        .into_iter()
-        .map(|count| submerged_path(&mut beds, count))
-        .collect();
-    for (i, stencil, wet_centre, range) in single_runs {
-        let paths = &links[range];
-        if paths.iter().any(|&(_, _, path)| !submerged[path])
-            && (stencil.require_wet_stencil
-                || !stencil.connected(
-                    wet_centre,
-                    spacing,
-                    paths.iter().map(|&(i, j, path)| (i, j, submerged[path])),
-                    &sample,
-                )?)
-        {
-            separate[i] = true;
         }
     }
     Ok(separate)
@@ -228,7 +227,7 @@ where
 
 /// Reference trial values for real or prospective edge midpoints in one adaptation wave.
 struct MidpointBeds {
-    slots: FxHashMap<[u32; 2], usize>,
+    slots: FxHashMap<u64, usize>,
     values: Vec<f64>,
 }
 
@@ -239,13 +238,13 @@ impl MidpointBeds {
         nodes: &[(u32, bool)],
         cancel: &BuildCancellation,
     ) -> Result<Self, AtlasGenerationError> {
-        let mut slots = FxHashMap::default();
-        let mut directions = Vec::new();
+        let mut slots = FxHashMap::with_capacity_and_hasher(nodes.len() * 2, Default::default());
+        let mut directions = Vec::with_capacity(nodes.len() * 2);
         for &(node, _) in nodes {
             check_cancelled(cancel)?;
             for edge in edges(mesh.node_vertices(node)) {
                 if mesh.existing_midpoint(edge).is_none() {
-                    if let Entry::Vacant(entry) = slots.entry(edge_key(edge)) {
+                    if let Entry::Vacant(entry) = slots.entry(edge_key_u64(edge)) {
                         entry.insert(directions.len());
                         directions.push(mesh.edge_center(edge));
                     }
@@ -259,7 +258,7 @@ impl MidpointBeds {
     fn on_edge(&self, mesh: &Mesh, beds: &[f64], edge: [u32; 2]) -> f64 {
         match mesh.existing_midpoint(edge) {
             Some(vertex) => beds[vertex as usize],
-            None => self.values[self.slots[&edge_key(edge)]],
+            None => self.values[self.slots[&edge_key_u64(edge)]],
         }
     }
 
@@ -358,33 +357,41 @@ pub(super) fn adapt(
         extend_beds(fine, mesh, beds, cancel)?;
         if !inspect.is_empty() {
             let midpoints = MidpointBeds::sample(fine, mesh, &inspect, cancel)?;
-            // A group shares one fine-terrain workspace per batch and certificates for
+            // A group shares one fine-terrain workspace per Rayon worker and certificates for
             // adjacent half edges. Its size affects scheduling only.
-            const GROUP: usize = 128;
-            #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
-            let groups = inspect.par_chunks(GROUP);
-            #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
-            let groups = inspect.chunks(GROUP);
-            let unresolved = groups
-                .map(|nodes| {
+            const GROUP: usize = 512;
+            let eval_group = |sampler: &mut civ_atlas_terrain::FineSurfaceSampler<'_>,
+                              nodes: &[(u32, bool)]| {
+                check_cancelled(cancel)?;
+                let stencils = nodes
+                    .iter()
+                    .map(|&n| midpoints.stencil(mesh, beds, n))
+                    .collect::<Vec<_>>();
+                let separate = separate_water(&stencils, native, |direction| {
                     check_cancelled(cancel)?;
-                    let stencils = nodes
-                        .iter()
-                        .map(|&n| midpoints.stencil(mesh, beds, n))
-                        .collect::<Vec<_>>();
-                    let separate = separate_water(&stencils, native, |directions| {
-                        Ok(fine
-                            .sample_surface_batch(directions, &|| cancel.is_cancelled())?
-                            .into_iter()
-                            .map(|sample| sample.bed_elevation_m))
-                    })?;
-                    Ok(nodes
+                    Ok(sampler.bed_elevation_m(direction)?)
+                })?;
+                Ok::<_, AtlasGenerationError>(
+                    nodes
                         .iter()
                         .zip(separate)
                         .filter_map(|(&(node, _), split)| split.then_some(node))
-                        .collect::<Vec<_>>())
-                })
+                        .collect::<Vec<_>>(),
+                )
+            };
+            #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
+            let unresolved = inspect
+                .par_chunks(GROUP)
+                .map_init(|| fine.surface_sampler(), eval_group)
                 .collect::<Result<Vec<_>, AtlasGenerationError>>()?;
+            #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+            let unresolved = {
+                let mut sampler = fine.surface_sampler();
+                inspect
+                    .chunks(GROUP)
+                    .map(|nodes| eval_group(&mut sampler, nodes))
+                    .collect::<Result<Vec<_>, AtlasGenerationError>>()?
+            };
             for node in unresolved.into_iter().flatten() {
                 check_cancelled(cancel)?;
                 next.extend(midpoints.split(mesh, beds, node)?);
@@ -439,9 +446,7 @@ mod tests {
                 // Even when a whole arm is shorter than the sample spacing, its
                 // midpoint must expose the intervening ridge.
                 stencil
-                    .connected(true, std::f64::consts::PI, [], |points| {
-                        Ok(points.iter().copied().map(bed).collect::<Vec<_>>())
-                    })
+                    .connected(true, std::f64::consts::PI, [], &mut |p| Ok(bed(p)))
                     .unwrap()
             };
             assert!(!connected(1.0));
@@ -484,10 +489,7 @@ mod tests {
                     }
                 );
                 assert!(bed(stencil.centre()) < 0.0);
-                let separate = separate_water(&[stencil], 0.1, |points| {
-                    Ok(points.iter().copied().map(bed).collect::<Vec<_>>())
-                })
-                .unwrap();
+                let separate = separate_water(&[stencil], 0.1, |p| Ok(bed(p))).unwrap();
                 assert_eq!(separate, [!channel_open]);
             }
         }
@@ -498,10 +500,7 @@ mod tests {
             require_wet_stencil: false,
             vertices: [0, 1, 2],
         };
-        assert_eq!(
-            separate_water(&[bowl], 0.1, |centres| Ok(vec![-1.0; centres.len()])).unwrap(),
-            [true]
-        );
+        assert_eq!(separate_water(&[bowl], 0.1, |_| Ok(-1.0)).unwrap(), [true]);
     }
 
     #[test]
@@ -532,10 +531,7 @@ mod tests {
                 wet_rim: [false; 6],
                 require_wet_stencil: false,
             };
-            let separate = separate_water(&[stencil, neighbour], 0.1, |points| {
-                Ok(points.iter().copied().map(bed).collect::<Vec<_>>())
-            })
-            .unwrap();
+            let separate = separate_water(&[stencil, neighbour], 0.1, |p| Ok(bed(p))).unwrap();
             assert_eq!(separate, [barrier_m >= 0.0, false]);
         }
     }

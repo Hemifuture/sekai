@@ -1,5 +1,6 @@
-use std::collections::HashMap;
-
+#[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
+use rayon::prelude::*;
+use rustc_hash::FxHashMap;
 use thiserror::Error;
 
 use super::sphere_geometry::{add, cross, dot, norm, subtract};
@@ -404,7 +405,8 @@ impl SphericalSurfaceSnapshot {
         &self,
         cancellation: ValidationCancellation<'_>,
     ) -> Result<(), SphericalSurfaceValidationError> {
-        let mut canonical_edges = HashMap::with_capacity(self.edges.len());
+        let mut canonical_edges =
+            FxHashMap::with_capacity_and_hasher(self.edges.len(), Default::default());
         for (index, edge) in self.edges.iter().enumerate() {
             poll_validation_cancelled(index, cancellation)?;
             for &vertex in &edge.vertices {
@@ -729,84 +731,109 @@ impl SphericalSurfaceSnapshot {
         cancellation: ValidationCancellation<'_>,
     ) -> Result<(), SphericalSurfaceValidationError> {
         let radius = self.radius.get();
-        for (index, edge) in self.edges.iter().enumerate() {
-            poll_validation_cancelled(index, cancellation)?;
-            let first_vertex = self.vertices[edge.vertices[0].raw() as usize].position;
-            let second_vertex = self.vertices[edge.vertices[1].raw() as usize].position;
-            let midpoint = normalized(add(first_vertex.components(), second_vertex.components()))
-                .ok_or(SphericalSurfaceValidationError::EdgeMidpointMismatch {
-                edge: edge.id,
-            })?;
-            if central_angle(edge.midpoint, midpoint) > VECTOR_ANGLE_TOLERANCE {
-                return Err(SphericalSurfaceValidationError::EdgeMidpointMismatch {
-                    edge: edge.id,
-                });
-            }
-
-            let calculated_length = radius * central_angle(first_vertex, second_vertex);
-            if !positive_metric_close(edge.length.get(), calculated_length, radius) {
-                return Err(SphericalSurfaceValidationError::EdgeLengthMismatch {
-                    edge: edge.id,
-                    stored: edge.length.get(),
-                    calculated: calculated_length,
-                });
-            }
-
-            let first_site = self.cells[edge.cells[0].raw() as usize].site;
-            let second_site = self.cells[edge.cells[1].raw() as usize].site;
-            let calculated_center_distance = radius * central_angle(first_site, second_site);
-            if !positive_metric_close(
-                edge.center_distance.get(),
-                calculated_center_distance,
-                radius,
-            ) {
-                return Err(
-                    SphericalSurfaceValidationError::EdgeCenterDistanceMismatch {
+        let check_edge =
+            |edge: &super::SphericalSurfaceEdge| -> Option<SphericalSurfaceValidationError> {
+                let first_vertex = self.vertices[edge.vertices[0].raw() as usize].position;
+                let second_vertex = self.vertices[edge.vertices[1].raw() as usize].position;
+                let Some(midpoint) =
+                    normalized(add(first_vertex.components(), second_vertex.components()))
+                else {
+                    return Some(SphericalSurfaceValidationError::EdgeMidpointMismatch {
                         edge: edge.id,
-                        stored: edge.center_distance.get(),
-                        calculated: calculated_center_distance,
-                    },
-                );
-            }
+                    });
+                };
+                if central_angle(edge.midpoint, midpoint) > VECTOR_ANGLE_TOLERANCE {
+                    return Some(SphericalSurfaceValidationError::EdgeMidpointMismatch {
+                        edge: edge.id,
+                    });
+                }
 
-            for (owner, site) in [first_site, second_site].into_iter().enumerate() {
-                let calculated = radius * central_angle(site, midpoint);
-                let stored = edge.center_distances_to_midpoint[owner].get();
-                if !positive_metric_close(stored, calculated, radius) {
-                    return Err(
-                        SphericalSurfaceValidationError::EdgeMidpointDistanceMismatch {
+                let calculated_length = radius * central_angle(first_vertex, second_vertex);
+                if !positive_metric_close(edge.length.get(), calculated_length, radius) {
+                    return Some(SphericalSurfaceValidationError::EdgeLengthMismatch {
+                        edge: edge.id,
+                        stored: edge.length.get(),
+                        calculated: calculated_length,
+                    });
+                }
+
+                let first_site = self.cells[edge.cells[0].raw() as usize].site;
+                let second_site = self.cells[edge.cells[1].raw() as usize].site;
+                let calculated_center_distance = radius * central_angle(first_site, second_site);
+                if !positive_metric_close(
+                    edge.center_distance.get(),
+                    calculated_center_distance,
+                    radius,
+                ) {
+                    return Some(
+                        SphericalSurfaceValidationError::EdgeCenterDistanceMismatch {
                             edge: edge.id,
-                            owner,
-                            stored,
-                            calculated,
+                            stored: edge.center_distance.get(),
+                            calculated: calculated_center_distance,
                         },
                     );
                 }
-            }
 
-            // V1 is specifically a Voronoi dual and requires every shared arc
-            // to bisect its generating sites. V2 represents generic geodesic
-            // finite-volume meshes such as the cubed sphere, while retaining
-            // the manifold, metric, orientation, area, and normal checks.
-            if self.schema_version == SPHERICAL_SURFACE_SCHEMA_V1 {
-                let site_delta = subtract(second_site.components(), first_site.components());
-                let site_separation = norm(site_delta);
-                for endpoint in [first_vertex, second_vertex] {
-                    let bisector_residual =
-                        dot(endpoint.components(), site_delta).abs() / site_separation;
-                    if !bisector_residual.is_finite() || bisector_residual > VECTOR_ANGLE_TOLERANCE
-                    {
-                        return Err(SphericalSurfaceValidationError::EdgeNormalMismatch {
-                            edge: edge.id,
-                        });
+                for (owner, site) in [first_site, second_site].into_iter().enumerate() {
+                    let calculated = radius * central_angle(site, midpoint);
+                    let stored = edge.center_distances_to_midpoint[owner].get();
+                    if !positive_metric_close(stored, calculated, radius) {
+                        return Some(
+                            SphericalSurfaceValidationError::EdgeMidpointDistanceMismatch {
+                                edge: edge.id,
+                                owner,
+                                stored,
+                                calculated,
+                            },
+                        );
                     }
                 }
-            }
 
-            let normal = oriented_arc_normal(first_vertex, second_vertex, first_site, second_site)
-                .ok_or(SphericalSurfaceValidationError::EdgeNormalMismatch { edge: edge.id })?;
-            if central_angle(edge.normal_from_first, normal) > VECTOR_ANGLE_TOLERANCE {
-                return Err(SphericalSurfaceValidationError::EdgeNormalMismatch { edge: edge.id });
+                // V1 is specifically a Voronoi dual and requires every shared arc
+                // to bisect its generating sites. V2 represents generic geodesic
+                // finite-volume meshes such as the cubed sphere, while retaining
+                // the manifold, metric, orientation, area, and normal checks.
+                if self.schema_version == SPHERICAL_SURFACE_SCHEMA_V1 {
+                    let site_delta = subtract(second_site.components(), first_site.components());
+                    let site_separation = norm(site_delta);
+                    for endpoint in [first_vertex, second_vertex] {
+                        let bisector_residual =
+                            dot(endpoint.components(), site_delta).abs() / site_separation;
+                        if !bisector_residual.is_finite()
+                            || bisector_residual > VECTOR_ANGLE_TOLERANCE
+                        {
+                            return Some(SphericalSurfaceValidationError::EdgeNormalMismatch {
+                                edge: edge.id,
+                            });
+                        }
+                    }
+                }
+
+                let Some(normal) =
+                    oriented_arc_normal(first_vertex, second_vertex, first_site, second_site)
+                else {
+                    return Some(SphericalSurfaceValidationError::EdgeNormalMismatch {
+                        edge: edge.id,
+                    });
+                };
+                if central_angle(edge.normal_from_first, normal) > VECTOR_ANGLE_TOLERANCE {
+                    return Some(SphericalSurfaceValidationError::EdgeNormalMismatch {
+                        edge: edge.id,
+                    });
+                }
+                None
+            };
+        #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
+        if cancellation.is_none() {
+            if let Some(err) = self.edges.par_iter().find_map_first(check_edge) {
+                return Err(err);
+            }
+            return Ok(());
+        }
+        for (index, edge) in self.edges.iter().enumerate() {
+            poll_validation_cancelled(index, cancellation)?;
+            if let Some(err) = check_edge(edge) {
+                return Err(err);
             }
         }
         Ok(())
@@ -817,29 +844,47 @@ impl SphericalSurfaceSnapshot {
         cancellation: ValidationCancellation<'_>,
     ) -> Result<(), SphericalSurfaceValidationError> {
         let radius = self.radius.get();
+        let check_cell =
+            |cell: &super::SphericalSurfaceCell| -> Option<SphericalSurfaceValidationError> {
+                let polygon = cell
+                    .boundary_vertices
+                    .iter()
+                    .map(|id| self.vertices[id.raw() as usize].position)
+                    .collect::<Vec<_>>();
+                let Some((unit_area, centroid)) = spherical_polygon_metrics(cell.site, &polygon)
+                else {
+                    return Some(SphericalSurfaceValidationError::CellCentroidMismatch {
+                        cell: cell.id,
+                    });
+                };
+                let calculated_area = unit_area * radius * radius;
+                if calculated_area <= 0.0
+                    || !area_close(cell.area.get(), calculated_area, radius * radius)
+                {
+                    return Some(SphericalSurfaceValidationError::CellAreaMismatch {
+                        cell: cell.id,
+                        stored: cell.area.get(),
+                        calculated: calculated_area,
+                    });
+                }
+                if central_angle(cell.centroid, centroid) > VECTOR_ANGLE_TOLERANCE {
+                    return Some(SphericalSurfaceValidationError::CellCentroidMismatch {
+                        cell: cell.id,
+                    });
+                }
+                None
+            };
+        #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
+        if cancellation.is_none() {
+            if let Some(err) = self.cells.par_iter().find_map_first(check_cell) {
+                return Err(err);
+            }
+            return Ok(());
+        }
         for (index, cell) in self.cells.iter().enumerate() {
             poll_validation_cancelled(index, cancellation)?;
-            let polygon = cell
-                .boundary_vertices
-                .iter()
-                .map(|id| self.vertices[id.raw() as usize].position)
-                .collect::<Vec<_>>();
-            let (unit_area, centroid) = spherical_polygon_metrics(cell.site, &polygon)
-                .ok_or(SphericalSurfaceValidationError::CellCentroidMismatch { cell: cell.id })?;
-            let calculated_area = unit_area * radius * radius;
-            if calculated_area <= 0.0
-                || !area_close(cell.area.get(), calculated_area, radius * radius)
-            {
-                return Err(SphericalSurfaceValidationError::CellAreaMismatch {
-                    cell: cell.id,
-                    stored: cell.area.get(),
-                    calculated: calculated_area,
-                });
-            }
-            if central_angle(cell.centroid, centroid) > VECTOR_ANGLE_TOLERANCE {
-                return Err(SphericalSurfaceValidationError::CellCentroidMismatch {
-                    cell: cell.id,
-                });
+            if let Some(err) = check_cell(cell) {
+                return Err(err);
             }
         }
         Ok(())

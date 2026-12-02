@@ -1,9 +1,11 @@
 //! Sparse red subdivision of the upstream spherical Delaunay faces.
 
-use std::collections::{hash_map::Entry, TryReserveError};
+use std::collections::TryReserveError;
 use std::num::NonZeroU32;
 
 use civ_atlas_terrain::Terrain;
+#[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
+use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
 use super::super::{check_cancelled, AtlasGenerationError};
@@ -37,7 +39,7 @@ struct Node {
 pub(super) struct Mesh {
     pub(super) directions: Vec<[f64; 3]>,
     nodes: Vec<Node>,
-    midpoints: FxHashMap<[u32; 2], u32>,
+    midpoints: FxHashMap<u64, u32>,
     roots: u32,
 }
 
@@ -53,6 +55,17 @@ fn allocation(error: TryReserveError) -> AtlasGenerationError {
 
 pub(super) fn edge_key([a, b]: [u32; 2]) -> [u32; 2] {
     [a.min(b), a.max(b)]
+}
+
+#[inline]
+pub(super) fn edge_key_u64([a, b]: [u32; 2]) -> u64 {
+    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+    (u64::from(lo) << 32) | u64::from(hi)
+}
+
+#[inline]
+fn decode_edge_key_u64(key: u64) -> [u32; 2] {
+    [(key >> 32) as u32, key as u32]
 }
 
 impl Mesh {
@@ -121,7 +134,7 @@ impl Mesh {
 
     /// Return a midpoint ID only if a real red split has already installed it.
     pub(super) fn existing_midpoint(&self, edge: [u32; 2]) -> Option<u32> {
-        self.midpoints.get(&edge_key(edge)).copied()
+        self.midpoints.get(&edge_key_u64(edge)).copied()
     }
 
     /// Carry a previously measured point to its current atomic edge after local refinement.
@@ -161,11 +174,12 @@ impl Mesh {
         let first = end - 4;
         let [a, b, c] = parent.vertices;
         let edges = [[a, b], [b, c], [c, a]].map(edge_key);
+        let edge_keys = edges.map(edge_key_u64);
         let mut missing = 0_usize;
         let mut staged = [None; 3];
         let mut mids = [0; 3];
         for (i, edge) in edges.iter().copied().enumerate() {
-            if let Some(&mid) = self.midpoints.get(&edge) {
+            if let Some(&mid) = self.midpoints.get(&edge_keys[i]) {
                 mids[i] = mid;
             } else {
                 let p = self.edge_center(edge);
@@ -193,7 +207,7 @@ impl Mesh {
         self.midpoints.try_reserve(missing).map_err(allocation)?;
         for i in 0..3 {
             if let Some(p) = staged[i] {
-                self.midpoints.insert(edges[i], mids[i]);
+                self.midpoints.insert(edge_keys[i], mids[i]);
                 self.directions.push(p);
             }
         }
@@ -249,41 +263,84 @@ impl Mesh {
         u32::try_from(count).map_err(|_| invalid("too many coastal passages"))?;
         let mut passages = Vec::new();
         passages.try_reserve_exact(count).map_err(allocation)?;
-        let mut pending = FxHashMap::default();
-        let mut segments = Vec::new();
-        let mut until_poll = 0;
-        for (cell, &node) in leaf_nodes.iter().enumerate() {
-            let [a, b, c] = self.node_vertices(node);
-            for edge in [[a, b], [b, c], [c, a]] {
-                segments.push(edge_key(edge));
-                while let Some(ends) = segments.pop() {
-                    if until_poll == 0 {
-                        check_cancelled(cancel)?;
-                        until_poll = POLL;
-                    }
-                    until_poll -= 1;
-                    if let Some(&mid) = self.midpoints.get(&ends) {
-                        // Stack order visits the first canonical half before its sibling.
-                        segments.push(edge_key([mid, ends[1]]));
-                        segments.push(edge_key([ends[0], mid]));
-                    } else {
-                        match pending.entry(ends) {
-                            Entry::Vacant(entry) => {
-                                entry.insert(cell as u32);
-                            }
-                            Entry::Occupied(entry) => {
-                                let other = entry.remove();
-                                passages.push(Passage {
-                                    cells: [other, cell as u32],
-                                    vertices: ends,
-                                });
-                            }
+        const CHUNK: usize = 4096;
+        let emit_chunk = |(chunk_idx, chunk): (usize, &[u32])| -> BuildResult<Vec<(u64, u32)>> {
+            check_cancelled(cancel)?;
+            let base_cell = chunk_idx * CHUNK;
+            let mut local = Vec::with_capacity(chunk.len() * 3);
+            let mut segments = Vec::with_capacity(16);
+            let mut until_poll = POLL;
+            for (offset, &node) in chunk.iter().enumerate() {
+                let cell = (base_cell + offset) as u32;
+                let [a, b, c] = self.node_vertices(node);
+                for edge in [[a, b], [b, c], [c, a]] {
+                    segments.push(edge_key_u64(edge));
+                    while let Some(key) = segments.pop() {
+                        if until_poll == 0 {
+                            check_cancelled(cancel)?;
+                            until_poll = POLL;
+                        }
+                        until_poll -= 1;
+                        if let Some(&mid) = self.midpoints.get(&key) {
+                            let [e0, e1] = decode_edge_key_u64(key);
+                            segments.push(edge_key_u64([mid, e1]));
+                            segments.push(edge_key_u64([e0, mid]));
+                        } else {
+                            local.push((key, cell));
                         }
                     }
                 }
             }
+            Ok(local)
+        };
+        #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
+        let chunks = leaf_nodes
+            .par_chunks(CHUNK)
+            .enumerate()
+            .map(emit_chunk)
+            .collect::<BuildResult<Vec<_>>>()?;
+        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+        let chunks = leaf_nodes
+            .chunks(CHUNK)
+            .enumerate()
+            .map(emit_chunk)
+            .collect::<BuildResult<Vec<_>>>()?;
+        let total_half_edges: usize = chunks.iter().map(Vec::len).sum();
+        if total_half_edges != count * 2 {
+            return Err(invalid(
+                "coastal source surface has unmatched or repeated edge segments",
+            ));
         }
-        if !pending.is_empty() || passages.len() != count {
+        let mut half_edges = Vec::new();
+        half_edges
+            .try_reserve_exact(total_half_edges)
+            .map_err(allocation)?;
+        for chunk in chunks {
+            half_edges.extend_from_slice(&chunk);
+        }
+        #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
+        half_edges.par_sort_unstable();
+        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+        half_edges.sort_unstable();
+        let mut prev_key: Option<u64> = None;
+        for (i, pair) in half_edges.chunks_exact(2).enumerate() {
+            if i % POLL == 0 {
+                check_cancelled(cancel)?;
+            }
+            let (k0, c0) = pair[0];
+            let (k1, c1) = pair[1];
+            if k0 != k1 || c0 == c1 || prev_key == Some(k0) {
+                return Err(invalid(
+                    "coastal source surface has unmatched or repeated edge segments",
+                ));
+            }
+            prev_key = Some(k0);
+            passages.push(Passage {
+                cells: [c0, c1],
+                vertices: decode_edge_key_u64(k0),
+            });
+        }
+        if passages.len() != count {
             return Err(invalid(
                 "coastal source surface has unmatched or repeated edge segments",
             ));

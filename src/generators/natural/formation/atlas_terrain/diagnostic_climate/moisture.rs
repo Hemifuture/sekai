@@ -15,7 +15,7 @@
 //!   matching `runoff.rs` identically (`E_land + R = f_dry * P`).
 
 use super::super::{check_cancelled, AtlasGenerationError};
-use super::topology::{LinearSolveStats, RealGraphMatrix, VoronoiTopology};
+use super::topology::{LinearSolveStats, RealBicgstabScratch, VoronoiTopology};
 use crate::engine::BuildCancellation;
 use crate::world::natural::{
     bolton_lcl_height_m, budyko_fu_evaporation_and_slope, budyko_fu_evaporation_fraction,
@@ -183,25 +183,44 @@ pub(super) fn solve_month_moisture(
     let p_exp = DIAGNOSTIC_COLUMN_RH_PRECIP_EXPONENT;
     let max_passes = DIAGNOSTIC_MOISTURE_NEWTON_MAX_PASSES as usize;
 
+    let mut wc_fallout = vec![0.0_f64; n];
+    let inv_tau_fallout = 1.0 / DIAGNOSTIC_SMITH_BARSTAD_FALLOUT_SECONDS;
+    let mut fallout_inv_outflow = vec![0.0_f64; n];
+    for i in 0..n {
+        let mut outflow = topo.areas_m2[i] * inv_tau_fallout;
+        for &(_, edge_idx, sign) in &topo.neighbors[topo.offsets[i]..topo.offsets[i + 1]] {
+            let flux = edge_cloud_adv[edge_idx as usize] * f64::from(sign);
+            if flux > 0.0 {
+                outflow += flux;
+            }
+        }
+        fallout_inv_outflow[i] = 1.0 / outflow;
+    }
+
     let mut k_oro_kg = vec![0.0_f64; n];
+    let mut dp_non_oro_dq = vec![0.0_f64; n];
+    let mut rhs_non_oro_kg = vec![0.0_f64; n];
+    let mut p_non_oro_cur = vec![0.0_f64; n];
+    let mut s_oro_cur = vec![0.0_f64; n];
+    let mut diag = vec![0.0_f64; n];
+    let mut rhs = vec![0.0_f64; n];
+    let mut q_next = vec![0.0_f64; n];
+    let mut bicg_scratch = RealBicgstabScratch::new(n, &topo.global_coarse);
     let mut total_stats = LinearSolveStats::default();
     let mut newton_passes = 0u64;
     let mut tight_converged = false;
+    let mut prev_max_q_rel = 1.0_f64;
 
     for pass in 0..max_passes {
         check_cancelled(cancellation)?;
         newton_passes = (pass + 1) as u64;
+        let is_tight_pass = tight_converged || pass >= 8;
 
         // Exact tangent Newton linearization of the convex background & convergence
         // sinks (`S_bg = bg_scale * RH^p * q`, `S_conv = rho * w_conv * RH * q`),
         // piecewise-linear saturation sink, and concave Budyko–Fu land recycling
         // `E_land(P)`. Every LHS diagonal addition and RHS shift is strictly
         // nonnegative, preserving the M-matrix property and `q >= 0` unconditionally.
-        let mut dp_non_oro_dq = vec![0.0_f64; n];
-        let mut rhs_non_oro_kg = vec![0.0_f64; n];
-        let mut p_non_oro_cur = vec![0.0_f64; n];
-        let mut s_oro_cur = vec![0.0_f64; n];
-
         for i in 0..n {
             let qi = q[i];
             let qs = q_sat_air[i];
@@ -271,7 +290,16 @@ pub(super) fn solve_month_moisture(
             }
             s_oro_cur[i] = k_oro_kg[i] * qi;
         }
-        let p_oro_cur = advect_orographic_fallout(topo, &edge_cloud_adv, &s_oro_cur);
+        let fallout_tol = if is_tight_pass { 1.0e-11 } else { 1.0e-5 };
+        advect_orographic_fallout(
+            topo,
+            &edge_cloud_adv,
+            &fallout_inv_outflow,
+            &s_oro_cur,
+            &mut wc_fallout,
+            pass == 0,
+            fallout_tol,
+        );
 
         // Exact tangent Newton linearization of concave Budyko–Fu:
         // `E_land(P) ≈ s * P_non_oro + (E_land(P_k) - s * P_k) + s * P_oro_k`,
@@ -279,13 +307,14 @@ pub(super) fn solve_month_moisture(
         let mut max_et_delta = 0.0_f64;
         for i in 0..n {
             if dry_fraction[i] > 0.0 {
-                let p_total_kg = p_non_oro_cur[i] + p_oro_cur[i];
+                let p_oro_i = wc_fallout[i] * inv_tau_fallout;
+                let p_total_kg = p_non_oro_cur[i] + p_oro_i;
                 let p_total_mm = p_total_kg * MEAN_SOLAR_DAY_SECONDS;
                 let (ratio, d_edp) = budyko_fu_evaporation_and_slope(pet_mm_day[i], p_total_mm);
                 let s = dry_fraction[i] * d_edp;
                 let e_cur_kg = dry_fraction[i] * ratio * p_total_kg;
                 let intercept_kg = (e_cur_kg - s * p_total_kg).max(0.0);
-                let next_rhs = intercept_kg + s * p_oro_cur[i];
+                let next_rhs = intercept_kg + s * p_oro_i;
                 let scale = et_rhs_kg[i].max(next_rhs).max(1.0e-10);
                 max_et_delta = max_et_delta.max((next_rhs - et_rhs_kg[i]).abs() / scale);
                 et_slope[i] = s;
@@ -296,8 +325,6 @@ pub(super) fn solve_month_moisture(
             }
         }
 
-        let mut diag = vec![0.0_f64; n];
-        let mut rhs = vec![0.0_f64; n];
         for i in 0..n {
             let area = topo.areas_m2[i];
             let one_minus_s = (1.0 - et_slope[i]).max(0.0);
@@ -314,21 +341,22 @@ pub(super) fn solve_month_moisture(
             rhs[i] = b;
         }
 
-        let mat = RealGraphMatrix {
-            diag,
-            off: off.clone(),
-        };
-        let is_tight_pass = tight_converged || pass >= 6;
         let tol = if is_tight_pass {
             DIAGNOSTIC_LINEAR_RELATIVE_TOLERANCE
         } else {
-            DIAGNOSTIC_MOISTURE_INEXACT_TOL
+            (0.1 * prev_max_q_rel).clamp(
+                DIAGNOSTIC_LINEAR_RELATIVE_TOLERANCE,
+                DIAGNOSTIC_MOISTURE_INEXACT_TOL,
+            )
         };
-        let (q_next, stats) = topo.solve_real_bicgstab(
-            &mat,
+        q_next.copy_from_slice(&q);
+        let stats = topo.solve_real_bicgstab_in_place(
+            &diag,
+            &off,
             &rhs,
-            &q,
+            &mut q_next,
             &topo.global_coarse,
+            &mut bicg_scratch,
             tol,
             "moisture-newton",
             cancellation,
@@ -358,6 +386,7 @@ pub(super) fn solve_month_moisture(
                 evap_capped[i] = new_cap;
             }
         }
+        prev_max_q_rel = max_q_rel;
         if flips == 0 && max_q_rel < 1.0e-7 && max_et_delta < 1.0e-6 {
             if is_tight_pass {
                 break;
@@ -368,8 +397,6 @@ pub(super) fn solve_month_moisture(
 
     // Diagnose final moisture fluxes directly from the converged `q` with exact
     // post-fallout Budyko–Fu closure.
-    let mut s_oro_kg = vec![0.0_f64; n];
-    let mut p_non_oro_kg = vec![0.0_f64; n];
     for i in 0..n {
         let qi = q[i];
         let rh = if q_sat_air[i] > 0.0 {
@@ -380,10 +407,18 @@ pub(super) fn solve_month_moisture(
         let p_bg = bg_scale * rh.powi(p_exp) * qi;
         let p_conv = P4_REFERENCE_AIR_DENSITY_KG_M3 * w_conv[i] * rh * qi;
         let p_sat = (qi - q_sat_thresh[i]).max(0.0) * sat_scale;
-        p_non_oro_kg[i] = p_bg + p_conv + p_sat;
-        s_oro_kg[i] = k_oro_kg[i] * qi;
+        p_non_oro_cur[i] = p_bg + p_conv + p_sat;
+        s_oro_cur[i] = k_oro_kg[i] * qi;
     }
-    let p_oro_kg_vec = advect_orographic_fallout(topo, &edge_cloud_adv, &s_oro_kg);
+    advect_orographic_fallout(
+        topo,
+        &edge_cloud_adv,
+        &fallout_inv_outflow,
+        &s_oro_cur,
+        &mut wc_fallout,
+        false,
+        1.0e-11,
+    );
 
     let mut humidity = Vec::with_capacity(n);
     let mut evaporation_mm_day = Vec::with_capacity(n);
@@ -394,9 +429,10 @@ pub(super) fn solve_month_moisture(
 
     for i in 0..n {
         let qi = q[i];
-        let p_total_kg = p_non_oro_kg[i] + p_oro_kg_vec[i];
+        let p_oro_i = wc_fallout[i] * inv_tau_fallout;
+        let p_total_kg = p_non_oro_cur[i] + p_oro_i;
         let p_mm = p_total_kg * MEAN_SOLAR_DAY_SECONDS;
-        let p_oro_mm = (p_oro_kg_vec[i] * MEAN_SOLAR_DAY_SECONDS).min(p_mm);
+        let p_oro_mm = (p_oro_i * MEAN_SOLAR_DAY_SECONDS).min(p_mm);
 
         let e_ocean_kg = (evap_coeff[i] * (q_sat_sea[i] - qi).max(0.0)).min(e_ocean_cap[i]);
         let e_land_kg = if dry_fraction[i] > 0.0 {
@@ -429,38 +465,37 @@ pub(super) fn solve_month_moisture(
 fn advect_orographic_fallout(
     topo: &VoronoiTopology,
     edge_cloud_adv: &[f64],
+    inv_outflow: &[f64],
     s_oro_kg: &[f64],
-) -> Vec<f64> {
+    wc: &mut [f64],
+    init_from_source: bool,
+    tol: f64,
+) {
     let n = topo.areas_m2.len();
-    let inv_tau = 1.0 / DIAGNOSTIC_SMITH_BARSTAD_FALLOUT_SECONDS;
-    let mut wc = vec![0.0_f64; n];
-    for i in 0..n {
-        wc[i] = s_oro_kg[i] * DIAGNOSTIC_SMITH_BARSTAD_FALLOUT_SECONDS;
+    if init_from_source {
+        for i in 0..n {
+            wc[i] = s_oro_kg[i] * DIAGNOSTIC_SMITH_BARSTAD_FALLOUT_SECONDS;
+        }
     }
     for sweep in 0..DIAGNOSTIC_FALLOUT_MAX_SWEEPS {
         let mut max_delta = 0.0_f64;
         let reverse = sweep % 2 == 1;
         for step in 0..n {
             let i = if reverse { n - 1 - step } else { step };
-            let area = topo.areas_m2[i];
-            let mut outflow = area * inv_tau;
-            let mut inflow = s_oro_kg[i] * area;
+            let mut inflow = s_oro_kg[i] * topo.areas_m2[i];
             for &(j, edge_idx, sign) in &topo.neighbors[topo.offsets[i]..topo.offsets[i + 1]] {
                 let flux = edge_cloud_adv[edge_idx as usize] * f64::from(sign);
-                if flux >= 0.0 {
-                    outflow += flux;
-                } else {
+                if flux < 0.0 {
                     inflow += (-flux) * wc[j as usize];
                 }
             }
-            let next = (inflow / outflow).max(0.0);
+            let next = (inflow * inv_outflow[i]).max(0.0);
             let scale = wc[i].max(next).max(1.0e-12);
             max_delta = max_delta.max((next - wc[i]).abs() / scale);
             wc[i] = next;
         }
-        if max_delta < 1.0e-11 {
+        if max_delta < tol {
             break;
         }
     }
-    wc.into_iter().map(|w| w * inv_tau).collect()
 }
