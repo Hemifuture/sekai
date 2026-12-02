@@ -13,7 +13,7 @@ pub(crate) const FOUNDATION_SOURCE_LABEL: &str = "Sekai 自然基础（旧配方
 pub(crate) const ATLAS_SUMMARY_LABEL: &str = "Civ Atlas 地形 / Sekai 当前气候与水文";
 pub(crate) const ATLAS_AUTHOR_HINT: &str =
     "作者初态参数（修改后需重建）；温度和雨量仅用于私有地形初始化。";
-pub(crate) const ATLAS_QUALITY_LABEL: &str = "气候工作质量";
+pub(crate) const ATLAS_QUALITY_LABEL: &str = "生成质量档位";
 pub(crate) const ATLAS_AUTHOR_DETAILS_LABEL: &str = "地形形状（作者初态）";
 pub(crate) const ATLAS_SOURCE_DETAILS_LABEL: &str = "来源、尺度与已解析范围";
 pub(crate) const ATLAS_MONTHLY_RUNOFF_LABEL: &str = "全球逐月汇流（m³/s）";
@@ -43,7 +43,7 @@ pub(crate) const ATLAS_SCOPE_HINT: &str =
     "地形采用固定规范尺度与地球参考半径；气候质量不改变来源格数。";
 pub(crate) const ATLAS_HYDROLOGY_HINT: &str = "海岸与湖岸均按细地形床面连通性判定。河流按填洼后最陡坡汇流，依流量与 Strahler 级数呈现水力河宽与平滑曲流，并在细水陆边界截断。湖面按 Priestley–Taylor 扣除蒸发，地下水未解析。站点统计为来源格尺度。";
 pub(crate) const ATLAS_PERFORMANCE_HINT: &str =
-    "草稿／标准使用快速诊断气候（来源格直算），高档使用 C2 流体精算；完成海岸连通性与当前视图 GPU 安装后发布地图。";
+    "草稿／标准使用快速诊断气候（来源格直算）并按档位分级核查海岸连通（窄于档位核查尺度的海峡/分水岭属未解析细节）；高档使用全量海岸核查与 C2 流体精算。";
 pub(crate) const ATLAS_DISPLAY_LOD_HINT: &str =
     "放大时高程与海湖岸线继续细分。风沿用来源格平均风值，植被带沿用来源格的干陆类别。格内阵风和植被变化未解析。";
 
@@ -79,15 +79,35 @@ pub(crate) fn atlas_climate_quality_label(
     profile: crate::world::natural::NaturalQualityProfile,
     face_resolution: Option<u16>,
 ) -> String {
+    use crate::world::natural::atlas_terrain::atlas_coast_profile;
     use crate::world::natural::NaturalQualityProfile;
-    let label = match profile {
-        NaturalQualityProfile::Draft => "草稿",
-        NaturalQualityProfile::Standard => "标准",
-        NaturalQualityProfile::High => "高",
+    let coast = atlas_coast_profile(profile);
+    let (label, coast_label) = match profile {
+        NaturalQualityProfile::Draft => (
+            "草稿",
+            format!(
+                "快速海岸核查 {}×/{}×",
+                coast.min_leaf_native_multiple, coast.clearance_subdivisions
+            ),
+        ),
+        NaturalQualityProfile::Standard => (
+            "标准",
+            format!(
+                "精细海岸核查 {}×/{}×",
+                coast.min_leaf_native_multiple, coast.clearance_subdivisions
+            ),
+        ),
+        NaturalQualityProfile::High => (
+            "高",
+            format!(
+                "全量海岸核查 {}×/{}×",
+                coast.min_leaf_native_multiple, coast.clearance_subdivisions
+            ),
+        ),
     };
     match face_resolution {
-        Some(resolution) => format!("{label} · C2 面分辨率 {resolution}"),
-        None => format!("{label} · 快速诊断气候"),
+        Some(resolution) => format!("{label} · {coast_label} · C2 面分辨率 {resolution}"),
+        None => format!("{label} · {coast_label} · 快速诊断气候"),
     }
 }
 

@@ -9,9 +9,9 @@ use rustc_hash::FxHashMap;
 
 use super::super::{check_cancelled, AtlasGenerationError};
 use super::support::{edge_key_u64, Mesh};
-use super::{leaf_diameter, vertex_beds, BedArc};
+use super::{leaf_diameter_exceeds, vertex_beds, BedArc};
 use crate::engine::BuildCancellation;
-use crate::world::natural::atlas_terrain::ATLAS_COAST_PARENT_RASTER_INTERVALS;
+use crate::world::natural::atlas_terrain::AtlasCoastProfile;
 use crate::world::spatial::add;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,7 +68,7 @@ impl WetStencil {
         centre_wet: bool,
         spacing: f64,
         known: impl IntoIterator<Item = (usize, usize, bool)>,
-        sample: &mut impl FnMut([f64; 3]) -> Result<f64, AtlasGenerationError>,
+        is_wet: &mut impl FnMut([f64; 3]) -> Result<bool, AtlasGenerationError>,
     ) -> Result<bool, AtlasGenerationError> {
         let [a, ab, b, bc, c, ca] = self.rim();
         let positions = [a, ab, b, bc, c, ca, self.centre()];
@@ -96,7 +96,7 @@ impl WetStencil {
                 if end < 6 && ((start % 2 == 0 && end % 2 == 0) || end - start == 3) {
                     continue;
                 }
-                if arc_submerged([positions[start], positions[end]], spacing, sample)? {
+                if arc_submerged([positions[start], positions[end]], spacing, is_wet)? {
                     join(&mut groups, start, end);
                 }
             }
@@ -113,7 +113,7 @@ impl WetStencil {
 fn arc_submerged(
     ends: [[f64; 3]; 2],
     spacing: f64,
-    sample: &mut impl FnMut([f64; 3]) -> Result<f64, AtlasGenerationError>,
+    is_wet: &mut impl FnMut([f64; 3]) -> Result<bool, AtlasGenerationError>,
 ) -> Result<bool, AtlasGenerationError> {
     let arc = BedArc::new(ends);
     if arc.is_degenerate() {
@@ -121,7 +121,7 @@ fn arc_submerged(
     }
     let intervals = arc.intervals(spacing);
     for station in 1..intervals {
-        if sample(arc.direction(station as f64 / intervals as f64))? >= 0.0 {
+        if !is_wet(arc.direction(station as f64 / intervals as f64))? {
             return Ok(false);
         }
     }
@@ -140,7 +140,7 @@ fn join(groups: &mut [usize; 7], start: usize, end: usize) {
 fn separate_water(
     stencils: &[WetStencil],
     spacing: f64,
-    mut sample: impl FnMut([f64; 3]) -> Result<f64, AtlasGenerationError>,
+    mut is_wet: impl FnMut([f64; 3]) -> Result<bool, AtlasGenerationError>,
 ) -> Result<Vec<bool>, AtlasGenerationError> {
     let mut separate = vec![false; stencils.len()];
     if stencils.is_empty() {
@@ -153,7 +153,7 @@ fn separate_water(
             separate[idx] = true;
             continue;
         }
-        let wet_centre = sample(stencil.centre())? < 0.0;
+        let wet_centre = is_wet(stencil.centre())?;
         if stencil.require_wet_stencil && !wet_centre {
             separate[idx] = true;
             continue;
@@ -163,7 +163,7 @@ fn separate_water(
             // the bowl as its own potential inland floor.
             Perimeter::Empty => separate[idx] = wet_centre,
             Perimeter::SeparateWetRuns => {
-                separate[idx] = !stencil.connected(wet_centre, spacing, [], &mut sample)?;
+                separate[idx] = !stencil.connected(wet_centre, spacing, [], &mut is_wet)?;
             }
             Perimeter::SingleWetRun => {
                 let rim = stencil.rim();
@@ -185,7 +185,7 @@ fn separate_water(
                     let wet = if let Some(&cached) = shared_rim.get(&key) {
                         cached
                     } else {
-                        let w = arc_submerged([rim[i], rim[j]], spacing, &mut sample)?;
+                        let w = arc_submerged([rim[i], rim[j]], spacing, &mut is_wet)?;
                         shared_rim.insert(key, w);
                         w
                     };
@@ -202,7 +202,7 @@ fn separate_water(
                         .into_iter()
                         .find(|&i| stencil.wet_rim[i])
                         .expect("a wet run contains a wet rim station");
-                    let wet = arc_submerged([rim[port], stencil.centre()], spacing, &mut sample)?;
+                    let wet = arc_submerged([rim[port], stencil.centre()], spacing, &mut is_wet)?;
                     known.push((port, 6, wet));
                     if !wet {
                         any_dry = true;
@@ -214,7 +214,7 @@ fn separate_water(
                             wet_centre,
                             spacing,
                             known.iter().copied(),
-                            &mut sample,
+                            &mut is_wet,
                         )?)
                 {
                     separate[idx] = true;
@@ -225,10 +225,12 @@ fn separate_water(
     Ok(separate)
 }
 
-/// Reference trial values for real or prospective edge midpoints in one adaptation wave.
+/// Reference trial sign (and optional exact bed when full evaluation ran anyway) for
+/// real or prospective edge midpoints in one adaptation wave.
 struct MidpointBeds {
     slots: FxHashMap<u64, usize>,
-    values: Vec<f64>,
+    wet: Vec<bool>,
+    exact: Vec<Option<f64>>,
 }
 
 impl MidpointBeds {
@@ -251,14 +253,50 @@ impl MidpointBeds {
                 }
             }
         }
-        let values = vertex_beds(fine, &directions, cancel)?;
-        Ok(Self { slots, values })
+        type ProbedBed = (bool, Option<f64>);
+        const BATCH: usize = 256;
+        let mut probed: Vec<ProbedBed> = vec![(false, None); directions.len()];
+        let sample_chunk =
+            |sampler: &mut civ_atlas_terrain::FineSurfaceSampler<'_>,
+             (out, chunk): (&mut [ProbedBed], &[[f64; 3]])| {
+                for (slot, &dir) in out.iter_mut().zip(chunk) {
+                    check_cancelled(cancel)?;
+                    *slot = sampler.probe_submerged_with_bed(dir)?;
+                }
+                Ok::<_, AtlasGenerationError>(())
+            };
+        #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
+        probed
+            .par_chunks_mut(BATCH)
+            .zip(directions.par_chunks(BATCH))
+            .try_for_each_init(|| fine.surface_sampler(), sample_chunk)?;
+        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+        {
+            let mut sampler = fine.surface_sampler();
+            for pair in probed.chunks_mut(BATCH).zip(directions.chunks(BATCH)) {
+                sample_chunk(&mut sampler, pair)?;
+            }
+        }
+        let mut wet = Vec::with_capacity(probed.len());
+        let mut exact = Vec::with_capacity(probed.len());
+        for (is_wet, bed) in probed {
+            wet.push(is_wet);
+            exact.push(bed);
+        }
+        Ok(Self { slots, wet, exact })
     }
 
-    fn on_edge(&self, mesh: &Mesh, beds: &[f64], edge: [u32; 2]) -> f64 {
+    fn is_wet_on_edge(&self, mesh: &Mesh, beds: &[f64], edge: [u32; 2]) -> bool {
         match mesh.existing_midpoint(edge) {
-            Some(vertex) => beds[vertex as usize],
-            None => self.values[self.slots[&edge_key_u64(edge)]],
+            Some(vertex) => beds[vertex as usize] < 0.0,
+            None => self.wet[self.slots[&edge_key_u64(edge)]],
+        }
+    }
+
+    fn exact_on_edge(&self, mesh: &Mesh, beds: &[f64], edge: [u32; 2]) -> Option<f64> {
+        match mesh.existing_midpoint(edge) {
+            Some(vertex) => Some(beds[vertex as usize]),
+            None => self.exact[self.slots[&edge_key_u64(edge)]],
         }
     }
 
@@ -270,7 +308,7 @@ impl MidpointBeds {
     ) -> WetStencil {
         let vertices = mesh.node_vertices(node);
         let [a, b, c] = vertices.map(|v| beds[v as usize] < 0.0);
-        let [ab, bc, ca] = edges(vertices).map(|edge| self.on_edge(mesh, beds, edge) < 0.0);
+        let [ab, bc, ca] = edges(vertices).map(|edge| self.is_wet_on_edge(mesh, beds, edge));
         WetStencil {
             corners: vertices.map(|v| mesh.directions[v as usize]),
             wet_rim: [a, ab, b, bc, c, ca],
@@ -279,20 +317,28 @@ impl MidpointBeds {
         }
     }
 
-    /// Install exactly the midpoint beds already sampled when this leaf failed its proof.
+    /// Install exact midpoint beds already computed during probing, queuing any
+    /// sign-only short-circuited midpoints in `missing_exact` for a single batched fill.
     fn split(
         &self,
         mesh: &mut Mesh,
         beds: &mut Vec<f64>,
         node: u32,
+        missing_exact: &mut Vec<u32>,
     ) -> Result<[u32; 4], AtlasGenerationError> {
         let [ab_bed, bc_bed, ca_bed] =
-            edges(mesh.node_vertices(node)).map(|edge| self.on_edge(mesh, beds, edge));
+            edges(mesh.node_vertices(node)).map(|edge| self.exact_on_edge(mesh, beds, edge));
+        let prev_len = mesh.directions.len();
         let children = mesh.split(node)?;
         let [bc, ca, ab] = mesh.node_vertices(children[3]);
-        beds.resize(mesh.directions.len(), 0.0);
+        beds.resize(mesh.directions.len(), f64::NAN);
         for (vertex, value) in [(ab, ab_bed), (bc, bc_bed), (ca, ca_bed)] {
-            beds[vertex as usize] = value;
+            if vertex as usize >= prev_len {
+                match value {
+                    Some(bed) => beds[vertex as usize] = bed,
+                    None => missing_exact.push(vertex),
+                }
+            }
         }
         Ok(children)
     }
@@ -318,7 +364,7 @@ fn extend_beds(
 }
 
 /// Adapt only the supplied candidate leaves. First reach the coast working scale, then split
-/// individual compartments with unresolved wet components until the fixed source spacing.
+/// individual compartments with unresolved wet components until the tier's declared leaf spacing.
 /// The caller owns mesh vertex beds in the same order. A cancelled or failed private build
 /// propagates its error before publication.
 pub(super) fn adapt(
@@ -326,37 +372,63 @@ pub(super) fn adapt(
     mesh: &mut Mesh,
     beds: &mut Vec<f64>,
     mut pending: Vec<u32>,
+    profile: AtlasCoastProfile,
     cancel: &BuildCancellation,
 ) -> Result<(), AtlasGenerationError> {
     check_cancelled(cancel)?;
     let native = fine.canonical_angular_step_radians();
+    let leaf_step = native * f64::from(profile.min_leaf_native_multiple.max(1));
     let parent_step = native
         * f64::from(fine.scale().pixels_per_unit())
-        * f64::from(ATLAS_COAST_PARENT_RASTER_INTERVALS);
+        * f64::from(profile.parent_raster_intervals);
     // One finer dyadic level protects dry rims and submerged bowls near land.
-    let near_land_step = parent_step / 2.0;
+    let near_land_step = (parent_step / 2.0).max(leaf_step);
+    let cos_parent_sq = parent_step.cos().powi(2);
+    let cos_near_sq = near_land_step.cos().powi(2);
+    let cos_leaf_sq = leaf_step.cos().powi(2);
+    let probe_spacing = (leaf_step / 2.0).max(native);
+    let mut extend_ms = 0u128;
+    let mut mid_sample_ms = 0u128;
+    let mut sep_ms = 0u128;
+    let mut fill_ms = 0u128;
+    let mut waves = 0u32;
+    let mut inspected_total = 0usize;
+    let mut midpoints_total = 0usize;
+    let mut missing_total = 0usize;
+    let t0 = crate::engine::StageTimer::now();
     extend_beds(fine, mesh, beds, cancel)?;
+    extend_ms += t0.elapsed().as_millis();
     while !pending.is_empty() {
+        waves += 1;
         let mut inspect = Vec::new();
         let mut next = Vec::new();
         for node in pending.drain(..) {
             check_cancelled(cancel)?;
-            let span = leaf_diameter(mesh, node);
-            let wide = span > near_land_step;
+            if leaf_diameter_exceeds(mesh, node, cos_parent_sq) {
+                next.extend(mesh.split(node)?);
+                continue;
+            }
+            let wide = leaf_diameter_exceeds(mesh, node, cos_near_sq);
             let dry_corner = wide
                 && mesh
                     .node_vertices(node)
                     .iter()
                     .any(|&v| beds[v as usize] >= 0.0);
-            if span > parent_step || dry_corner {
+            if dry_corner {
                 next.extend(mesh.split(node)?);
-            } else if span > native {
+            } else if leaf_diameter_exceeds(mesh, node, cos_leaf_sq) {
                 inspect.push((node, wide));
             }
         }
+        let t = crate::engine::StageTimer::now();
         extend_beds(fine, mesh, beds, cancel)?;
+        extend_ms += t.elapsed().as_millis();
         if !inspect.is_empty() {
+            inspected_total += inspect.len();
+            let t = crate::engine::StageTimer::now();
             let midpoints = MidpointBeds::sample(fine, mesh, &inspect, cancel)?;
+            midpoints_total += midpoints.wet.len();
+            mid_sample_ms += t.elapsed().as_millis();
             // A group shares one fine-terrain workspace per Rayon worker and certificates for
             // adjacent half edges. Its size affects scheduling only.
             const GROUP: usize = 512;
@@ -367,9 +439,9 @@ pub(super) fn adapt(
                     .iter()
                     .map(|&n| midpoints.stencil(mesh, beds, n))
                     .collect::<Vec<_>>();
-                let separate = separate_water(&stencils, native, |direction| {
+                let separate = separate_water(&stencils, probe_spacing, |direction| {
                     check_cancelled(cancel)?;
-                    Ok(sampler.bed_elevation_m(direction)?)
+                    Ok(sampler.is_submerged(direction)?)
                 })?;
                 Ok::<_, AtlasGenerationError>(
                     nodes
@@ -379,6 +451,7 @@ pub(super) fn adapt(
                         .collect::<Vec<_>>(),
                 )
             };
+            let t = crate::engine::StageTimer::now();
             #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
             let unresolved = inspect
                 .par_chunks(GROUP)
@@ -392,13 +465,31 @@ pub(super) fn adapt(
                     .map(|nodes| eval_group(&mut sampler, nodes))
                     .collect::<Result<Vec<_>, AtlasGenerationError>>()?
             };
+            sep_ms += t.elapsed().as_millis();
+            let mut missing_exact = Vec::new();
             for node in unresolved.into_iter().flatten() {
                 check_cancelled(cancel)?;
-                next.extend(midpoints.split(mesh, beds, node)?);
+                next.extend(midpoints.split(mesh, beds, node, &mut missing_exact)?);
+            }
+            if !missing_exact.is_empty() {
+                missing_total += missing_exact.len();
+                let t = crate::engine::StageTimer::now();
+                let dirs: Vec<[f64; 3]> = missing_exact
+                    .iter()
+                    .map(|&v| mesh.directions[v as usize])
+                    .collect();
+                let filled = vertex_beds(fine, &dirs, cancel)?;
+                for (vertex, value) in missing_exact.into_iter().zip(filled) {
+                    beds[vertex as usize] = value;
+                }
+                fill_ms += t.elapsed().as_millis();
             }
         }
         pending = next;
     }
+    log::debug!(
+        "Atlas coast adapt waves={waves} inspected={inspected_total} midpoints={midpoints_total} missing_exact={missing_total} extend_ms={extend_ms} mid_sample_ms={mid_sample_ms} sep_ms={sep_ms} fill_ms={fill_ms}"
+    );
     Ok(())
 }
 
@@ -446,7 +537,7 @@ mod tests {
                 // Even when a whole arm is shorter than the sample spacing, its
                 // midpoint must expose the intervening ridge.
                 stencil
-                    .connected(true, std::f64::consts::PI, [], &mut |p| Ok(bed(p)))
+                    .connected(true, std::f64::consts::PI, [], &mut |p| Ok(bed(p) < 0.0))
                     .unwrap()
             };
             assert!(!connected(1.0));
@@ -489,7 +580,7 @@ mod tests {
                     }
                 );
                 assert!(bed(stencil.centre()) < 0.0);
-                let separate = separate_water(&[stencil], 0.1, |p| Ok(bed(p))).unwrap();
+                let separate = separate_water(&[stencil], 0.1, |p| Ok(bed(p) < 0.0)).unwrap();
                 assert_eq!(separate, [!channel_open]);
             }
         }
@@ -500,7 +591,7 @@ mod tests {
             require_wet_stencil: false,
             vertices: [0, 1, 2],
         };
-        assert_eq!(separate_water(&[bowl], 0.1, |_| Ok(-1.0)).unwrap(), [true]);
+        assert_eq!(separate_water(&[bowl], 0.1, |_| Ok(true)).unwrap(), [true]);
     }
 
     #[test]
@@ -531,7 +622,8 @@ mod tests {
                 wet_rim: [false; 6],
                 require_wet_stencil: false,
             };
-            let separate = separate_water(&[stencil, neighbour], 0.1, |p| Ok(bed(p))).unwrap();
+            let separate =
+                separate_water(&[stencil, neighbour], 0.1, |p| Ok(bed(p) < 0.0)).unwrap();
             assert_eq!(separate, [barrier_m >= 0.0, false]);
         }
     }

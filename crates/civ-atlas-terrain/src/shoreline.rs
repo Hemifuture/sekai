@@ -98,6 +98,31 @@ impl Detail {
         xy: [f64; 2],
         gullies: &mut Gullies,
     ) -> Result<Raw, TerrainError> {
+        Ok(self.sample_impl::<false>(source, xy, gullies)?.0)
+    }
+
+    /// Mathematically exact sign-only evaluation of `height < 0.0` (only valid when
+    /// no estuary mouth or lake residual modifies `xy`). Skips neighbor splines,
+    /// valley lookups, and remaining gully octaves whenever the sign is strictly proven
+    /// by exact amplitude bounds; returns `(is_submerged, Some(exact_height))` whenever
+    /// all active terms were evaluated anyway so callers need not resample.
+    pub(crate) fn probe_submerged(
+        &self,
+        source: &SampleSource<'_>,
+        xy: [f64; 2],
+        gullies: &mut Gullies,
+    ) -> Result<(bool, Option<f64>), TerrainError> {
+        let (raw, exact) = self.sample_impl::<true>(source, xy, gullies)?;
+        let height = raw.height as f64;
+        Ok((height < 0.0, exact.then_some(height)))
+    }
+
+    fn sample_impl<const SIGN_ONLY: bool>(
+        &self,
+        source: &SampleSource<'_>,
+        xy: [f64; 2],
+        gullies: &mut Gullies,
+    ) -> Result<(Raw, bool), TerrainError> {
         let SampleSource {
             base,
             cover,
@@ -157,6 +182,17 @@ impl Detail {
         let mut ee;
         if is_lake {
             ee = base_height();
+        } else if SIGN_ONLY && cw == 0. {
+            // Non-lake points with `cw == 0.` are floored to at least `2.0 m` (and valley
+            // carving preserves `ee >= min(ee, 1.0) > 0.0`), so they are strictly dry.
+            return Ok((
+                Raw {
+                    height: 2.0,
+                    water: 0,
+                    ice: 0.0,
+                },
+                false,
+            ));
         } else {
             let [cv, calm] = valleys.sample(xy).map(f64::from);
             let calm_q = 1. - 0.85 * smoothstep(0.65, 1., calm);
@@ -209,6 +245,38 @@ impl Detail {
                 ee = (ee - cv * (1. + amp / 120.)).max(ee.min(1.));
             }
             if zoom && (amp > 15. || cw > 0.01) && eb > -120. {
+                // Exact geometric-series upper bound on `|Gullies::height|`:
+                // each octave's LUT-interpolated weighted average is strictly in `[-1, 1]`,
+                // so `sum_{k=0}^{6} 0.45^k = (1 - 0.45^7) / 0.55 = 1.811387... < 1.82`.
+                const GULLY_AMPLITUDE_BOUND: f64 = 1.82;
+                if SIGN_ONLY {
+                    let max_a = 1.1 * calm_q * (amp.max(0.) + 160. * rug.max(0.));
+                    let gully_bound = GULLY_AMPLITUDE_BOUND * max_a;
+                    let d0 = amp * calm_q * dd;
+                    let d1 = 0.4 * d0;
+                    let gb_min = eb + d0.min(d1);
+                    let gb_max = eb + d0.max(d1);
+                    if gb_min - gully_bound >= 0. {
+                        return Ok((
+                            Raw {
+                                height: 1.0,
+                                water: 0,
+                                ice: 0.0,
+                            },
+                            false,
+                        ));
+                    }
+                    if cw > 0. && gb_max + gully_bound < -1.0e-3 {
+                        return Ok((
+                            Raw {
+                                height: -1.0,
+                                water: 1,
+                                ice: 0.0,
+                            },
+                            false,
+                        ));
+                    }
+                }
                 let dx = 1. / scale;
                 let neighbors = [
                     [xy[0] + dx, xy[1]],
@@ -238,23 +306,58 @@ impl Detail {
                         });
                 if a > 5. {
                     let gb = eb + amp * calm_q * dd * (1. - 0.6 * st);
-                    ee = gb
-                        + gullies.height(
-                            [
-                                p[0],
-                                p[1],
-                                p[2],
-                                -slon,
-                                clon,
-                                -sl * clon,
-                                -sl * slon,
-                                cl,
-                                ge,
-                                gn,
-                                a,
-                            ],
-                            scale,
-                        );
+                    if SIGN_ONLY {
+                        let bound = GULLY_AMPLITUDE_BOUND * a;
+                        if gb - bound >= 0. {
+                            return Ok((
+                                Raw {
+                                    height: 1.0,
+                                    water: 0,
+                                    ice: 0.0,
+                                },
+                                false,
+                            ));
+                        }
+                        if cw > 0. && gb + bound < -1.0e-3 {
+                            return Ok((
+                                Raw {
+                                    height: -1.0,
+                                    water: 1,
+                                    ice: 0.0,
+                                },
+                                false,
+                            ));
+                        }
+                    }
+                    let gully_input = [
+                        p[0],
+                        p[1],
+                        p[2],
+                        -slon,
+                        clon,
+                        -sl * clon,
+                        -sl * slon,
+                        cl,
+                        ge,
+                        gn,
+                        a,
+                    ];
+                    if SIGN_ONLY {
+                        let (gh, exact) = gullies.height_sign_bounded(gully_input, scale, gb, cw);
+                        if !exact {
+                            return Ok((
+                                Raw {
+                                    height: (gb + gh) as f32,
+                                    water: u8::from(gb + gh < 0.),
+                                    ice: 0.0,
+                                },
+                                false,
+                            ));
+                        }
+                        ee = gb + gh;
+                    } else {
+                        ee = gb + gullies.height(gully_input, scale);
+                    }
                     if cw == 0. && ee < 2. {
                         ee = 2.;
                     }
@@ -271,15 +374,18 @@ impl Detail {
         } else {
             0
         };
-        Ok(Raw {
-            height: ee as f32,
-            water,
-            ice: if water == 1 && ice > 0.002 {
-                ice as f32
-            } else {
-                0.
+        Ok((
+            Raw {
+                height: ee as f32,
+                water,
+                ice: if water == 1 && ice > 0.002 {
+                    ice as f32
+                } else {
+                    0.
+                },
             },
-        })
+            true,
+        ))
     }
 }
 pub(crate) struct SampleSource<'a> {

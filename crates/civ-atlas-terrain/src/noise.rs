@@ -3,6 +3,8 @@
 // Simplex implementation copyright (c) 2024 Jonas Wagner, MIT licensed.
 
 use crate::random::Mulberry32;
+#[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
+use rayon::prelude::*;
 
 // Civ Atlas hash2 uses Number multiplication before its first ToInt32 boundary.
 pub(crate) fn value_noise(x: f64, y: f64, seed: u32) -> f64 {
@@ -211,7 +213,7 @@ pub(crate) fn tileable_fbm(
         let ox = rng.next_f64() * c as f64;
         let oy = rng.next_f64() * c as f64;
         let frequency = c as f64 / size as f64;
-        for py in 0..size {
+        let fill_row = |(py, row): (usize, &mut [f32])| {
             let v = py as f64 * frequency + oy;
             let vi = v as usize;
             let ty = v - vi as f64;
@@ -219,7 +221,7 @@ pub(crate) fn tileable_fbm(
             let y0 = if vi >= c { vi - c } else { vi };
             let r0 = y0 * c;
             let r1 = if y0 + 1 == c { 0 } else { y0 + 1 } * c;
-            for px in 0..size {
+            for (px, pixel) in row.iter_mut().enumerate() {
                 let u = px as f64 * frequency + ox;
                 let ui = u as usize;
                 let tx = u - ui as f64;
@@ -232,11 +234,14 @@ pub(crate) fn tileable_fbm(
                 let n11 = f64::from(gx[r1 + c1]) * (tx - 1.0) + f64::from(gy[r1 + c1]) * (ty - 1.0);
                 let a0 = n00 + (n10 - n00) * sx;
                 let a1 = n01 + (n11 - n01) * sx;
-                let pixel = &mut out[py * size + px];
                 // TypedArray += computes in f64 and rounds only on assignment.
                 *pixel = (f64::from(*pixel) + amplitude * (a0 + (a1 - a0) * sy)) as f32;
             }
-        }
+        };
+        #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
+        out.par_chunks_mut(size).enumerate().for_each(fill_row);
+        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+        out.chunks_mut(size).enumerate().for_each(fill_row);
         amplitude *= persistence;
     }
     let mut sum = 0.0;

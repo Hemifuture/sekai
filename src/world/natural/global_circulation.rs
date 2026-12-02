@@ -224,6 +224,14 @@ pub(crate) const DIAGNOSTIC_ALBEDO_PICARD_PASSES: u8 = 3;
 pub(crate) const DIAGNOSTIC_LINEAR_RELATIVE_TOLERANCE: f64 = 1.0e-7;
 /// Maximum preconditioned Krylov iterations per linear system in `DiagnosticSeasonalV1`.
 pub(crate) const DIAGNOSTIC_LINEAR_MAX_ITERATIONS: u32 = 256;
+/// Coarse-grid V-cycle defect relative residual target inside the 2-level Galerkin
+/// preconditioner (Trottenberg, Oosterlee & Schüller 2001, *Multigrid*, §2.4 / §4.6:
+/// an `O(10^-1)` coarse-grid defect solve suffices for multigrid-preconditioned Krylov
+/// while outer BiCGSTAB enforces exact unpreconditioned residual
+/// `<= DIAGNOSTIC_LINEAR_RELATIVE_TOLERANCE`).
+pub(crate) const DIAGNOSTIC_COARSE_V_CYCLE_RELATIVE_TOLERANCE: f64 = 1.0e-1;
+/// Maximum coarse-grid BiCGSTAB iterations per V-cycle preconditioner application.
+pub(crate) const DIAGNOSTIC_COARSE_V_CYCLE_MAX_ITERATIONS: u32 = 8;
 /// Linear bottom/lateral Rayleigh friction `r` (`s^-1`) for the Stommel (1948)
 /// wind-driven ocean gyre streamfunction (Vallis 2017 §14.1.2; `1 / (5 days)`
 /// resolves a `~145 km` western boundary layer on the `~122 km` source mesh).
@@ -396,7 +404,7 @@ pub(crate) fn budyko_fu_evaporation_and_slope(
 /// wind, and Smith & Barstad (2004) + Budyko–Fu finite-volume water cycle.
 pub(crate) fn diagnostic_seasonal_model_fingerprint() -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"sekai.diagnostic-seasonal-climate.v4\0");
+    hasher.update(b"sekai.diagnostic-seasonal-climate.v5\0");
     hasher.update(&(CLIMATE_MONTH_COUNT as u64).to_le_bytes());
     hasher.update(
         &ClimateLayerLayout::canonical(ClimateModelProfile::DiagnosticSeasonalV1).fingerprint(),
@@ -405,6 +413,7 @@ pub(crate) fn diagnostic_seasonal_model_fingerprint() -> [u8; 32] {
     hasher.update(&p4_momentum_constants_fingerprint());
     hasher.update(&[DIAGNOSTIC_ALBEDO_PICARD_PASSES]);
     hasher.update(&DIAGNOSTIC_LINEAR_MAX_ITERATIONS.to_le_bytes());
+    hasher.update(&DIAGNOSTIC_COARSE_V_CYCLE_MAX_ITERATIONS.to_le_bytes());
     hasher.update(&DIAGNOSTIC_MOISTURE_NEWTON_MAX_PASSES.to_le_bytes());
     hasher.update(&(DIAGNOSTIC_ZONAL_BAND_COUNT as u64).to_le_bytes());
     hasher.update(&DIAGNOSTIC_COLUMN_RH_PRECIP_EXPONENT.to_le_bytes());
@@ -429,6 +438,7 @@ pub(crate) fn diagnostic_seasonal_model_fingerprint() -> [u8; 32] {
         DIAGNOSTIC_SNOW_ICE_ALBEDO_ONSET_C,
         DIAGNOSTIC_SNOW_ICE_ALBEDO_FULL_C,
         DIAGNOSTIC_LINEAR_RELATIVE_TOLERANCE,
+        DIAGNOSTIC_COARSE_V_CYCLE_RELATIVE_TOLERANCE,
         DIAGNOSTIC_MOISTURE_INEXACT_TOL,
         DIAGNOSTIC_STOMMEL_BOTTOM_FRICTION_S_INV,
         DIAGNOSTIC_STOMMEL_GYRE_DEPTH_M,

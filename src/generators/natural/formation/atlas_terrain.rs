@@ -86,10 +86,17 @@ impl AtlasTerrainGenerator {
         log::debug!("Atlas source/fine ms={}", phase.elapsed().as_millis());
         let climate_profile =
             crate::world::natural::atlas_terrain::atlas_climate_model_profile(request.quality);
+        let coast_profile =
+            crate::world::natural::atlas_terrain::atlas_coast_profile(request.quality);
         if climate_profile == crate::world::natural::ClimateModelProfile::DiagnosticSeasonalV1 {
             let phase = crate::engine::StageTimer::now();
-            let geometry =
-                geometry::build_geometry(&fine, &surface, ATLAS_SUPPORT_DEPTH, cancellation)?;
+            let geometry = geometry::build_geometry(
+                &fine,
+                &surface,
+                ATLAS_SUPPORT_DEPTH,
+                coast_profile,
+                cancellation,
+            )?;
             log::debug!(
                 "Atlas cell water quadrature ms={}",
                 phase.elapsed().as_millis()
@@ -104,8 +111,13 @@ impl AtlasTerrainGenerator {
         }
         let build_geometry = || {
             let phase = crate::engine::StageTimer::now();
-            let geometry =
-                geometry::build_geometry(&fine, &surface, ATLAS_SUPPORT_DEPTH, cancellation);
+            let geometry = geometry::build_geometry(
+                &fine,
+                &surface,
+                ATLAS_SUPPORT_DEPTH,
+                coast_profile,
+                cancellation,
+            );
             log::debug!(
                 "Atlas cell water quadrature ms={}",
                 phase.elapsed().as_millis()
@@ -153,7 +165,7 @@ fn finish_current(
     depth: u8,
     cancellation: &BuildCancellation,
 ) -> Result<AtlasTerrainArtifact, AtlasGenerationError> {
-    let (fine, surface, mut geometry) = prepared;
+    let (fine, surface, geometry) = prepared;
     let phase = crate::engine::StageTimer::now();
     let terrain_fingerprint = crate::world::natural::atlas_terrain::terrain_identity(
         &fine,
@@ -163,45 +175,84 @@ fn finish_current(
         depth,
     );
     log::debug!("Atlas terrain identity ms={}", phase.elapsed().as_millis());
-    let (climate, climate_quality, forcing_fingerprint) = match domain {
-        Some(domain) => climate::solve(
-            (&fine, &surface, &geometry, terrain_fingerprint),
-            domain,
-            &request.climate,
-            cancellation,
-        )?,
-        None => diagnostic_climate::solve(
-            &surface,
-            &geometry,
-            terrain_fingerprint,
-            &request.climate,
-            request.quality,
-            cancellation,
-        )?,
+    let (climate, maybe_quality, forcing_fingerprint) = match domain {
+        Some(domain) => {
+            let (climate, quality, forcing) = climate::solve(
+                (&fine, &surface, &geometry, terrain_fingerprint),
+                domain,
+                &request.climate,
+                cancellation,
+            )?;
+            (climate, Some(quality), forcing)
+        }
+        None => {
+            let (climate, forcing) = diagnostic_climate::solve_snapshot(
+                &surface,
+                &geometry,
+                terrain_fingerprint,
+                &request.climate,
+                request.quality,
+                cancellation,
+            )?;
+            (climate, None, forcing)
+        }
     };
     let phase = crate::engine::StageTimer::now();
-    let (rivers, runoff_budget) = runoff::build_current_runoff(
-        fine.coarse_terrain(),
-        &surface,
-        &mut geometry,
-        &climate,
-        &request.hydrology,
-        cancellation,
-    )?;
-    log::debug!("Atlas current routing ms={}", phase.elapsed().as_millis());
-    let phase = crate::engine::StageTimer::now();
-    let initial_water_inventory_m3 = geometry
-        .fields
-        .ocean_volume_m3
-        .iter()
-        .chain(&geometry.fields.lake_volume_m3)
-        .sum();
-    let vegetation =
-        crate::world::natural::biome::PotentialVegetation::from_climate(climate.fields());
+    let geometry::BuiltGeometry {
+        water,
+        fields,
+        mut lakes,
+        lake_cells,
+    } = geometry;
+    #[cfg_attr(
+        any(not(target_arch = "wasm32"), target_feature = "atomics"),
+        allow(unused_mut)
+    )]
+    let mut run_runoff = || {
+        runoff::build_current_runoff(
+            fine.coarse_terrain(),
+            &surface,
+            &water,
+            &fields,
+            &lake_cells,
+            &mut lakes,
+            &climate,
+            &request.hydrology,
+            cancellation,
+        )
+    };
+    let run_vegetation =
+        || crate::world::natural::biome::PotentialVegetation::from_climate(climate.fields());
+    let run_quality = || {
+        match maybe_quality {
+        Some(quality) => Ok(quality),
+        None => crate::generators::natural::quality::evaluate_diagnostic_climate_quality_for_atlas_cancellable(
+            &surface,
+            (&fields, terrain_fingerprint),
+            &climate,
+            cancellation,
+        )
+        .map_err(AtlasGenerationError::from),
+    }
+    };
+    #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
+    let (climate_quality, ((rivers, runoff_budget), vegetation)) = {
+        let (quality, (runoff, vegetation)) =
+            rayon::join(run_quality, || rayon::join(run_runoff, run_vegetation));
+        (quality?, (runoff?, vegetation))
+    };
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+    let (climate_quality, ((rivers, runoff_budget), vegetation)) =
+        (run_quality()?, (run_runoff()?, run_vegetation()));
     log::debug!(
-        "Atlas potential vegetation ms={}",
+        "Atlas post-climate (quality/runoff/vegetation) ms={}",
         phase.elapsed().as_millis()
     );
+    let initial_water_inventory_m3 = fields
+        .ocean_volume_m3
+        .iter()
+        .chain(&fields.lake_volume_m3)
+        .sum();
     let phase = crate::engine::StageTimer::now();
     let mut snapshot = AtlasTerrainSnapshot {
         vegetation,
@@ -211,15 +262,15 @@ fn finish_current(
         surface_ref: crate::world::spatial::SurfaceRef::for_spherical(&surface),
         support_depth: depth,
         initial_water_inventory_m3,
-        fields: geometry.fields,
+        fields,
         climate,
         climate_quality,
-        lakes: geometry.lakes,
+        lakes,
         rivers,
         runoff_budget,
         surface,
         fine,
-        site_water: geometry.water,
+        site_water: water,
     };
     snapshot.fingerprint = snapshot.calculate_fingerprint();
     snapshot.validate()?;
@@ -362,18 +413,36 @@ fn prepare_source(
     scale: FineScale,
     cancellation: &BuildCancellation,
 ) -> Result<(Arc<FineTerrain>, Arc<SphericalSurfaceSnapshot>), AtlasGenerationError> {
+    let t_gen = crate::engine::StageTimer::now();
     let terrain = Arc::new(generate_terrain(params, &|| cancellation.is_cancelled())?);
-    let build_surface =
-        || build_voronoi_from_flat(terrain.site_xyz(), terrain.site_triangles(), cancellation);
-    let build_fine =
-        || FineTerrain::new(Arc::clone(&terrain), scale, &|| cancellation.is_cancelled());
+    let gen_ms = t_gen.elapsed().as_millis();
+    let t_par = crate::engine::StageTimer::now();
+    let build_surface = || {
+        let t = crate::engine::StageTimer::now();
+        let res =
+            build_voronoi_from_flat(terrain.site_xyz(), terrain.site_triangles(), cancellation);
+        (res, t.elapsed().as_millis())
+    };
+    let build_fine = || {
+        let t = crate::engine::StageTimer::now();
+        let res = FineTerrain::new(Arc::clone(&terrain), scale, &|| cancellation.is_cancelled());
+        (res, t.elapsed().as_millis())
+    };
     #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
-    let (surface, fine) = {
-        let (surface, fine) = rayon::join(build_surface, build_fine);
-        (surface?, fine?)
+    let ((surface, surface_ms), (fine, fine_ms)) = {
+        let ((surface, surface_ms), (fine, fine_ms)) = rayon::join(build_surface, build_fine);
+        ((surface?, surface_ms), (fine?, fine_ms))
     };
     #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
-    let (surface, fine) = (build_surface()?, build_fine()?);
+    let ((surface, surface_ms), (fine, fine_ms)) = {
+        let (surface, surface_ms) = build_surface();
+        let (fine, fine_ms) = build_fine();
+        ((surface?, surface_ms), (fine?, fine_ms))
+    };
+    log::debug!(
+        "Atlas prepare_source generate_terrain_ms={gen_ms} surface_ms={surface_ms} fine_ms={fine_ms} par_wall_ms={}",
+        t_par.elapsed().as_millis()
+    );
     Ok((Arc::new(fine), Arc::new(surface)))
 }
 
@@ -685,6 +754,13 @@ mod tests {
 
     #[test]
     fn civ_atlas_draft_pipeline_validates_hydrology_and_water_budget() {
+        let _ = env_logger::Builder::new()
+            .filter_level(log::LevelFilter::Warn)
+            .filter_module(
+                "sekai::generators::natural::formation::atlas_terrain",
+                log::LevelFilter::Debug,
+            )
+            .try_init();
         let t0 = std::time::Instant::now();
         let request = AtlasTerrainRequest {
             author: TerrainParams {

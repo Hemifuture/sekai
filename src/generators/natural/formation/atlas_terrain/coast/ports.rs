@@ -19,7 +19,7 @@ pub(super) fn connected_with_sampler(
 ) -> Result<bool, AtlasGenerationError> {
     sampled_connection(points, spacing, cancel, |dir| {
         check_cancelled(cancel)?;
-        Ok(sampler.bed_elevation_m(dir)?)
+        Ok(sampler.is_submerged(dir)?)
     })
 }
 
@@ -34,7 +34,7 @@ fn test_star(
     targets: &[[f64; 3]],
     spacing: f64,
     cancel: &BuildCancellation,
-    sample_point: &mut impl FnMut([f64; 3]) -> Result<f64, AtlasGenerationError>,
+    is_wet: &mut impl FnMut([f64; 3]) -> Result<bool, AtlasGenerationError>,
 ) -> Result<Vec<bool>, AtlasGenerationError> {
     let mut results = Vec::with_capacity(targets.len());
     for &target in targets {
@@ -47,7 +47,7 @@ fn test_star(
         let intervals = arc.intervals(spacing);
         let mut submerged = true;
         for station in 1..intervals {
-            if sample_point(arc.direction(station as f64 / intervals as f64))? >= 0.0 {
+            if !is_wet(arc.direction(station as f64 / intervals as f64))? {
                 submerged = false;
                 break;
             }
@@ -61,7 +61,7 @@ fn sampled_connection(
     points: &[[f64; 3]],
     spacing: f64,
     cancel: &BuildCancellation,
-    mut sample_point: impl FnMut([f64; 3]) -> Result<f64, AtlasGenerationError>,
+    mut is_wet: impl FnMut([f64; 3]) -> Result<bool, AtlasGenerationError>,
 ) -> Result<bool, AtlasGenerationError> {
     check_cancelled(cancel)?;
     if !spacing.is_finite() || spacing <= 0.0 {
@@ -80,7 +80,7 @@ fn sampled_connection(
         return Ok(true);
     }
 
-    let first_star = test_star(ports[0], &ports[1..], spacing, cancel, &mut sample_point)?;
+    let first_star = test_star(ports[0], &ports[1..], spacing, cancel, &mut is_wet)?;
     if !first_star.contains(&false) {
         return Ok(true);
     }
@@ -111,16 +111,14 @@ fn sampled_connection(
             if ports.contains(&centre) {
                 return Ok(false);
             }
-            let wet = sample_point(centre)? < 0.0;
-            if !wet
-                || !test_star(centre, &reached, spacing, cancel, &mut sample_point)?.contains(&true)
-            {
+            let wet = is_wet(centre)?;
+            if !wet || !test_star(centre, &reached, spacing, cancel, &mut is_wet)?.contains(&true) {
                 return Ok(false);
             }
             reached.push(centre);
         }
         let mut paths =
-            test_star(reached[from], &pending, spacing, cancel, &mut sample_point)?.into_iter();
+            test_star(reached[from], &pending, spacing, cancel, &mut is_wet)?.into_iter();
         from += 1;
         pending.retain(|port| {
             let wet = paths.next().expect("each pending port has one tested path");
@@ -166,9 +164,10 @@ mod tests {
             assert!(ports.iter().copied().all(|p| bed(p) < 0.0));
             for spacing in [0.05, std::f64::consts::PI] {
                 // Even an arc shorter than one prescribed interval must check its interior.
-                let found =
-                    sampled_connection(&ports, spacing, &BuildCancellation::new(), |p| Ok(bed(p)))
-                        .unwrap();
+                let found = sampled_connection(&ports, spacing, &BuildCancellation::new(), |p| {
+                    Ok(bed(p) < 0.0)
+                })
+                .unwrap();
                 assert_eq!(found, connected);
             }
         }
@@ -197,7 +196,7 @@ mod tests {
             let mut directions = [ports[2], ports[0], ports[1], ports[0].map(|x| 2.0 * x)];
             for _ in 0..2 {
                 let found = sampled_connection(&directions, 0.04, &BuildCancellation::new(), |p| {
-                    Ok(bed(p))
+                    Ok(bed(p) < 0.0)
                 })
                 .unwrap();
                 assert_eq!(found, connected);

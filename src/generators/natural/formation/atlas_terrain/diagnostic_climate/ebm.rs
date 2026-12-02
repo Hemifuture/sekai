@@ -80,16 +80,28 @@ pub(super) fn solve_periodic_ebm(
     let diff_w_k = DIAGNOSTIC_EBM_MERIDIONAL_DIFFUSIVITY_W_M2_K * topo.radius_m * topo.radius_m;
 
     // Precompute daily-mean insolation fraction per cell and month.
+    let fill_insolation =
+        |(i, row): (usize, &mut [f64; CLIMATE_MONTH_COUNT])| -> Result<(), AtlasGenerationError> {
+            if i % 1024 == 0 {
+                check_cancelled(cancellation)?;
+            }
+            let lat = topo.cell_lat_rad[i];
+            for (m, slot) in row.iter_mut().enumerate() {
+                *slot = daily_mean_insolation(lat, declinations[m]);
+            }
+            Ok(())
+        };
     let mut insolation = vec![[0.0_f64; CLIMATE_MONTH_COUNT]; n];
-    for i in 0..n {
-        if i % 1024 == 0 {
-            check_cancelled(cancellation)?;
-        }
-        let lat = topo.cell_lat_rad[i];
-        for m in 0..CLIMATE_MONTH_COUNT {
-            insolation[i][m] = daily_mean_insolation(lat, declinations[m]);
-        }
-    }
+    #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
+    insolation
+        .par_iter_mut()
+        .enumerate()
+        .try_for_each(fill_insolation)?;
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+    insolation
+        .iter_mut()
+        .enumerate()
+        .try_for_each(fill_insolation)?;
 
     let mut surface_albedo = base_albedo.to_vec();
     let mut annual_asr = vec![0.0_f64; n];
@@ -103,6 +115,7 @@ pub(super) fn solve_periodic_ebm(
     let mut diag0 = vec![0.0_f64; n];
     let mut rhs0 = vec![0.0_f64; n];
     let mut scratch0 = RealBicgstabScratch::new(n, &topo.global_coarse);
+    topo.precompute_coarse_real_off(&off0, &topo.global_coarse, &mut scratch0);
 
     // Annual k=0 Picard passes to settle the Sellers (1969) / North (1975) snow/ice line.
     for pass in 0..DIAGNOSTIC_ALBEDO_PICARD_PASSES {
@@ -239,46 +252,57 @@ pub(super) fn solve_periodic_ebm(
         total_stats.merge(*stats);
     }
 
-    // Reconstruct exact 12-month periodic sea-level temperature `T_sl(m, i)` by inverse DFT.
-    let mut t_sl_by_month = vec![vec![0.0_f64; n]; CLIMATE_MONTH_COUNT];
-    for (m, dst) in t_sl_by_month.iter_mut().enumerate() {
-        dst.copy_from_slice(&t_annual);
+    // Reconstruct exact 12-month periodic sea-level temperature `T_sl(m, i)` by inverse DFT
+    // and diagnose monthly air temperature, SST, and physically consistent OLR in parallel.
+    let build_month = |m: usize| {
+        let mut t_sl = t_annual.clone();
         for (idx, (hat_k, _)) in harmonics.iter().enumerate() {
             let k = idx + 1;
             let weight = if k == harmonic_count { 1.0 } else { 2.0 };
             let angle = TAU * (k as f64) * (m as f64) / (CLIMATE_MONTH_COUNT as f64);
             let (sin_a, cos_a) = angle.sin_cos();
             for i in 0..n {
-                dst[i] += weight * (hat_k[i].re * cos_a - hat_k[i].im * sin_a);
+                t_sl[i] += weight * (hat_k[i].re * cos_a - hat_k[i].im * sin_a);
             }
         }
-    }
-
-    // Diagnose monthly air temperature, SST, and physically consistent OLR.
-    let mut air_temp_c_by_month: Vec<Vec<f32>> = (0..CLIMATE_MONTH_COUNT)
-        .map(|_| Vec::with_capacity(n))
-        .collect();
-    let mut sst_c_by_month: Vec<Vec<f32>> = (0..CLIMATE_MONTH_COUNT)
-        .map(|_| Vec::with_capacity(n))
-        .collect();
-    let mut olr_by_month: Vec<Vec<f32>> = (0..CLIMATE_MONTH_COUNT)
-        .map(|_| Vec::with_capacity(n))
-        .collect();
-    let mut annual_olr_area_sum = 0.0_f64;
-
-    for m in 0..CLIMATE_MONTH_COUNT {
-        let t_sl = &t_sl_by_month[m];
+        let mut air_temp = Vec::with_capacity(n);
+        let mut sst = Vec::with_capacity(n);
+        let mut olr_f64 = Vec::with_capacity(n);
+        let mut olr_f32 = Vec::with_capacity(n);
         for i in 0..n {
             let lapse = CLIMATE_OROGRAPHIC_LAPSE_RATE_C_PER_M * orography_m[i];
             let air_c = (t_sl[i] - lapse).clamp(P4_AIR_TARGET_RANGE_C[0], P4_AIR_TARGET_RANGE_C[1]);
             let sst_c = t_sl[i].clamp(f64::from(LIQUID_MIXED_LAYER_MIN_C), 60.0);
             // Exact EBM linearized OLR law: OLR(m) = ASR_ann + B(T_eq_ann) * (T_sl(m) - T_eq_ann).
             let olr = linearized_outgoing_longwave_w_m2(annual_asr[i], annual_sl_eq[i], t_sl[i]);
-            air_temp_c_by_month[m].push(air_c as f32);
-            sst_c_by_month[m].push(sst_c as f32);
-            olr_by_month[m].push(olr as f32);
+            air_temp.push(air_c as f32);
+            sst.push(sst_c as f32);
+            olr_f64.push(olr);
+            olr_f32.push(olr as f32);
+        }
+        (t_sl, air_temp, sst, olr_f64, olr_f32)
+    };
+    #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
+    let months_data: Vec<_> = (0..CLIMATE_MONTH_COUNT)
+        .into_par_iter()
+        .map(build_month)
+        .collect();
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+    let months_data: Vec<_> = (0..CLIMATE_MONTH_COUNT).map(build_month).collect();
+
+    let mut t_sl_by_month = Vec::with_capacity(CLIMATE_MONTH_COUNT);
+    let mut air_temp_c_by_month = Vec::with_capacity(CLIMATE_MONTH_COUNT);
+    let mut sst_c_by_month = Vec::with_capacity(CLIMATE_MONTH_COUNT);
+    let mut olr_by_month = Vec::with_capacity(CLIMATE_MONTH_COUNT);
+    let mut annual_olr_area_sum = 0.0_f64;
+    for (t_sl, air_temp, sst, olr_f64, olr_f32) in months_data {
+        for (i, &olr) in olr_f64.iter().enumerate() {
             annual_olr_area_sum += olr * topo.areas_m2[i] / CLIMATE_MONTH_COUNT as f64;
         }
+        t_sl_by_month.push(t_sl);
+        air_temp_c_by_month.push(air_temp);
+        sst_c_by_month.push(sst);
+        olr_by_month.push(olr_f32);
     }
 
     Ok(EbmSolution {

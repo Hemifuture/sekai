@@ -897,6 +897,15 @@ pub(super) fn build_detail_mesh(
 /// river-dense hotspots spread instead of landing on one straggler.
 /// Results return in input order; per-reach path memo locks serialize
 /// same-reach materialization across workers and share it after.
+fn atlas_worker_sampler(
+    context: &AmplifiedDetailContext,
+) -> Option<civ_atlas_terrain::FineSurfaceSampler<'_>> {
+    match &context.evaluator {
+        DetailEvaluator::Atlas { document, .. } => Some(document.snapshot().fine_sampler()),
+        DetailEvaluator::Formation(_) => None,
+    }
+}
+
 fn build_batches_striped(
     context: &AmplifiedDetailContext,
     batches: &[DetailBatch],
@@ -906,7 +915,10 @@ fn build_batches_striped(
         use rayon::prelude::*;
         return batches
             .par_iter()
-            .map(|batch| build_batch(context, batch))
+            .map_init(
+                || atlas_worker_sampler(context),
+                |sampler, batch| build_batch(context, batch, sampler.as_mut()),
+            )
             .collect();
     }
     #[cfg(not(all(target_arch = "wasm32", target_feature = "atomics")))]
@@ -917,20 +929,22 @@ fn build_batches_striped(
             .min(batches.len())
             .min(12);
         if workers <= 1 {
+            let mut sampler = atlas_worker_sampler(context);
             return batches
                 .iter()
-                .map(|batch| build_batch(context, batch))
+                .map(|batch| build_batch(context, batch, sampler.as_mut()))
                 .collect();
         }
         let mut striped: Vec<Vec<Option<CachedBatch>>> = std::thread::scope(|scope| {
             let handles: Vec<_> = (0..workers)
                 .map(|worker| {
                     scope.spawn(move || {
+                        let mut sampler = atlas_worker_sampler(context);
                         batches
                             .iter()
                             .skip(worker)
                             .step_by(workers)
-                            .map(|batch| build_batch(context, batch))
+                            .map(|batch| build_batch(context, batch, sampler.as_mut()))
                             .collect()
                     })
                 })
@@ -950,7 +964,11 @@ fn build_batches_striped(
 
 /// Builds one batch: geometry by recursive midpoint subdivision, colors
 /// by the engine's leaf-value stream paired in the shared DFS order.
-fn build_batch(context: &AmplifiedDetailContext, batch: &DetailBatch) -> Option<CachedBatch> {
+fn build_batch<'a>(
+    context: &'a AmplifiedDetailContext,
+    batch: &DetailBatch,
+    atlas_sampler: Option<&mut civ_atlas_terrain::FineSurfaceSampler<'a>>,
+) -> Option<CachedBatch> {
     let cell = CellId::from_raw(batch.cell);
     let corners = descend_prefix(
         context.evaluator.sector_corners(cell, batch.sector),
@@ -978,19 +996,24 @@ fn build_batch(context: &AmplifiedDetailContext, batch: &DetailBatch) -> Option<
             &mut |reading| readings.push(reading.into()),
         ),
         DetailEvaluator::Atlas { document, .. } => {
-            let leaf_directions = triangles
-                .chunks_exact(TRIANGLE_CORNERS)
-                .map(|triangle| {
-                    let corners = [triangle[0], triangle[1], triangle[2]]
-                        .map(|index| vertices[index as usize].components());
-                    leaf_center(corners).components()
-                })
-                .collect::<Vec<_>>();
-            let samples = document
-                .snapshot()
-                .sample_surface_in_cell_batch(cell, &leaf_directions)
-                .ok()?;
-            readings.extend(samples.map(|sample| DerivedReading::from_atlas(cell, sample)));
+            let snapshot = document.snapshot();
+            let mut fallback_sampler;
+            let sampler = match atlas_sampler {
+                Some(sampler) => sampler,
+                None => {
+                    fallback_sampler = snapshot.fine_sampler();
+                    &mut fallback_sampler
+                }
+            };
+            for triangle in triangles.chunks_exact(TRIANGLE_CORNERS) {
+                let corners = [triangle[0], triangle[1], triangle[2]]
+                    .map(|index| vertices[index as usize].components());
+                let located = sampler
+                    .located_surface(leaf_center(corners).components())
+                    .ok()?;
+                let sample = snapshot.classify_located_in_cell(cell, &located);
+                readings.push(DerivedReading::from_atlas(cell, sample));
+            }
         }
     }
     if readings.len() * TRIANGLE_CORNERS != triangles.len() {
@@ -1858,7 +1881,7 @@ mod tests {
                     prefix: HierarchicalPath::new(&[]),
                     extra: s.support_depth() - 1,
                 };
-                let mesh = build_batch(&context, &batch).unwrap();
+                let mesh = build_batch(&context, &batch, None).unwrap();
                 for tri in mesh.indices.chunks_exact(3) {
                     let direction =
                         leaf_center([tri[0], tri[1], tri[2]].map(|v| mesh.directions[v as usize]));

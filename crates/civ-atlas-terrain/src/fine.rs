@@ -83,36 +83,62 @@ impl FineSource {
         cancel: &(dyn Fn() -> bool + Sync),
     ) -> Result<(Self, Vec<DenseRiver>), TerrainError> {
         check_cancel(cancel)?;
-        let cover = Coverage::new(&terrain.mesh, cancel)?;
+        let build_cover = || Coverage::new(&terrain.mesh, cancel);
+        let build_detail_and_valleys = || {
+            let detail = Detail::new(terrain.params.seed, terrain.mesh.spacing);
+            check_cancel(cancel)?;
+            let lines = river_geometry::river_geometry(
+                &terrain.initial_rivers,
+                terrain.river_threshold,
+                WIDTH as f64,
+            );
+            let valleys = Valleys::new(
+                &lines,
+                terrain.river_threshold,
+                1.,
+                [WIDTH as f64, HEIGHT as f64],
+            );
+            Ok::<_, TerrainError>((detail, valleys))
+        };
+        #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
+        let (cover, (detail, valleys)) = {
+            let (cover, dv) = rayon::join(build_cover, build_detail_and_valleys);
+            (cover?, dv?)
+        };
+        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+        let (cover, (detail, valleys)) = (build_cover()?, build_detail_and_valleys()?);
         let base = RasterBase::new(&terrain, &cover, cancel)?;
-        let detail = Detail::new(terrain.params.seed, terrain.mesh.spacing);
         check_cancel(cancel)?;
-        let lines = river_geometry::river_geometry(
-            &terrain.initial_rivers,
-            terrain.river_threshold,
-            WIDTH as f64,
-        );
-        let valleys = Valleys::new(
-            &lines,
-            terrain.river_threshold,
-            1.,
-            [WIDTH as f64, HEIGHT as f64],
-        );
-        let whole = shoreline::whole(
-            &SampleSource {
-                base: &base,
-                cover: &cover,
-                xyz: &terrain.mesh.xyz,
-                valleys: &valleys,
-                scale: 1.,
-                zoom: false,
-            },
-            &detail,
-            cancel,
-        )?;
-        let mut rivers = terrain.initial_rivers.clone();
-        rivers.extend(creeks::creeks(&terrain, cancel)?);
-        let lines = river_geometry::river_geometry(&rivers, terrain.river_threshold, WIDTH as f64);
+        let build_whole = || {
+            shoreline::whole(
+                &SampleSource {
+                    base: &base,
+                    cover: &cover,
+                    xyz: &terrain.mesh.xyz,
+                    valleys: &valleys,
+                    scale: 1.,
+                    zoom: false,
+                },
+                &detail,
+                cancel,
+            )
+        };
+        let build_all_lines = || {
+            let mut rivers = terrain.initial_rivers.clone();
+            rivers.extend(creeks::creeks(&terrain, cancel)?);
+            Ok::<_, TerrainError>(river_geometry::river_geometry(
+                &rivers,
+                terrain.river_threshold,
+                WIDTH as f64,
+            ))
+        };
+        #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
+        let (whole, lines) = {
+            let (whole, lines) = rayon::join(build_whole, build_all_lines);
+            (whole?, lines?)
+        };
+        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+        let (whole, lines) = (build_whole()?, build_all_lines()?);
         check_cancel(cancel)?;
         let mouths = estuary::mouths(&terrain, &lines, &whole, &base.elevation, cancel)?;
         Ok((
@@ -161,8 +187,62 @@ impl FineSurfaceSampler<'_> {
         }
         Ok(self
             .terrain
-            .restored_sample(xy, direction, raw.height)?
+            .restored_sample_cached(xy, direction, raw.height, &mut self.scratch.last_tri)?
             .bed_elevation_m)
+    }
+
+    /// Evaluates `direction` and returns its bed elevation and source chart,
+    /// reusing this sampler's gully and triangle-location cache.
+    pub fn located_surface(
+        &mut self,
+        direction: [f64; 3],
+    ) -> Result<LocatedSurfaceSample, TerrainError> {
+        self.terrain.sample(direction, &mut self.scratch)
+    }
+
+    /// Returns whether the canonical bed at `direction` is strictly below sea level (`< 0.0 m`).
+    ///
+    /// Exact equivalent of `self.bed_elevation_m(direction)? < 0.0`, skipping gully and neighbor
+    /// stencil work whenever the sign is strictly proven without estuary or lake residuals.
+    pub fn is_submerged(&mut self, direction: [f64; 3]) -> Result<bool, TerrainError> {
+        Ok(self.probe_submerged_with_bed(direction)?.0)
+    }
+
+    /// Probes whether the canonical bed at `direction` is strictly below sea level (`< 0.0 m`),
+    /// also returning `Some(exact_bed_m)` whenever the full bed height was computed anyway.
+    ///
+    /// Returns `(is_submerged, None)` when exact amplitude bounds proved the sign early without
+    /// evaluating every gully octave; callers that later need the exact elevation only resample
+    /// the subset where `None` was returned.
+    pub fn probe_submerged_with_bed(
+        &mut self,
+        direction: [f64; 3],
+    ) -> Result<(bool, Option<f64>), TerrainError> {
+        let xy = coordinates(direction)?;
+        let bin = crate::raster::bin_index(xy);
+        if !self.terrain.residual_bins[bin] && self.terrain.mouth_index.at(xy).is_empty() {
+            let scale = self.terrain.scale.pixels_per_unit() as f64;
+            let (wet, maybe_bed) = self.terrain.source.detail.probe_submerged(
+                &SampleSource {
+                    base: &self.terrain.source.base,
+                    cover: &self.terrain.source.cover,
+                    xyz: &self.terrain.source.terrain.mesh.xyz,
+                    valleys: &self.terrain.valleys,
+                    scale,
+                    zoom: true,
+                },
+                xy,
+                &mut self.scratch,
+            )?;
+            if let Some(bed) = maybe_bed {
+                if !bed.is_finite() {
+                    return Err(TerrainError::InvalidOutput { field: "fine bed" });
+                }
+            }
+            return Ok((wet, maybe_bed));
+        }
+        let bed = self.bed_elevation_m(direction)?;
+        Ok((bed < 0.0, Some(bed)))
     }
 }
 impl FineTerrain {
@@ -175,11 +255,12 @@ impl FineTerrain {
         direction: [f64; 3],
     ) -> Result<([usize; 3], [f64; 3]), TerrainError> {
         let xy = coordinates(direction)?;
-        let (triangle, weights) =
-            self.locate_source(xy, direction)
-                .ok_or(TerrainError::InvalidOutput {
-                    field: "source triangle coverage",
-                })?;
+        let mut last_tri = usize::MAX;
+        let (triangle, weights) = self
+            .locate_source_cached(xy, direction, &mut last_tri)
+            .ok_or(TerrainError::InvalidOutput {
+                field: "source triangle coverage",
+            })?;
         Ok((self.source.cover.triangles[triangle].nodes, weights))
     }
 
@@ -187,12 +268,18 @@ impl FineTerrain {
     pub fn coarse_terrain(&self) -> &Terrain {
         &self.source.terrain
     }
-    fn locate_source(&self, xy: [f64; 2], direction: [f64; 3]) -> Option<(usize, [f64; 3])> {
+    fn locate_source_cached(
+        &self,
+        xy: [f64; 2],
+        direction: [f64; 3],
+        last_tri: &mut usize,
+    ) -> Option<(usize, [f64; 3])> {
         let max = direction.iter().map(|v| v.abs()).fold(0.0, f64::max);
-        self.source.cover.locate_direction(
+        self.source.cover.locate_direction_cached(
             xy,
             direction.map(|v| v / max),
             &self.source.terrain.mesh.xyz,
+            last_tri,
         )
     }
     /// Build the original fine terrain at one fixed source scale.
@@ -341,20 +428,21 @@ impl FineTerrain {
     ) -> Result<LocatedSurfaceSample, TerrainError> {
         let xy = coordinates(direction)?;
         let raw = self.raw(xy, scratch)?;
-        self.restored_sample(xy, direction, raw.height)
+        self.restored_sample_cached(xy, direction, raw.height, &mut scratch.last_tri)
     }
-    fn restored_sample(
+    fn restored_sample_cached(
         &self,
         xy: [f64; 2],
         direction: [f64; 3],
         raw: f32,
+        last_tri: &mut usize,
     ) -> Result<LocatedSurfaceSample, TerrainError> {
         let mut bed = raw as f64;
-        let (t, w) = self
-            .locate_source(xy, direction)
-            .ok_or(TerrainError::InvalidOutput {
+        let (t, w) = self.locate_source_cached(xy, direction, last_tri).ok_or(
+            TerrainError::InvalidOutput {
                 field: "lake P1 coverage",
-            })?;
+            },
+        )?;
         let nodes = self.source.cover.triangles[t].nodes;
         if nodes.iter().any(|&i| self.residual[i] != 0.) {
             for j in 0..3 {
@@ -898,7 +986,12 @@ mod tests {
                             whole_intersections += 1;
                         }
                         let bed = fine
-                            .restored_sample(xy, direction, raw.height)
+                            .restored_sample_cached(
+                                xy,
+                                direction,
+                                raw.height,
+                                &mut scratch.last_tri,
+                            )
                             .expect("canonical bed")
                             .bed_elevation_m;
                         max_delta = max_delta.max((bed - raw.height as f64).abs());
@@ -998,5 +1091,62 @@ mod tests {
             .expect("sample")
             .bed_elevation_m
             .is_finite());
+    }
+
+    #[test]
+    fn surface_sampler_located_surface_matches_cold_query_bit_for_bit() {
+        let mut params = crate::TerrainParams {
+            seed: 42,
+            ..Default::default()
+        };
+        params.shape.cells = 12_000;
+        let terrain = Arc::new(crate::generate_terrain(&params, &|| false).expect("terrain"));
+        let fine = FineTerrain::new(Arc::clone(&terrain), FineScale::Four, &|| false)
+            .expect("fine terrain");
+        let mut sampler = fine.surface_sampler();
+        let mut probe_dirs: Vec<[f64; 3]> = vec![
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, -1.0],
+            [-1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+        ];
+        // Include lake sites (residual-active), face centroids, and boundary vertices.
+        for prior in fine.lake_priors() {
+            probe_dirs.push(prior.direction);
+        }
+        for tri in terrain.site_triangles().chunks_exact(3).step_by(29) {
+            let mut sum = [0.0; 3];
+            for &s in tri {
+                for axis in 0..3 {
+                    sum[axis] += f64::from(terrain.mesh.xyz[3 * s + axis]);
+                }
+            }
+            probe_dirs.push(sum);
+        }
+        for dir in probe_dirs {
+            let warm = sampler.located_surface(dir).expect("warm located");
+            let cold = fine.sample_located_surface(dir).expect("cold located");
+            assert_eq!(
+                warm.bed_elevation_m.to_bits(),
+                cold.bed_elevation_m.to_bits()
+            );
+            assert_eq!(warm.source_face, cold.source_face);
+            for k in 0..3 {
+                assert_eq!(warm.weights[k].to_bits(), cold.weights[k].to_bits());
+            }
+            let bed_only = sampler.bed_elevation_m(dir).expect("warm bed");
+            assert_eq!(bed_only.to_bits(), cold.bed_elevation_m.to_bits());
+            let (submerged, maybe_bed) = sampler
+                .probe_submerged_with_bed(dir)
+                .expect("warm probe submerged");
+            assert_eq!(submerged, cold.bed_elevation_m < 0.0);
+            if let Some(bed) = maybe_bed {
+                assert_eq!(bed.to_bits(), cold.bed_elevation_m.to_bits());
+            }
+            assert_eq!(
+                sampler.is_submerged(dir).expect("warm submerged"),
+                cold.bed_elevation_m < 0.0
+            );
+        }
     }
 }

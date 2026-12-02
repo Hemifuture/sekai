@@ -1,5 +1,13 @@
 # Sekai 项目进度
 
+## 2026-12-02 Atlas 线 A + 线 B 提速与海岸核查分级（地形模型 v9 / 当前态阶段 21）
+
+在不牺牲气候准确性的前提下完成纯工程/算法优化（线 A）与正交海岸核查分级（线 B）：
+- **细床、水体与 LOD（bit-exact）**：沟壑槽位延迟分配与 32 槽缓存、`tileable_fbm` 行并行、`FineSource::new` 子阶段并行、逐倍频精确残余上界符号早停（`probe_submerged_with_bed`）、Worker 级 `FineSurfaceSampler` 与双缓冲复用（同时覆盖 `integrate_cell` 与 `amplified_mesh`）、湖泊局部邻域索引并行，以及未分裂中点跳过全量沟壑采样与分水岭 `1× → 4× → 16×` 阶梯筛选；
+- **快速诊断气候与后处理**：下三角前缀正向 Gauss–Seidel、预计算 Galerkin 粗网格非对角、紧凑 `FalloutInflowGraph`、二层 V-cycle 粗网缺陷求解归口 SSOT（Trottenberg et al. 2001，并入 `v5` 模型指纹，外层仍强制校验真实相对残差 `≤ 1e-7`）、月转置并行及 `quality / runoff / vegetation` 三路并发；
+- **海岸核查分级与 UI 对齐**：新增 `AtlasCoastProfile`（Draft `12 / 12× / 1×`、Standard `6 / 4× / 4×`、High 全量 `4 / 1× / 16×`），左侧档位下拉与摘要同步展示各档核查倍率；`ATLAS_TERRAIN_MODEL_VERSION` 升至 9，`ATLAS_CURRENT_VERSION` 升至 21。
+- **同机 Release 实测**：Standard 36k 海湾 27276201 降至 `2.58–2.60 s`（183/183 海湾对全通、封闭洼地 `DryLand`）；Draft 36k Seed 42 降至 `2.34 s`（较基线 `4.82 s` 提速 2.06×）、Seed 1 降至 `2.22 s`；Draft 12k 降至 `1.07 s`（较基线 `2.77 s` 提速 2.60×）；3 种子气候质量普查全部 `23/23` 通过；High 档 `marine_boundary_clearance_probe` 1–256× 全零漏边。
+
 ## 2026-11-30 Atlas 快速诊断气候 R2.1 终审收口（阶段 15）
 
 响应 Opus 5.5 high 第三轮复审（`PASS WITH MINOR NOTES`）指出的唯一必须修复项 N1（Bolton LCL 基准重复计入地形冷却）与 N2（海洋蒸发能量上限不应乘 `moisture_scale` 且应与陆面同源使用地表净辐射），改以海平面等效气块 `T_sl` 计算海平面 LCL，抽离 SSOT `surface_net_radiation_w_m2` 供陆面 PET 与海洋蒸发上限共用，`ATLAS_CURRENT_VERSION` 升至 15，`diagnostic_seasonal_model_fingerprint` 升至 `v4`。3 种子（42 / 27276201 / 1）Release 复测全部收敛且保持 22–23/23 质量门通过（含种子 1 地形响应 `0.018` Pass、背风雨影 `0.056–0.133`、热带陆地降水 `1,911–2,272 mm/yr`、气候–径流账本差 `3e-11..1e-10`、诊断气候耗时约 `1.93 s`）。规格见 [快速诊断气候规格](superpowers/specs/2026-11-30-atlas-diagnostic-climate-design.md)。

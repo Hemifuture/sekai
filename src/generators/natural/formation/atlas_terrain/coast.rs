@@ -6,7 +6,7 @@ mod ports;
 mod refinement;
 mod support;
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 
 use civ_atlas_terrain::{FineSurfaceSampler, FineTerrain};
 #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
@@ -16,23 +16,23 @@ use rustc_hash::FxHashMap;
 use self::support::{Mesh, Passage, Support};
 use super::{check_cancelled, AtlasGenerationError};
 use crate::engine::BuildCancellation;
-use crate::world::natural::atlas_terrain::{
-    coast::CoastMap, AtlasSiteBody, ATLAS_COAST_CLEARANCE_SUBDIVISIONS,
-};
-use crate::world::spatial::{central_angle, UnitVector3};
+use crate::world::natural::atlas_terrain::{coast::CoastMap, AtlasCoastProfile, AtlasSiteBody};
+use crate::world::spatial::UnitVector3;
 
 /// Reconstruct the ocean footprints before any inventory or climate forcing is built.
 pub(super) fn build(
     fine: &FineTerrain,
     sites: &[Option<AtlasSiteBody>],
+    profile: AtlasCoastProfile,
     cancel: &BuildCancellation,
 ) -> Result<CoastMap, AtlasGenerationError> {
-    Ok(build_with_mesh(fine, sites, cancel)?.0)
+    Ok(build_with_mesh(fine, sites, profile, cancel)?.0)
 }
 
 fn build_with_mesh(
     fine: &FineTerrain,
     sites: &[Option<AtlasSiteBody>],
+    profile: AtlasCoastProfile,
     cancel: &BuildCancellation,
 ) -> Result<(CoastMap, Mesh), AtlasGenerationError> {
     let timer = crate::engine::StageTimer::now();
@@ -59,11 +59,14 @@ fn build_with_mesh(
             pending.push(face as u32);
         }
     }
-    refinement::adapt(fine, &mut mesh, &mut bed, pending, cancel)?;
+    refinement::adapt(fine, &mut mesh, &mut bed, pending, profile, cancel)?;
     log::debug!(
         "Atlas coastal footprint_ms={footprint_ms} local_refinement_ms={}",
         timer.elapsed().as_millis() - footprint_ms
     );
+    let leaf_step =
+        fine.canonical_angular_step_radians() * f64::from(profile.min_leaf_native_multiple.max(1));
+    let cos_leaf_sq = leaf_step.cos().powi(2);
     let mut readings = PassageReadings::default();
     loop {
         let pass_timer = crate::engine::StageTimer::now();
@@ -74,7 +77,8 @@ fn build_with_mesh(
             support: &support,
             bed: &bed,
         };
-        let (finished, mut split) = resolve((fine, sites), &field, map, &mut readings, cancel)?;
+        let (finished, mut split) =
+            resolve((fine, sites), &field, map, profile, &mut readings, cancel)?;
         log::debug!(
             "Atlas coastal pass assemble_ms={assemble_ms} resolve_ms={}",
             pass_timer.elapsed().as_millis() - assemble_ms
@@ -107,28 +111,36 @@ fn build_with_mesh(
             inland.len()
         );
         // Split just the affected leaves. Already sampled vertices and all other patches survive.
-        // A previously measured disconnection merits explicit native-scale support in this leaf.
+        // A previously measured disconnection merits explicit support at the tier's leaf spacing.
         while let Some(node) = split.pop() {
             check_cancelled(cancel)?;
-            if leaf_diameter(&mesh, node) > fine.canonical_angular_step_radians() {
+            if leaf_diameter_exceeds(&mesh, node, cos_leaf_sq) {
                 split.extend(mesh.split(node)?);
             }
         }
         bed.extend(vertex_beds(fine, &mesh.directions[bed.len()..], cancel)?);
         if !inland.is_empty() {
-            refinement::adapt(fine, &mut mesh, &mut bed, inland, cancel)?;
+            refinement::adapt(fine, &mut mesh, &mut bed, inland, profile, cancel)?;
         }
     }
 }
 
-fn leaf_diameter(mesh: &Mesh, node: u32) -> f64 {
-    let [a, b, c] = mesh.node_vertices(node).map(|id| {
-        let [x, y, z] = mesh.directions[id as usize];
-        UnitVector3::new(x, y, z).expect("validated coastal mesh direction")
-    });
-    central_angle(a, b)
-        .max(central_angle(b, c))
-        .max(central_angle(c, a))
+/// Returns whether the maximum central angle between any two corners of `node` strictly
+/// exceeds `theta` (given `cos_theta_sq = cos(theta)^2` for `0 <= theta < pi / 2`),
+/// avoiding `sqrt` and inverse trigonometric calls on raw unnormalized directions.
+#[inline]
+fn leaf_diameter_exceeds(mesh: &Mesh, node: u32, cos_theta_sq: f64) -> bool {
+    let [a, b, c] = mesh
+        .node_vertices(node)
+        .map(|id| mesh.directions[id as usize]);
+    let na = a[0] * a[0] + a[1] * a[1] + a[2] * a[2];
+    let nb = b[0] * b[0] + b[1] * b[1] + b[2] * b[2];
+    let nc = c[0] * c[0] + c[1] * c[1] + c[2] * c[2];
+    let exceeds = |u: [f64; 3], v: [f64; 3], nu: f64, nv: f64| {
+        let dot = u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
+        dot <= 0.0 || dot * dot < cos_theta_sq * nu * nv
+    };
+    exceeds(a, b, na, nb) || exceeds(b, c, nb, nc) || exceeds(c, a, nc, na)
 }
 
 /// The coarse flood only selects where to refine. A real water path may traverse
@@ -188,6 +200,8 @@ struct PassageReadings {
     divides: FxHashMap<u64, Vec<[f64; 3]>>,
     native_windows: FxHashMap<u64, Vec<[f64; 3]>>,
     inland_floors: Vec<Option<bool>>,
+    /// Leaf nodes already proven internally connected for a given `(openings, wet_vertices)` hash.
+    verified_ports: FxHashMap<u32, u64>,
 }
 
 impl PassageReadings {
@@ -206,8 +220,10 @@ impl PassageReadings {
             }
         }
         for points in result.values_mut() {
-            points.sort_unstable_by_key(|p| p.map(f64::to_bits));
-            points.dedup();
+            if points.len() > 1 {
+                points.sort_unstable_by_key(|p| p.map(f64::to_bits));
+                points.dedup();
+            }
         }
         result
     }
@@ -221,6 +237,7 @@ fn resolve(
     (fine, sites): (&FineTerrain, &[Option<AtlasSiteBody>]),
     field: &WorkingBed<'_>,
     mut map: CoastMap,
+    profile: AtlasCoastProfile,
     readings: &mut PassageReadings,
     cancel: &BuildCancellation,
 ) -> Result<(CoastMap, Vec<u32>), AtlasGenerationError> {
@@ -233,7 +250,7 @@ fn resolve(
     let mut ocean = Inundation::new(map.cell_count());
     let mut floor = vec![false; map.cell_count()];
     let inherited = readings.inherited(field.mesh);
-    let mut openings = BTreeMap::<usize, Vec<[f64; 3]>>::new();
+    let mut openings = FxHashMap::<usize, Vec<[f64; 3]>>::default();
     let mut clearance = vec![None; support.passages.len()];
     let mut edge_known = vec![EDGE_UNKNOWN; support.passages.len()];
     let has_readings =
@@ -406,7 +423,13 @@ fn resolve(
             }
             let vertices = support::edge_key(support.passages[index].vertices).map(|v| v as usize);
             let arc = BedArc::new(vertices.map(|v| support.directions[v]));
-            arc.divide_openings(sampler, vertices.map(|v| bed[v]), native_step, cancel)
+            arc.divide_openings(
+                sampler,
+                vertices.map(|v| bed[v]),
+                native_step,
+                profile.clearance_subdivisions,
+                cancel,
+            )
         };
         #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
         let wet: Result<Vec<_>, _> = boundary
@@ -515,7 +538,7 @@ fn resolve(
         if !wet {
             continue;
         }
-        if let std::collections::btree_map::Entry::Vacant(entry) = openings.entry(i) {
+        if let std::collections::hash_map::Entry::Vacant(entry) = openings.entry(i) {
             if let Some(points) = readings.native_windows.get(&key) {
                 entry.insert(points.clone());
             } else {
@@ -560,7 +583,14 @@ fn resolve(
         }
     }
     let windows_ms = survey_timer.elapsed().as_millis();
-    let split = surveyed.disconnected_faces(fine, &map, &openings, cancel)?;
+    let split = surveyed.disconnected_faces(
+        fine,
+        &map,
+        &openings,
+        profile,
+        &mut readings.verified_ports,
+        cancel,
+    )?;
     log::debug!(
         "Atlas coast survey windows_ms={windows_ms} ports_ms={}",
         survey_timer.elapsed().as_millis() - windows_ms
@@ -579,10 +609,12 @@ impl MarineSurvey<'_> {
         &self,
         fine: &FineTerrain,
         map: &CoastMap,
-        openings: &BTreeMap<usize, Vec<[f64; 3]>>,
+        openings: &FxHashMap<usize, Vec<[f64; 3]>>,
+        profile: AtlasCoastProfile,
+        verified_ports: &mut FxHashMap<u32, u64>,
         cancel: &BuildCancellation,
     ) -> Result<Vec<u32>, AtlasGenerationError> {
-        let mut cells = BTreeMap::<usize, Vec<[f64; 3]>>::new();
+        let mut cells = FxHashMap::<usize, Vec<[f64; 3]>>::default();
         for (&i, points) in openings {
             for cell in self.field.support.passages[i].cells.map(|v| v as usize) {
                 if map.cell_is_marine(cell) {
@@ -590,12 +622,16 @@ impl MarineSurvey<'_> {
                 }
             }
         }
-        let step = fine.canonical_angular_step_radians();
+        let native_step = fine.canonical_angular_step_radians();
+        let leaf_step = native_step * f64::from(profile.min_leaf_native_multiple.max(1));
+        let cos_leaf_sq = leaf_step.cos().powi(2);
+        let probe_spacing = (leaf_step / 2.0).max(native_step);
+        let verified_ref: &FxHashMap<u32, u64> = verified_ports;
         let check_cell = |sampler: &mut FineSurfaceSampler<'_>,
                           (cell, mut points): (usize, Vec<[f64; 3]>)| {
             check_cancelled(cancel)?;
             let node = self.field.support.leaf_nodes[cell];
-            if leaf_diameter(self.field.mesh, node) <= step {
+            if !leaf_diameter_exceeds(self.field.mesh, node, cos_leaf_sq) {
                 return Ok(None);
             }
             let mut vertices = Vec::new();
@@ -611,6 +647,18 @@ impl MarineSurvey<'_> {
             vertices.sort_unstable();
             vertices.dedup();
             points.extend(vertices.into_iter().map(|v| self.field.mesh.directions[v]));
+            points.sort_unstable_by_key(|p| p.map(f64::to_bits));
+            points.dedup();
+            let mut sig = (points.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            for p in &points {
+                for c in p {
+                    sig = sig.rotate_left(13) ^ c.to_bits();
+                    sig = sig.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                }
+            }
+            if verified_ref.get(&node) == Some(&sig) {
+                return Ok(None);
+            }
             // The prospective midpoints and centroid count even when a leaf stayed coarse:
             // two independently reached neighbours need never have tested their common edge.
             let [a, b, c] = self.field.mesh.node_vertices(node);
@@ -622,11 +670,12 @@ impl MarineSurvey<'_> {
             ];
             for p in stencil {
                 check_cancelled(cancel)?;
-                if sampler.bed_elevation_m(p)? < 0.0 {
+                if sampler.is_submerged(p)? {
                     points.push(p);
                 }
             }
-            Ok((!ports::connected_with_sampler(sampler, &points, step, cancel)?).then_some(node))
+            let connected = ports::connected_with_sampler(sampler, &points, probe_spacing, cancel)?;
+            Ok(Some((node, sig, connected)))
         };
         #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
         let results: Result<Vec<_>, AtlasGenerationError> = cells
@@ -641,7 +690,16 @@ impl MarineSurvey<'_> {
                 .map(|entry| check_cell(&mut sampler, entry))
                 .collect()
         };
-        Ok(results?.into_iter().flatten().collect())
+        let mut split = Vec::new();
+        for (node, sig, connected) in results?.into_iter().flatten() {
+            if connected {
+                verified_ports.insert(node, sig);
+            } else {
+                split.push(node);
+            }
+        }
+        split.sort_unstable();
+        Ok(split)
     }
 }
 
@@ -704,18 +762,24 @@ fn mark_inland_floors(
             pending.push((cell, node, false));
         }
     }
-    let sample_batch = |batch: &mut [(usize, u32, bool)]| {
-        let mut sampler = fine.surface_sampler();
+    let sample_batch = |sampler: &mut FineSurfaceSampler<'_>, batch: &mut [(usize, u32, bool)]| {
         for (_, node, wet) in batch {
             check_cancelled(cancel)?;
-            *wet = sampler.bed_elevation_m(field.mesh.node_center(*node))? < 0.0;
+            *wet = sampler.is_submerged(field.mesh.node_center(*node))?;
         }
         Ok::<(), AtlasGenerationError>(())
     };
     #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
-    pending.par_chunks_mut(BATCH).try_for_each(sample_batch)?;
+    pending
+        .par_chunks_mut(BATCH)
+        .try_for_each_init(|| fine.surface_sampler(), sample_batch)?;
     #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
-    pending.chunks_mut(BATCH).try_for_each(sample_batch)?;
+    {
+        let mut sampler = fine.surface_sampler();
+        pending
+            .chunks_mut(BATCH)
+            .try_for_each(|batch| sample_batch(&mut sampler, batch))?;
+    }
     for (cell, node, wet) in pending {
         floor[cell] = wet;
         readings[node as usize] = Some(wet);
@@ -905,7 +969,7 @@ impl BedArc {
         for station in 1..intervals {
             check_cancelled(cancel)?;
             let direction = self.direction(station as f64 / intervals as f64);
-            if sampler.bed_elevation_m(direction)? < 0.0 {
+            if sampler.is_submerged(direction)? {
                 return Ok(true);
             }
         }
@@ -956,14 +1020,19 @@ impl BedArc {
         sampler: &mut FineSurfaceSampler<'_>,
         end_beds: [f64; 2],
         native_step: f64,
+        clearance_subdivisions: u16,
         cancel: &BuildCancellation,
     ) -> Result<Vec<[f64; 3]>, AtlasGenerationError> {
         if self.is_degenerate() {
             return Ok(Vec::new());
         }
-        let factor = usize::from(ATLAS_COAST_CLEARANCE_SUBDIVISIONS);
+        let factor = usize::from(clearance_subdivisions.max(1));
         let n_coarse = self.intervals(native_step);
-        let n = self.intervals(native_step / factor as f64);
+        let n = if factor == 1 {
+            n_coarse
+        } else {
+            self.intervals(native_step / factor as f64)
+        };
         let stride = (n / n_coarse).max(1);
         let mut sample = |station: usize, denominator: usize| {
             check_cancelled(cancel)?;
@@ -971,12 +1040,12 @@ impl BedArc {
             Ok::<_, AtlasGenerationError>(sampler.bed_elevation_m(direction)?)
         };
 
-        // Stage 1: on longer divides (`n_coarse >= 4`), sample at the native raster step first
-        // (every `stride` stations of `0..=n`). Only high inland ridges far above sea level
-        // relative to their measured slope skip the 16x sub-pixel scan; all shorter coastal
-        // edges and near-shore/steep divides reuse these exact stations without re-sampling.
+        // Stage 1: sample at the native raster step first (`n_coarse >= 2`, every `stride`
+        // stations of `0..=n`). High inland ridges far above sea level relative to their
+        // measured slope skip sub-pixel scanning; all near-shore/steep divides reuse these
+        // exact stations without re-sampling.
         let mut coarse_samples = Vec::new();
-        if n_coarse >= 4 {
+        if n_coarse >= 2 && stride > 1 {
             coarse_samples.reserve(n_coarse - 1);
             let mut min_coarse = end_beds[0].min(end_beds[1]);
             let mut max_coarse_jump = 0.0_f64;
@@ -994,9 +1063,43 @@ impl BedArc {
             }
         }
 
+        // Stage 2: when `n >= 16` and `stride >= 4`, check the 4x intermediate grid before
+        // paying for all 16x sub-pixel stations, reusing Stage 1 stations verbatim.
+        let mid_stride = if n >= 16 && stride >= 4 {
+            (stride / 4).max(1)
+        } else {
+            1
+        };
+        let mut mid_samples = Vec::new();
+        if mid_stride > 1 {
+            let n_mid = n / mid_stride;
+            let mid_per_coarse = stride / mid_stride;
+            mid_samples.reserve(n_mid - 1);
+            let mut min_mid = end_beds[0].min(end_beds[1]);
+            let mut max_mid_jump = 0.0_f64;
+            let mut prev_h = end_beds[0];
+            for m in 1..n_mid {
+                let h = if !coarse_samples.is_empty() && m % mid_per_coarse == 0 {
+                    coarse_samples[m / mid_per_coarse - 1]
+                } else {
+                    sample(m * mid_stride, n)?
+                };
+                min_mid = min_mid.min(h);
+                max_mid_jump = max_mid_jump.max((h - prev_h).abs());
+                prev_h = h;
+                mid_samples.push(h);
+            }
+            max_mid_jump = max_mid_jump.max((end_beds[1] - prev_h).abs());
+            if min_mid > 80.0 && min_mid > 6.0 * max_mid_jump {
+                return Ok(Vec::new());
+            }
+        }
+
         let mut samples = Vec::with_capacity(n.saturating_sub(1));
         for station in 1..n {
-            if !coarse_samples.is_empty() && stride > 1 && station % stride == 0 {
+            if !mid_samples.is_empty() && station % mid_stride == 0 {
+                samples.push(mid_samples[station / mid_stride - 1]);
+            } else if !coarse_samples.is_empty() && stride > 1 && station % stride == 0 {
                 samples.push(coarse_samples[station / stride - 1]);
             } else {
                 samples.push(sample(station, n)?);
@@ -1019,22 +1122,24 @@ impl BedArc {
             let right = height((i + 1).min(n));
             z <= left && z <= right && (z < left || z < right)
         };
-        // With an arcwise slope L, the two endpoint cones can reach zero only if
-        // their heights sum to at most L times the interval width. The measured
-        // steepest secant is an extra sampling indicator, not a global derivative bound.
-        let largest_step = (0..n)
-            .map(|i| (height(i + 1) - height(i)).abs())
-            .fold(0.0, f64::max);
-        let low_ceiling = (4.0 * largest_step).max(10.0);
         let mut extra = Vec::new();
-        for i in 0..n {
-            let hi = height(i);
-            let hj = height(i + 1);
-            if (hi >= 0.0 && hi <= low_ceiling && is_low(i))
-                || (hj >= 0.0 && hj <= low_ceiling && is_low(i + 1))
-                || (hi >= 0.0 && hj >= 0.0 && hi + hj <= largest_step)
-            {
-                extra.extend((1..factor).map(|j| i * factor + j));
+        if factor > 1 {
+            // With an arcwise slope L, the two endpoint cones can reach zero only if
+            // their heights sum to at most L times the interval width. The measured
+            // steepest secant is an extra sampling indicator, not a global derivative bound.
+            let largest_step = (0..n)
+                .map(|i| (height(i + 1) - height(i)).abs())
+                .fold(0.0, f64::max);
+            let low_ceiling = (4.0 * largest_step).max(10.0);
+            for i in 0..n {
+                let hi = height(i);
+                let hj = height(i + 1);
+                if (hi >= 0.0 && hi <= low_ceiling && is_low(i))
+                    || (hj >= 0.0 && hj <= low_ceiling && is_low(i + 1))
+                    || (hi >= 0.0 && hj >= 0.0 && hi + hj <= largest_step)
+                {
+                    extra.extend((1..factor).map(|j| i * factor + j));
+                }
             }
         }
         let total = n * factor;
@@ -1071,7 +1176,10 @@ mod tests {
         };
         let (fine, _) = super::super::prepare_source(&params, ATLAS_FINE_SCALE, &cancel).unwrap();
         let (sites, _) = super::super::geometry::site_water(fine.coarse_terrain());
-        let (map, mesh) = build_with_mesh(&fine, &sites, &cancel).unwrap();
+        let high_profile = crate::world::natural::atlas_terrain::atlas_coast_profile(
+            crate::world::natural::NaturalQualityProfile::High,
+        );
+        let (map, mesh) = build_with_mesh(&fine, &sites, high_profile, &cancel).unwrap();
         let (_, support) = mesh.assemble(&cancel).unwrap();
         let cuts: Vec<_> = support
             .passages

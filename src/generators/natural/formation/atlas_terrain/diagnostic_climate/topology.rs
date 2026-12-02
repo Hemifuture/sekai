@@ -4,6 +4,7 @@
 use super::super::{check_cancelled, AtlasGenerationError};
 use crate::engine::BuildCancellation;
 use crate::world::natural::{
+    DIAGNOSTIC_COARSE_V_CYCLE_MAX_ITERATIONS, DIAGNOSTIC_COARSE_V_CYCLE_RELATIVE_TOLERANCE,
     DIAGNOSTIC_LINEAR_MAX_ITERATIONS, DIAGNOSTIC_LINEAR_RELATIVE_TOLERANCE,
 };
 use crate::world::spatial::{canonical_east_north_basis, cross, dot, SphericalSurfaceSnapshot};
@@ -125,6 +126,8 @@ pub(super) struct CoarseGraph {
     pub(super) cell_to_coarse: Vec<u32>,
     pub(super) coarse_offsets: Vec<usize>,
     pub(super) coarse_neighbors: Vec<u32>,
+    /// Exclusive end index of the strictly lower-triangular prefix (`cj < ci`) per coarse row.
+    coarse_lower_end: Vec<usize>,
     /// Direct map from fine CSR edge index `k` to `coarse_mat.off` index (or `COARSE_SLOT_DIAG`/`COARSE_SLOT_INACTIVE`).
     fine_edge_to_coarse: Vec<u32>,
 }
@@ -142,8 +145,10 @@ pub(super) struct RealBicgstabScratch {
     y: Vec<f64>,
     z: Vec<f64>,
     coarse_diag: Vec<f64>,
+    coarse_off_diag: Vec<f64>,
     coarse_inv_diag: Vec<f64>,
     coarse_off: Vec<f64>,
+    coarse_off_cached: bool,
     rc: Vec<f64>,
     c_x: Vec<f64>,
     c_r: Vec<f64>,
@@ -171,8 +176,10 @@ impl RealBicgstabScratch {
             y: vec![0.0; n],
             z: vec![0.0; n],
             coarse_diag: vec![0.0; nc],
+            coarse_off_diag: vec![0.0; nc],
             coarse_inv_diag: vec![0.0; nc],
             coarse_off: vec![0.0; coarse.coarse_neighbors.len()],
+            coarse_off_cached: false,
             rc: vec![0.0; nc],
             c_x: vec![0.0; nc],
             c_r: vec![0.0; nc],
@@ -229,6 +236,11 @@ pub(super) struct VoronoiTopology {
     pub(super) neighbors: Vec<(u32, u32, f32)>,
     /// Compact neighbor cell IDs parallel to `neighbors` for dense SpMV / V-cycle cache locality.
     neighbor_cells: Vec<u32>,
+    /// Exclusive end index of the strictly lower-triangular prefix (`j < i`) within
+    /// `offsets[i]..offsets[i + 1]`. When `neighbors` is already partitioned as `[j < i | j > i]`
+    /// (true for canonically sorted Voronoi edges), zero-initialized forward Gauss–Seidel skips
+    /// the upper suffix bit-identically without reordering any row.
+    lower_end: Vec<usize>,
     pub(super) areas_m2: Vec<f64>,
     pub(super) total_area_m2: f64,
     pub(super) radius_m: f64,
@@ -337,10 +349,26 @@ impl VoronoiTopology {
 
         let global_coarse = build_coarse_graph(&offsets, &neighbors, n, None);
         let neighbor_cells: Vec<u32> = neighbors.iter().map(|&(j, _, _)| j).collect();
+        let mut lower_end = Vec::with_capacity(n);
+        for i in 0..n {
+            let start = offsets[i];
+            let end = offsets[i + 1];
+            let i_u32 = i as u32;
+            let mut split = start;
+            while split < end && neighbor_cells[split] < i_u32 {
+                split += 1;
+            }
+            if neighbor_cells[split..end].iter().all(|&j| j >= i_u32) {
+                lower_end.push(split);
+            } else {
+                lower_end.push(end);
+            }
+        }
         let mut topo = Self {
             offsets,
             neighbors,
             neighbor_cells,
+            lower_end,
             areas_m2,
             total_area_m2,
             radius_m,
@@ -473,6 +501,38 @@ impl VoronoiTopology {
         Ok((x, stats))
     }
 
+    /// Precomputes the Galerkin coarse off-diagonal and intra-aggregate off-diagonal sum
+    /// when `fine_off` is invariant across repeated solves (e.g. Newton/Picard passes).
+    pub(super) fn precompute_coarse_real_off(
+        &self,
+        fine_off: &[f64],
+        coarse: &CoarseGraph,
+        scratch: &mut RealBicgstabScratch,
+    ) {
+        scratch.coarse_off_diag.fill(0.0);
+        scratch.coarse_off.fill(0.0);
+        let fine_to_coarse = &coarse.fine_edge_to_coarse;
+        for i in 0..self.areas_m2.len() {
+            let ci = coarse.cell_to_coarse[i];
+            if ci == u32::MAX {
+                continue;
+            }
+            let ci_u = ci as usize;
+            for k in self.offsets[i]..self.offsets[i + 1] {
+                let slot = fine_to_coarse[k];
+                if slot == COARSE_SLOT_INACTIVE {
+                    continue;
+                }
+                if slot == COARSE_SLOT_DIAG {
+                    scratch.coarse_off_diag[ci_u] += fine_off[k];
+                } else {
+                    scratch.coarse_off[slot as usize] += fine_off[k];
+                }
+            }
+        }
+        scratch.coarse_off_cached = true;
+    }
+
     /// In-place BiCGSTAB reusing caller-owned matrix slices and Krylov/V-cycle scratch buffers.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn solve_real_bicgstab_in_place(
@@ -510,13 +570,25 @@ impl VoronoiTopology {
             });
         }
 
-        self.assemble_coarse_real(
-            diag,
-            off,
-            coarse,
-            &mut scratch.coarse_diag,
-            &mut scratch.coarse_off,
-        );
+        if scratch.coarse_off_cached {
+            scratch
+                .coarse_diag
+                .copy_from_slice(&scratch.coarse_off_diag);
+            for (i, &d) in diag.iter().enumerate() {
+                let ci = coarse.cell_to_coarse[i];
+                if ci != u32::MAX {
+                    scratch.coarse_diag[ci as usize] += d;
+                }
+            }
+        } else {
+            self.assemble_coarse_real(
+                diag,
+                off,
+                coarse,
+                &mut scratch.coarse_diag,
+                &mut scratch.coarse_off,
+            );
+        }
         for (slot, &d) in scratch.inv_diag.iter_mut().zip(diag.iter()) {
             *slot = if d != 0.0 { 1.0 / d } else { 0.0 };
         }
@@ -840,14 +912,15 @@ impl VoronoiTopology {
         let n = diag.len();
         let nb = &self.neighbor_cells;
         out.fill(0.0);
-        // Forward Gauss–Seidel pre-smooth.
+        // Forward Gauss–Seidel pre-smooth starting from `out = 0`: every `j >= i` is
+        // identically zero, so iterating only the lower-triangular prefix is bit-exact.
         for i in 0..n {
             let inv_d = scratch.inv_diag[i];
             if inv_d == 0.0 {
                 continue;
             }
             let mut sum = rhs[i];
-            for k in self.offsets[i]..self.offsets[i + 1] {
+            for k in self.offsets[i]..self.lower_end[i] {
                 sum -= off[k] * out[nb[k] as usize];
             }
             out[i] = sum * inv_d;
@@ -921,7 +994,7 @@ impl VoronoiTopology {
                 continue;
             }
             let mut sum = rhs[i];
-            for k in self.offsets[i]..self.offsets[i + 1] {
+            for k in self.offsets[i]..self.lower_end[i] {
                 sum = sum.sub(out[nb[k] as usize].scale(mat.off[k]));
             }
             out[i] = sum.mul(inv_d);
@@ -1006,7 +1079,7 @@ fn solve_coarse_real_in_place(
                 continue;
             }
             let mut sum = rhs_vec[i];
-            for k in coarse.coarse_offsets[i]..coarse.coarse_offsets[i + 1] {
+            for k in coarse.coarse_offsets[i]..coarse.coarse_lower_end[i] {
                 sum -= off[k] * out[coarse.coarse_neighbors[k] as usize];
             }
             out[i] = sum * inv_d;
@@ -1030,7 +1103,7 @@ fn solve_coarse_real_in_place(
     let mut rho_prev = 1.0_f64;
     let mut alpha = 1.0_f64;
     let mut omega = 1.0_f64;
-    for iter in 1..=24 {
+    for iter in 1..=DIAGNOSTIC_COARSE_V_CYCLE_MAX_ITERATIONS {
         let rho = dot_real(r_hat, r);
         if rho.abs() <= 1.0e-300 {
             break;
@@ -1053,7 +1126,7 @@ fn solve_coarse_real_in_place(
         for i in 0..nc {
             s[i] = r[i] - alpha * v[i];
         }
-        if l2_norm_real(s) <= 1.0e-2 * b_norm {
+        if l2_norm_real(s) <= DIAGNOSTIC_COARSE_V_CYCLE_RELATIVE_TOLERANCE * b_norm {
             for i in 0..nc {
                 x[i] += alpha * y[i];
             }
@@ -1073,7 +1146,9 @@ fn solve_coarse_real_in_place(
             x[i] += alpha * y[i] + omega * z[i];
             r[i] = s[i] - omega * t[i];
         }
-        if l2_norm_real(r) <= 1.0e-2 * b_norm || omega.abs() <= 1.0e-300 {
+        if l2_norm_real(r) <= DIAGNOSTIC_COARSE_V_CYCLE_RELATIVE_TOLERANCE * b_norm
+            || omega.abs() <= 1.0e-300
+        {
             break;
         }
         rho_prev = rho;
@@ -1108,7 +1183,7 @@ fn solve_coarse_complex_in_place(
                 continue;
             }
             let mut sum = rhs_vec[i];
-            for k in coarse.coarse_offsets[i]..coarse.coarse_offsets[i + 1] {
+            for k in coarse.coarse_offsets[i]..coarse.coarse_lower_end[i] {
                 sum = sum.sub(out[coarse.coarse_neighbors[k] as usize].scale(mat.off[k]));
             }
             out[i] = sum.mul(inv_d);
@@ -1132,7 +1207,7 @@ fn solve_coarse_complex_in_place(
     let mut rho_prev = C64::ONE;
     let mut alpha = C64::ONE;
     let mut omega = C64::ONE;
-    for iter in 1..=24 {
+    for iter in 1..=DIAGNOSTIC_COARSE_V_CYCLE_MAX_ITERATIONS {
         let rho = dot_hermitian(&sc.r_hat, &sc.r);
         if rho.norm_sq() <= 1.0e-300 {
             break;
@@ -1155,7 +1230,7 @@ fn solve_coarse_complex_in_place(
         for i in 0..nc {
             sc.s[i] = sc.r[i].sub(alpha.mul(sc.v[i]));
         }
-        if l2_norm_complex(&sc.s) <= 1.0e-2 * b_norm {
+        if l2_norm_complex(&sc.s) <= DIAGNOSTIC_COARSE_V_CYCLE_RELATIVE_TOLERANCE * b_norm {
             for i in 0..nc {
                 sc.x[i] = sc.x[i].add(alpha.mul(sc.y[i]));
             }
@@ -1175,7 +1250,9 @@ fn solve_coarse_complex_in_place(
             sc.x[i] = sc.x[i].add(alpha.mul(sc.y[i])).add(omega.mul(sc.z[i]));
             sc.r[i] = sc.s[i].sub(omega.mul(sc.t[i]));
         }
-        if l2_norm_complex(&sc.r) <= 1.0e-2 * b_norm || omega.norm_sq() <= 1.0e-300 {
+        if l2_norm_complex(&sc.r) <= DIAGNOSTIC_COARSE_V_CYCLE_RELATIVE_TOLERANCE * b_norm
+            || omega.norm_sq() <= 1.0e-300
+        {
             break;
         }
         rho_prev = rho;
@@ -1233,11 +1310,15 @@ fn build_coarse_graph(
         }
     }
     let mut coarse_offsets = Vec::with_capacity(nc + 1);
+    let mut coarse_lower_end = Vec::with_capacity(nc);
     let mut coarse_neighbors = Vec::new();
-    for row in &mut adj {
+    for (ci, row) in adj.iter_mut().enumerate() {
         row.sort_unstable();
         row.dedup();
-        coarse_offsets.push(coarse_neighbors.len());
+        let row_start = coarse_neighbors.len();
+        coarse_offsets.push(row_start);
+        let lower_count = row.partition_point(|&cj| (cj as usize) < ci);
+        coarse_lower_end.push(row_start + lower_count);
         coarse_neighbors.extend_from_slice(row);
     }
     coarse_offsets.push(coarse_neighbors.len());
@@ -1267,6 +1348,7 @@ fn build_coarse_graph(
         cell_to_coarse,
         coarse_offsets,
         coarse_neighbors,
+        coarse_lower_end,
         fine_edge_to_coarse,
     }
 }

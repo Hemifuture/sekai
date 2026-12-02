@@ -29,9 +29,9 @@ use crate::world::natural::{
     ClimateLayerRole, ClimateModelProfile, ClimateQuantizationId, ClimateRemapReport,
     ClimateSolveReport, ClimateSpec, GlobalCirculationFields, GlobalCirculationSnapshot,
     LandOceanKind, MonthlyScalarField, MonthlyVector3Field, NaturalQualityProfile,
-    NaturalQualityReport, ProductionIntegratorId, CLIMATE_MONTH_COUNT,
-    GLOBAL_CIRCULATION_BUDGET_RELATIVE_ERROR_MAX, GLOBAL_CIRCULATION_ENERGY_RELATIVE_ERROR_MAX,
-    GLOBAL_CIRCULATION_SCHEMA_V3, P4_HIGHLAND_ALBEDO_RAMP_ONSET_M, P4_HIGHLAND_ALBEDO_RAMP_SPAN_M,
+    ProductionIntegratorId, CLIMATE_MONTH_COUNT, GLOBAL_CIRCULATION_BUDGET_RELATIVE_ERROR_MAX,
+    GLOBAL_CIRCULATION_ENERGY_RELATIVE_ERROR_MAX, GLOBAL_CIRCULATION_SCHEMA_V3,
+    P4_HIGHLAND_ALBEDO_RAMP_ONSET_M, P4_HIGHLAND_ALBEDO_RAMP_SPAN_M,
     P4_HIGHLAND_SURFACE_ALBEDO_INCREMENT, P4_OPEN_OCEAN_SURFACE_ALBEDO,
     P4_SNOW_FREE_LAND_SURFACE_ALBEDO_INCREMENT,
 };
@@ -39,7 +39,9 @@ use crate::world::spatial::{SphericalSurfaceSnapshot, SurfaceRef};
 
 const MONTH_PHASE_OFFSET: f64 = 0.5;
 
-/// Solves `ClimateModelProfile::DiagnosticSeasonalV1` directly on the Atlas source surface.
+/// Solves `ClimateModelProfile::DiagnosticSeasonalV1` directly on the Atlas source surface,
+/// including its full quality report (used by unit/census tests).
+#[cfg(test)]
 pub(super) fn solve(
     surface: &SphericalSurfaceSnapshot,
     geometry: &BuiltGeometry,
@@ -47,7 +49,43 @@ pub(super) fn solve(
     spec: &ClimateSpec,
     quality_profile: NaturalQualityProfile,
     cancellation: &BuildCancellation,
-) -> Result<(GlobalCirculationSnapshot, NaturalQualityReport, [u8; 32]), AtlasGenerationError> {
+) -> Result<
+    (
+        GlobalCirculationSnapshot,
+        crate::world::natural::NaturalQualityReport,
+        [u8; 32],
+    ),
+    AtlasGenerationError,
+> {
+    let (snapshot, forcing_fingerprint) = solve_snapshot(
+        surface,
+        geometry,
+        terrain_fingerprint,
+        spec,
+        quality_profile,
+        cancellation,
+    )?;
+    let quality_report =
+        crate::generators::natural::quality::evaluate_diagnostic_climate_quality_for_atlas_cancellable(
+            surface,
+            (&geometry.fields, terrain_fingerprint),
+            &snapshot,
+            cancellation,
+        )?;
+    Ok((snapshot, quality_report, forcing_fingerprint))
+}
+
+/// Solves `ClimateModelProfile::DiagnosticSeasonalV1` directly on the Atlas source surface
+/// and returns the sealed climate snapshot before quality evaluation so downstream consumers
+/// (runoff, vegetation, and quality evaluation) can execute concurrently.
+pub(super) fn solve_snapshot(
+    surface: &SphericalSurfaceSnapshot,
+    geometry: &BuiltGeometry,
+    terrain_fingerprint: [u8; 32],
+    spec: &ClimateSpec,
+    quality_profile: NaturalQualityProfile,
+    cancellation: &BuildCancellation,
+) -> Result<(GlobalCirculationSnapshot, [u8; 32]), AtlasGenerationError> {
     let total_timer = StageTimer::now();
     check_cancelled(cancellation)?;
     spec.validate()
@@ -199,22 +237,6 @@ pub(super) fn solve(
         .collect::<Result<Vec<_>, _>>()?;
     let months_ms = total_timer.elapsed().as_millis() - topo_ms - gyre_ms - ebm_ms;
 
-    // Transpose month-major solutions into cell-major Monthly*Field containers.
-    let mut near_wind = vec![[[0.0_f32; 3]; CLIMATE_MONTH_COUNT]; n];
-    let mut upper_wind = vec![[[0.0_f32; 3]; CLIMATE_MONTH_COUNT]; n];
-    let mut shear = vec![[[0.0_f32; 3]; CLIMATE_MONTH_COUNT]; n];
-    let mut ocean_current = vec![[[0.0_f32; 3]; CLIMATE_MONTH_COUNT]; n];
-    let mut air_temp = vec![[0.0_f32; CLIMATE_MONTH_COUNT]; n];
-    let mut sst = vec![[0.0_f32; CLIMATE_MONTH_COUNT]; n];
-    let mut asr_field = vec![[0.0_f32; CLIMATE_MONTH_COUNT]; n];
-    let mut olr_field = vec![[0.0_f32; CLIMATE_MONTH_COUNT]; n];
-    let mut humidity = vec![[0.0_f32; CLIMATE_MONTH_COUNT]; n];
-    let mut evap = vec![[0.0_f32; CLIMATE_MONTH_COUNT]; n];
-    let mut precip = vec![[0.0_f32; CLIMATE_MONTH_COUNT]; n];
-    let mut oro_precip = vec![[0.0_f32; CLIMATE_MONTH_COUNT]; n];
-    let mut lower_height = vec![[0.0_f32; CLIMATE_MONTH_COUNT]; n];
-    let mut ssh_anomaly = vec![[0.0_f32; CLIMATE_MONTH_COUNT]; n];
-
     let mut annual_evap = 0.0_f64;
     let mut annual_precip = 0.0_f64;
     let mut total_moisture_passes = 0u64;
@@ -225,25 +247,55 @@ pub(super) fn solve(
         annual_precip += out.moist.mean_precip_mm_day / CLIMATE_MONTH_COUNT as f64;
     }
     let post_timer = StageTimer::now();
-    for i in 0..n {
-        let ssh_i = annual_gyre.ssh_anomaly_m[i];
-        for (m, out) in month_outputs.iter().enumerate() {
-            near_wind[i][m] = out.winds.near_wind[i];
-            upper_wind[i][m] = out.winds.upper_wind[i];
-            shear[i][m] = out.winds.shear[i];
-            ocean_current[i][m] = out.ocean_current[i];
-            air_temp[i][m] = ebm_sol.air_temp_c_by_month[m][i];
-            sst[i][m] = ebm_sol.sst_c_by_month[m][i];
-            asr_field[i][m] = ebm_sol.asr_by_month[m][i] as f32;
-            olr_field[i][m] = ebm_sol.olr_by_month[m][i];
-            humidity[i][m] = out.moist.humidity[i];
-            evap[i][m] = out.moist.evaporation_mm_day[i];
-            precip[i][m] = out.moist.precipitation_mm_day[i];
-            oro_precip[i][m] = out.moist.orographic_mm_day[i];
-            lower_height[i][m] = out.winds.lower_height_anomaly_m[i];
-            ssh_anomaly[i][m] = ssh_i;
-        }
-    }
+    let transpose_vec3 =
+        |get: fn(&MonthOutputs) -> &[[f32; 3]]| -> Vec<[[f32; 3]; CLIMATE_MONTH_COUNT]> {
+            #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
+            let iter = (0..n).into_par_iter();
+            #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+            let iter = 0..n;
+            iter.map(|i| std::array::from_fn(|m| get(&month_outputs[m])[i]))
+                .collect()
+        };
+    let transpose_f32 = |get: fn(&MonthOutputs) -> &[f32]| -> Vec<[f32; CLIMATE_MONTH_COUNT]> {
+        #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
+        let iter = (0..n).into_par_iter();
+        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+        let iter = 0..n;
+        iter.map(|i| std::array::from_fn(|m| get(&month_outputs[m])[i]))
+            .collect()
+    };
+    let transpose_ebm_f32 = |src: &[Vec<f32>]| -> Vec<[f32; CLIMATE_MONTH_COUNT]> {
+        #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
+        let iter = (0..n).into_par_iter();
+        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+        let iter = 0..n;
+        iter.map(|i| std::array::from_fn(|m| src[m][i])).collect()
+    };
+    let near_wind = transpose_vec3(|o| &o.winds.near_wind);
+    let upper_wind = transpose_vec3(|o| &o.winds.upper_wind);
+    let shear = transpose_vec3(|o| &o.winds.shear);
+    let ocean_current = transpose_vec3(|o| &o.ocean_current);
+    let air_temp = transpose_ebm_f32(&ebm_sol.air_temp_c_by_month);
+    let sst = transpose_ebm_f32(&ebm_sol.sst_c_by_month);
+    let asr_field: Vec<[f32; CLIMATE_MONTH_COUNT]> = {
+        #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
+        let iter = (0..n).into_par_iter();
+        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+        let iter = 0..n;
+        iter.map(|i| std::array::from_fn(|m| ebm_sol.asr_by_month[m][i] as f32))
+            .collect()
+    };
+    let olr_field = transpose_ebm_f32(&ebm_sol.olr_by_month);
+    let humidity = transpose_f32(|o| &o.moist.humidity);
+    let evap = transpose_f32(|o| &o.moist.evaporation_mm_day);
+    let precip = transpose_f32(|o| &o.moist.precipitation_mm_day);
+    let oro_precip = transpose_f32(|o| &o.moist.orographic_mm_day);
+    let lower_height = transpose_f32(|o| &o.winds.lower_height_anomaly_m);
+    let ssh_anomaly: Vec<[f32; CLIMATE_MONTH_COUNT]> = annual_gyre
+        .ssh_anomaly_m
+        .iter()
+        .map(|&ssh_i| [ssh_i; CLIMATE_MONTH_COUNT])
+        .collect();
     let transpose_ms = post_timer.elapsed().as_millis();
 
     let cancelled = || cancellation.is_cancelled();
@@ -373,15 +425,8 @@ pub(super) fn solve(
     .map_err(|e| AtlasGenerationError::Geometry(e.to_string()))?;
 
     let seal_ms = post_timer.elapsed().as_millis() - transpose_ms;
-    let quality_report = crate::generators::natural::quality::evaluate_diagnostic_climate_quality_for_atlas_cancellable(
-        surface,
-        (&geometry.fields, terrain_fingerprint),
-        &snapshot,
-        cancellation,
-    )?;
-    let quality_ms = post_timer.elapsed().as_millis() - transpose_ms - seal_ms;
     log::debug!(
-        "Atlas diagnostic seasonal climate ms={} (topo={} gyre={} ebm={} months={} transpose={} seal={} quality={}) krylov_iters={} max_res={:.2e} moisture_passes={} toa_net={:+.4}W/m2 ep_imbalance={:.2e}",
+        "Atlas diagnostic seasonal climate ms={} (topo={} gyre={} ebm={} months={} transpose={} seal={}) krylov_iters={} max_res={:.2e} moisture_passes={} toa_net={:+.4}W/m2 ep_imbalance={:.2e}",
         total_timer.elapsed().as_millis(),
         topo_ms,
         gyre_ms,
@@ -389,14 +434,13 @@ pub(super) fn solve(
         months_ms,
         transpose_ms,
         seal_ms,
-        quality_ms,
         linear_stats.iterations,
         linear_stats.final_residual,
         total_moisture_passes,
         ebm_sol.annual_asr_global_mean_w_m2 - ebm_sol.annual_olr_global_mean_w_m2,
         moisture_rel_err,
     );
-    Ok((snapshot, quality_report, forcing_fingerprint))
+    Ok((snapshot, forcing_fingerprint))
 }
 
 struct MonthOutputs {

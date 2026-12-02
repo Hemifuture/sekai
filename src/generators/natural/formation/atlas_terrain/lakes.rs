@@ -10,6 +10,8 @@
 use std::collections::VecDeque;
 
 use civ_atlas_terrain::{FineSurfaceSampler, FineTerrain};
+#[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
+use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{check_cancelled, AtlasGenerationError};
@@ -159,11 +161,37 @@ pub(super) fn build_lake_map(
     let xyz = terrain.site_xyz();
     let coarse_bed = terrain.bed_elevation_m();
     let mut lake_faces: Vec<Vec<usize>> = vec![Vec::new(); lake_surfaces.len()];
-    let mut edge_to_faces: FxHashMap<(usize, usize), [Option<usize>; 2]> = FxHashMap::default();
 
+    // Mark sites within `MAX_OUTER_RINGS + 1` graph hops of any coarse lake site so
+    // coarse face adjacency only indexes the small neighborhood around lakes instead
+    // of every triangle on the sphere.
+    let mut near_lake_site = vec![false; sites.len()];
+    let mut site_queue = VecDeque::new();
+    for (site, body) in sites.iter().enumerate() {
+        if matches!(body, Some(AtlasSiteBody::Lake { .. })) {
+            near_lake_site[site] = true;
+            site_queue.push_back((site, 0usize));
+        }
+    }
+    while let Some((site, dist)) = site_queue.pop_front() {
+        if dist > MAX_OUTER_RINGS {
+            continue;
+        }
+        for &nb in super::geometry::site_neighbors(terrain, site) {
+            if !near_lake_site[nb] {
+                near_lake_site[nb] = true;
+                site_queue.push_back((nb, dist + 1));
+            }
+        }
+    }
+
+    let mut edge_to_faces: FxHashMap<(usize, usize), [Option<usize>; 2]> = FxHashMap::default();
     for (face, corners) in tris.chunks_exact(3).enumerate() {
         if face % 4096 == 0 {
             check_cancelled(cancel)?;
+        }
+        if !corners.iter().any(|&s| near_lake_site[s]) {
+            continue;
         }
         for &site in corners {
             if let Some(AtlasSiteBody::Lake { lake, .. }) = sites[site] {
@@ -171,13 +199,6 @@ pub(super) fn build_lake_map(
                     lake_faces[lake].push(face);
                 }
             }
-        }
-    }
-
-    // Build coarse face adjacency across the sphere once only when lakes exist.
-    for (face, corners) in tris.chunks_exact(3).enumerate() {
-        if face % 4096 == 0 {
-            check_cancelled(cancel)?;
         }
         let edges = [
             (corners[0].min(corners[1]), corners[0].max(corners[1])),
@@ -203,21 +224,16 @@ pub(super) fn build_lake_map(
             .then_with(|| a.cmp(&b))
     });
 
+    type LakeReachedFaces = Vec<(usize, [bool; LEAVES_PER_FACE])>;
     let leaf_weights = red_split_leaf_weights();
-    let mut face_leaf_labels: FxHashMap<usize, [u32; LEAVES_PER_FACE]> = FxHashMap::default();
-    let mut bed_sampler = LakeBedSampler {
-        xyz,
-        sampler: fine.surface_sampler(),
-        vertex_cache: FxHashMap::default(),
-        mid_cache: FxHashMap::default(),
-    };
-
-    for lake in lake_order {
+    let solve_lake = |bed_sampler: &mut LakeBedSampler<'_>,
+                      lake: usize|
+     -> Result<(usize, LakeReachedFaces), AtlasGenerationError> {
         check_cancelled(cancel)?;
         let surface_m = lake_surfaces[lake];
         let seed_faces = &lake_faces[lake];
         if seed_faces.is_empty() {
-            continue;
+            return Ok((lake, Vec::new()));
         }
 
         let is_this_lake =
@@ -433,18 +449,49 @@ pub(super) fn build_lake_map(
             }
         }
 
-        // Record reached leaves (preserving higher-elevation lakes already written).
+        let mut lake_reached = Vec::new();
         for (local_fi, &face) in active_faces.iter().enumerate() {
             let base = local_fi * LEAVES_PER_FACE;
-            let any_reached = (0..LEAVES_PER_FACE).any(|li| reached[base + li]);
-            if !any_reached {
-                continue;
+            if (0..LEAVES_PER_FACE).any(|li| reached[base + li]) {
+                let mut mask = [false; LEAVES_PER_FACE];
+                mask.copy_from_slice(&reached[base..base + LEAVES_PER_FACE]);
+                lake_reached.push((face, mask));
             }
+        }
+        Ok((lake, lake_reached))
+    };
+
+    let make_sampler = || LakeBedSampler {
+        xyz,
+        sampler: fine.surface_sampler(),
+        vertex_cache: FxHashMap::default(),
+        mid_cache: FxHashMap::default(),
+    };
+    #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
+    let per_lake: Vec<(usize, LakeReachedFaces)> = lake_order
+        .par_iter()
+        .map_init(make_sampler, |bed_sampler, &lake| {
+            solve_lake(bed_sampler, lake)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+    let per_lake: Vec<(usize, LakeReachedFaces)> = {
+        let mut bed_sampler = make_sampler();
+        lake_order
+            .iter()
+            .map(|&lake| solve_lake(&mut bed_sampler, lake))
+            .collect::<Result<Vec<_>, _>>()?
+    };
+
+    // Merge per-lake masks sequentially in `lake_order` (higher surface elevation wins).
+    let mut face_leaf_labels: FxHashMap<usize, [u32; LEAVES_PER_FACE]> = FxHashMap::default();
+    for (lake, lake_reached) in per_lake {
+        for (face, mask) in lake_reached {
             let entry = face_leaf_labels
                 .entry(face)
                 .or_insert([NO_LAKE; LEAVES_PER_FACE]);
             for li in 0..LEAVES_PER_FACE {
-                if reached[base + li] && entry[li] == NO_LAKE {
+                if mask[li] && entry[li] == NO_LAKE {
                     entry[li] = lake as u32;
                 }
             }

@@ -270,6 +270,7 @@ impl Coverage {
     /// tests reject all incident faces. Preserve the original raster evaluation
     /// wherever it succeeds; resolve only its gaps with Shewchuk's existing
     /// adaptive determinant predicates, without a geometric epsilon.
+    #[cfg(test)]
     pub(crate) fn locate_direction(
         &self,
         xy: [f64; 2],

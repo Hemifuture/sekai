@@ -10,8 +10,8 @@ use crate::world::natural::{
     AtlasCellFields, AtlasLake, BedrockKind, LandOceanField, LandOceanKind, SurfaceWaterKind,
     CLIMATE_MONTH_COUNT,
 };
-use crate::world::spatial::{spherical_triangle_area_unit, SphericalSurfaceSnapshot};
-use civ_atlas_terrain::{FineTerrain, Terrain};
+use crate::world::spatial::{spherical_triangle_area_unit, SphericalSurfaceSnapshot, UnitVector3};
+use civ_atlas_terrain::{FineSurfaceSampler, FineTerrain, Terrain};
 #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
 use rayon::prelude::*;
 use std::collections::VecDeque;
@@ -88,6 +88,22 @@ struct CellQuadrature {
     lakes: Vec<(usize, f64, f64)>,
 }
 
+struct QuadratureScratch<'terrain> {
+    sampler: FineSurfaceSampler<'terrain>,
+    leaves: Vec<[UnitVector3; 3]>,
+    next_leaves: Vec<[UnitVector3; 3]>,
+}
+
+impl<'terrain> QuadratureScratch<'terrain> {
+    fn new(fine: &'terrain FineTerrain) -> Self {
+        Self {
+            sampler: fine.surface_sampler(),
+            leaves: Vec::with_capacity(64),
+            next_leaves: Vec::with_capacity(64),
+        }
+    }
+}
+
 /// Integrate one source cell: every fan triangle (cell centroid, two adjacent Voronoi
 /// vertices) is split `depth - 1` times and sampled at leaf centres, matching
 /// `DetailEvaluator::Atlas` subdivision geometry identically.
@@ -97,38 +113,39 @@ fn integrate_cell(
     water: &AtlasSiteWater,
     cell: usize,
     depth: u8,
+    scratch: &mut QuadratureScratch<'_>,
     cancellation: &BuildCancellation,
 ) -> Result<CellQuadrature, AtlasGenerationError> {
     super::check_cancelled(cancellation)?;
     let source = &surface.cells()[cell];
-    let vertex = |k: usize| {
-        let ring = &source.boundary_vertices;
-        surface.vertices()[ring[k % ring.len()].raw() as usize].position
-    };
-    let mut leaves = (0..source.boundary_vertices.len())
-        .map(|k| [source.centroid, vertex(k), vertex(k + 1)])
-        .collect::<Vec<_>>();
+    let ring = &source.boundary_vertices;
+    let ring_len = ring.len();
+    let vertices = surface.vertices();
+    scratch.leaves.clear();
+    for k in 0..ring_len {
+        let a = vertices[ring[k].raw() as usize].position;
+        let b = vertices[ring[(k + 1) % ring_len].raw() as usize].position;
+        scratch.leaves.push([source.centroid, a, b]);
+    }
     for _ in 1..depth {
-        leaves = leaves
-            .iter()
-            .flat_map(|t| subdivision_children(*t))
-            .collect();
+        scratch.next_leaves.clear();
+        for &tri in &scratch.leaves {
+            scratch.next_leaves.extend(subdivision_children(tri));
+        }
+        std::mem::swap(&mut scratch.leaves, &mut scratch.next_leaves);
     }
     let radius2 = surface.radius().get().powi(2);
-    let centres = leaves
-        .iter()
-        .map(|[a, b, c]| {
-            let sum = std::array::from_fn::<f64, 3, _>(|i| {
-                a.components()[i] + b.components()[i] + c.components()[i]
-            });
-            let norm = sum.iter().map(|x| x * x).sum::<f64>().sqrt();
-            sum.map(|x| x / norm)
-        })
-        .collect::<Vec<_>>();
-    let beds = fine.sample_located_surface_batch(&centres, &|| cancellation.is_cancelled())?;
     let mut out = CellQuadrature::default();
-    for (leaf, sample) in leaves.iter().zip(beds) {
-        let area = spherical_triangle_area_unit(leaf[0], leaf[1], leaf[2]) * radius2;
+    for &leaf in &scratch.leaves {
+        super::check_cancelled(cancellation)?;
+        let [a, b, c] = leaf;
+        let sum = std::array::from_fn::<f64, 3, _>(|i| {
+            a.components()[i] + b.components()[i] + c.components()[i]
+        });
+        let norm = sum.iter().map(|x| x * x).sum::<f64>().sqrt();
+        let centre = sum.map(|x| x / norm);
+        let sample = scratch.sampler.located_surface(centre)?;
+        let area = spherical_triangle_area_unit(a, b, c) * radius2;
         let bed = sample.bed_elevation_m;
         let (kind, level, lake) = water.classify(source_corners(fine, sample.source_face), &sample);
         out.area += area;
@@ -164,6 +181,7 @@ pub(super) fn build_geometry(
     fine: &FineTerrain,
     surface: &SphericalSurfaceSnapshot,
     depth: u8,
+    coast_profile: crate::world::natural::atlas_terrain::AtlasCoastProfile,
     cancellation: &BuildCancellation,
 ) -> Result<BuiltGeometry, AtlasGenerationError> {
     let terrain = fine.coarse_terrain();
@@ -174,18 +192,39 @@ pub(super) fn build_geometry(
         ));
     }
     let (sites, lake_surface) = site_water(terrain);
-    let coast = super::coast::build(fine, &sites, cancellation)?;
+    let coast = super::coast::build(fine, &sites, coast_profile, cancellation)?;
     let lakes_map =
         super::lakes::build_lake_map(fine, &sites, &coast, &lake_surface, cancellation)?;
     let mut water = AtlasSiteWater::new(sites, coast, lakes_map, lake_surface.clone());
-    // Rayon is native-only; the browser build integrates cells sequentially.
+    // Each worker reuses one fine-surface sampler (preserving gully/triangle caches)
+    // and scratch leaf buffers across all cells; each cell's sum is sequential.
     #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
-    let cell_indices = (0..n).into_par_iter();
-    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
-    let cell_indices = 0..n;
-    let cells = cell_indices
-        .map(|cell| integrate_cell(fine, surface, &water, cell, depth, cancellation))
+    let cells = (0..n)
+        .into_par_iter()
+        .map_init(
+            || QuadratureScratch::new(fine),
+            |scratch, cell| {
+                integrate_cell(fine, surface, &water, cell, depth, scratch, cancellation)
+            },
+        )
         .collect::<Result<Vec<_>, _>>()?;
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+    let cells = {
+        let mut scratch = QuadratureScratch::new(fine);
+        (0..n)
+            .map(|cell| {
+                integrate_cell(
+                    fine,
+                    surface,
+                    &water,
+                    cell,
+                    depth,
+                    &mut scratch,
+                    cancellation,
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?
+    };
     let mut raw_lakes = lake_surface
         .iter()
         .map(|&surface_m| AtlasLake {

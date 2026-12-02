@@ -139,11 +139,15 @@ impl Mesh {
 
     /// Carry a previously measured point to its current atomic edge after local refinement.
     pub(super) fn segment_at(&self, mut edge: [u32; 2], point: [f64; 3]) -> [u32; 2] {
+        let Some(first_middle) = self.existing_midpoint(edge) else {
+            return edge_key(edge);
+        };
         let unit = |[x, y, z]: [f64; 3]| {
             crate::world::spatial::UnitVector3::new(x, y, z).expect("finite coastal edge direction")
         };
         let point = unit(point);
-        while let Some(middle) = self.existing_midpoint(edge) {
+        let mut middle = first_middle;
+        loop {
             let start = unit(self.directions[edge[0] as usize]);
             let mid = unit(self.directions[middle as usize]);
             edge = if start.dot(point) >= start.dot(mid) {
@@ -151,6 +155,10 @@ impl Mesh {
             } else {
                 [middle, edge[1]]
             };
+            let Some(next) = self.existing_midpoint(edge) else {
+                break;
+            };
+            middle = next;
         }
         edge_key(edge)
     }

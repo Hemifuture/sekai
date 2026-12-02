@@ -18,14 +18,14 @@ use crate::world::spatial::{dot, SphericalSurfaceSnapshot, SurfaceRef, UnitVecto
 use crate::world::CellId;
 
 /// Identity version for fixed-bed water classes, material prior and current runoff.
-/// Version 8 aligns cell fan quadrature with `cell.centroid`, prunes zero-area lake
-/// priors, reconciles `land_ocean`/sites with resolved fine quadrature, and tightens
-/// `LakeMap` spillway and marine-boundary gating.
-pub const ATLAS_TERRAIN_MODEL_VERSION: u32 = 8;
+/// Version 9 introduces tiered coastal connectivity verification (`AtlasCoastProfile`:
+/// Draft 12x/1x, Standard 4x/4x, High 1x/16x) while keeping the fixed fine bed and
+/// quadrature rule unchanged.
+pub const ATLAS_TERRAIN_MODEL_VERSION: u32 = 9;
 /// Atomic Atlas product epoch.
-/// Version 19 pairs terrain model v8 with spillway-filtered lake outlet selection and
-/// Köppen EF permanent ice-cap suppression of liquid surface river channelization.
-pub const ATLAS_CURRENT_VERSION: u32 = 19;
+/// Version 21 pairs terrain model v9 (tiered coastal connectivity verification) with
+/// accelerated `DiagnosticSeasonalV1` (`diagnostic_seasonal_model_fingerprint` v5).
+pub const ATLAS_CURRENT_VERSION: u32 = 21;
 /// Measured Atlas Standard C2 face resolution (2026-11-20 work-grid comparisons).
 pub(crate) const ATLAS_STANDARD_CLIMATE_FACE_RESOLUTION: u16 = 16;
 /// Keep the measured Standard FAS grid independently of the fine work resolution.
@@ -81,10 +81,58 @@ pub const ATLAS_SUPPORT_DEPTH: u8 = 2;
 /// The reference recipes measured fewer compartments than the previous start
 /// and less subsequent subdivision than the next coarser dyadic start.
 pub(crate) const ATLAS_COAST_PARENT_RASTER_INTERVALS: u8 = 4;
-/// Subdivisions of the source angular pixel used only to verify possible coastal basin divides.
+/// Subdivisions of the source angular pixel used for High-tier coastal basin divide verification.
 /// The recorded 55.5 km regression uses this spacing. A native-pixel-only flood left
 /// 790 further wet cut edges at this verification scale on the same world (R3 measurements).
 pub(crate) const ATLAS_COAST_CLEARANCE_SUBDIVISIONS: u16 = 16;
+/// Standard-tier starting dyadic span in source raster pixels (~117 km parent, ~59 km near-land).
+pub(crate) const ATLAS_STANDARD_COAST_PARENT_RASTER_INTERVALS: u8 = 6;
+/// Standard-tier coastal leaf diameter multiple of the canonical native raster step (~19.5 km).
+pub(crate) const ATLAS_STANDARD_COAST_LEAF_NATIVE_MULTIPLE: u16 = 4;
+/// Standard-tier sub-pixel divide clearance subdivisions (~1.2 km, with 300 m low-point bracketing).
+pub(crate) const ATLAS_STANDARD_COAST_CLEARANCE_SUBDIVISIONS: u16 = 4;
+/// Draft-tier starting dyadic span in source raster pixels (~234 km parent, ~117 km near-land).
+pub(crate) const ATLAS_DRAFT_COAST_PARENT_RASTER_INTERVALS: u8 = 12;
+/// Draft-tier coastal leaf diameter multiple of the canonical native raster step (~59 km).
+pub(crate) const ATLAS_DRAFT_COAST_LEAF_NATIVE_MULTIPLE: u16 = 12;
+/// Draft-tier divide clearance subdivisions (1x native raster pixel, ~4.9 km).
+pub(crate) const ATLAS_DRAFT_COAST_CLEARANCE_SUBDIVISIONS: u16 = 1;
+
+/// Declared coastal connectivity verification scale for an Atlas quality tier.
+///
+/// Channels and divides narrower than the tier's declared scale are unresolved subgrid
+/// details rather than independent topological promises (`2026-11-03-world-truth-scope-design.md`
+/// R3/R5; `2026-11-30-atlas-diagnostic-climate-design.md` tiered coastal verification).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AtlasCoastProfile {
+    /// Minimum coastal support leaf diameter as a multiple of the canonical native raster step.
+    pub(crate) min_leaf_native_multiple: u16,
+    /// Subdivisions of the native angular pixel used to verify separating basin divides.
+    pub(crate) clearance_subdivisions: u16,
+    /// Starting dyadic span in source raster pixels for the R5 coastal search.
+    pub(crate) parent_raster_intervals: u8,
+}
+
+/// Coastal connectivity verification profile selected for an Atlas quality tier.
+pub(crate) const fn atlas_coast_profile(profile: NaturalQualityProfile) -> AtlasCoastProfile {
+    match profile {
+        NaturalQualityProfile::Draft => AtlasCoastProfile {
+            min_leaf_native_multiple: ATLAS_DRAFT_COAST_LEAF_NATIVE_MULTIPLE,
+            clearance_subdivisions: ATLAS_DRAFT_COAST_CLEARANCE_SUBDIVISIONS,
+            parent_raster_intervals: ATLAS_DRAFT_COAST_PARENT_RASTER_INTERVALS,
+        },
+        NaturalQualityProfile::Standard => AtlasCoastProfile {
+            min_leaf_native_multiple: ATLAS_STANDARD_COAST_LEAF_NATIVE_MULTIPLE,
+            clearance_subdivisions: ATLAS_STANDARD_COAST_CLEARANCE_SUBDIVISIONS,
+            parent_raster_intervals: ATLAS_STANDARD_COAST_PARENT_RASTER_INTERVALS,
+        },
+        NaturalQualityProfile::High => AtlasCoastProfile {
+            min_leaf_native_multiple: 1,
+            clearance_subdivisions: ATLAS_COAST_CLEARANCE_SUBDIVISIONS,
+            parent_raster_intervals: ATLAS_COAST_PARENT_RASTER_INTERVALS,
+        },
+    }
+}
 
 /// Integrated fields on original source cells. Depth is volume / whole cell area,
 /// matching the existing C2 consumer; lake area and volume are never ocean area.
@@ -568,20 +616,19 @@ impl AtlasTerrainSnapshot {
         Ok(self.classify_surface_sample(&sample, corners, cell.raw() as usize))
     }
 
-    /// Evaluate leaf centers within one source-cell fan, in input order with shared bed scratch.
-    /// Returns the bed sampling error before yielding any readings if coverage or input fails.
-    pub(crate) fn sample_surface_in_cell_batch(
+    /// Starts a reusable fine-surface sampling session for batched LOD or quadrature reads.
+    pub(crate) fn fine_sampler(&self) -> civ_atlas_terrain::FineSurfaceSampler<'_> {
+        self.fine.surface_sampler()
+    }
+
+    /// Classify a located fine-surface sample inside `cell` using the same rule as picking.
+    pub(crate) fn classify_located_in_cell(
         &self,
         cell: CellId,
-        directions: &[[f64; 3]],
-    ) -> Result<impl Iterator<Item = AtlasSurfaceSample> + '_, TerrainError> {
-        let beds = self
-            .fine
-            .sample_located_surface_batch(directions, &|| false)?;
-        Ok(beds.into_iter().map(move |sample| {
-            let corners = source_corners(&self.fine, sample.source_face);
-            self.classify_surface_sample(&sample, corners, cell.raw() as usize)
-        }))
+        sample: &LocatedSurfaceSample,
+    ) -> AtlasSurfaceSample {
+        let corners = source_corners(&self.fine, sample.source_face);
+        self.classify_surface_sample(sample, corners, cell.raw() as usize)
     }
 
     fn bind_surface_sample(

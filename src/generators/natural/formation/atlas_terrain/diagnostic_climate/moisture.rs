@@ -186,16 +186,30 @@ pub(super) fn solve_month_moisture(
     let mut wc_fallout = vec![0.0_f64; n];
     let inv_tau_fallout = 1.0 / DIAGNOSTIC_SMITH_BARSTAD_FALLOUT_SECONDS;
     let mut fallout_inv_outflow = vec![0.0_f64; n];
+    let mut inflow_offsets = Vec::with_capacity(n + 1);
+    let mut inflow_src = Vec::with_capacity(topo.neighbors.len() / 2);
+    let mut inflow_flux = Vec::with_capacity(topo.neighbors.len() / 2);
     for i in 0..n {
+        inflow_offsets.push(inflow_src.len());
         let mut outflow = topo.areas_m2[i] * inv_tau_fallout;
-        for &(_, edge_idx, sign) in &topo.neighbors[topo.offsets[i]..topo.offsets[i + 1]] {
+        for &(j, edge_idx, sign) in &topo.neighbors[topo.offsets[i]..topo.offsets[i + 1]] {
             let flux = edge_cloud_adv[edge_idx as usize] * f64::from(sign);
             if flux > 0.0 {
                 outflow += flux;
+            } else if flux < 0.0 {
+                inflow_src.push(j);
+                inflow_flux.push(-flux);
             }
         }
         fallout_inv_outflow[i] = 1.0 / outflow;
     }
+    inflow_offsets.push(inflow_src.len());
+    let fallout_graph = FalloutInflowGraph {
+        offsets: inflow_offsets,
+        src: inflow_src,
+        flux: inflow_flux,
+        inv_outflow: fallout_inv_outflow,
+    };
 
     let mut k_oro_kg = vec![0.0_f64; n];
     let mut dp_non_oro_dq = vec![0.0_f64; n];
@@ -206,6 +220,7 @@ pub(super) fn solve_month_moisture(
     let mut rhs = vec![0.0_f64; n];
     let mut q_next = vec![0.0_f64; n];
     let mut bicg_scratch = RealBicgstabScratch::new(n, &topo.global_coarse);
+    topo.precompute_coarse_real_off(&off, &topo.global_coarse, &mut bicg_scratch);
     let mut total_stats = LinearSolveStats::default();
     let mut newton_passes = 0u64;
     let mut tight_converged = false;
@@ -292,9 +307,8 @@ pub(super) fn solve_month_moisture(
         }
         let fallout_tol = if is_tight_pass { 1.0e-11 } else { 1.0e-5 };
         advect_orographic_fallout(
-            topo,
-            &edge_cloud_adv,
-            &fallout_inv_outflow,
+            &topo.areas_m2,
+            &fallout_graph,
             &s_oro_cur,
             &mut wc_fallout,
             pass == 0,
@@ -411,9 +425,8 @@ pub(super) fn solve_month_moisture(
         s_oro_cur[i] = k_oro_kg[i] * qi;
     }
     advect_orographic_fallout(
-        topo,
-        &edge_cloud_adv,
-        &fallout_inv_outflow,
+        &topo.areas_m2,
+        &fallout_graph,
         &s_oro_cur,
         &mut wc_fallout,
         false,
@@ -462,16 +475,22 @@ pub(super) fn solve_month_moisture(
     })
 }
 
+struct FalloutInflowGraph {
+    offsets: Vec<usize>,
+    src: Vec<u32>,
+    flux: Vec<f64>,
+    inv_outflow: Vec<f64>,
+}
+
 fn advect_orographic_fallout(
-    topo: &VoronoiTopology,
-    edge_cloud_adv: &[f64],
-    inv_outflow: &[f64],
+    areas_m2: &[f64],
+    graph: &FalloutInflowGraph,
     s_oro_kg: &[f64],
     wc: &mut [f64],
     init_from_source: bool,
     tol: f64,
 ) {
-    let n = topo.areas_m2.len();
+    let n = areas_m2.len();
     if init_from_source {
         for i in 0..n {
             wc[i] = s_oro_kg[i] * DIAGNOSTIC_SMITH_BARSTAD_FALLOUT_SECONDS;
@@ -482,14 +501,11 @@ fn advect_orographic_fallout(
         let reverse = sweep % 2 == 1;
         for step in 0..n {
             let i = if reverse { n - 1 - step } else { step };
-            let mut inflow = s_oro_kg[i] * topo.areas_m2[i];
-            for &(j, edge_idx, sign) in &topo.neighbors[topo.offsets[i]..topo.offsets[i + 1]] {
-                let flux = edge_cloud_adv[edge_idx as usize] * f64::from(sign);
-                if flux < 0.0 {
-                    inflow += (-flux) * wc[j as usize];
-                }
+            let mut inflow = s_oro_kg[i] * areas_m2[i];
+            for k in graph.offsets[i]..graph.offsets[i + 1] {
+                inflow += graph.flux[k] * wc[graph.src[k] as usize];
             }
-            let next = (inflow * inv_outflow[i]).max(0.0);
+            let next = (inflow * graph.inv_outflow[i]).max(0.0);
             let scale = wc[i].max(next).max(1.0e-12);
             max_delta = max_delta.max((next - wc[i]).abs() / scale);
             wc[i] = next;

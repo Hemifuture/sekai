@@ -27,7 +27,7 @@ fn hash3(seed: u32, p: [i32; 3]) -> u32 {
     h = (h ^ (h >> 16)).wrapping_mul(0x27d4eb2f);
     h ^ (h >> 15)
 }
-const LAYER_CACHE_SLOTS: usize = 16;
+const LAYER_CACHE_SLOTS: usize = 32;
 
 #[derive(Debug)]
 struct LayerSlot {
@@ -48,7 +48,7 @@ impl Layer {
             seed,
             slots: std::array::from_fn(|_| LayerSlot {
                 cell: None,
-                points: Vec::with_capacity(96),
+                points: Vec::new(),
             }),
         }
     }
@@ -64,9 +64,17 @@ impl Layer {
     fn rebuild_points(seed: u32, slot: &mut LayerSlot, cell: [i32; 3]) {
         slot.cell = Some(cell);
         slot.points.clear();
-        for ix in -2..=2 {
-            for iy in -2..=2 {
-                for iz in -2..=2 {
+        if slot.points.capacity() == 0 {
+            slot.points.reserve(96);
+        }
+        for ix in -2i32..=2 {
+            for iy in -2i32..=2 {
+                for iz in -2i32..=2 {
+                    // Any corner with |ix| = |iy| = |iz| = 2 has distance^2 >= 1 + 1 + 1 = 3.0
+                    // to the closed unit cube [0, 1]^3, so it can never pass `< 3.0`.
+                    if ix.abs() == 2 && iy.abs() == 2 && iz.abs() == 2 {
+                        continue;
+                    }
                     let offset = [ix, iy, iz];
                     let bits = hash3(seed, std::array::from_fn(|axis| cell[axis] + offset[axis]));
                     let point = std::array::from_fn(|axis| {
@@ -136,9 +144,34 @@ impl Gullies {
         }
     }
     pub(crate) fn height(&mut self, input: [f64; 11], scale: f64) -> f64 {
+        self.height_impl::<false>(input, scale, 0.0, 0.0).0
+    }
+
+    /// Evaluates gully erosion height octave by octave, stopping early with `(sentinel, false)`
+    /// as soon as the exact remaining-octave amplitude bound proves `gb + out >= 0.0` (dry)
+    /// or `cw > 0.0 && gb + out < -1e-3` (submerged). Returns `(exact_height, true)` when
+    /// all active octaves complete.
+    pub(crate) fn height_sign_bounded(
+        &mut self,
+        input: [f64; 11],
+        scale: f64,
+        gb: f64,
+        cw: f64,
+    ) -> (f64, bool) {
+        self.height_impl::<true>(input, scale, gb, cw)
+    }
+
+    fn height_impl<const SIGN_ONLY: bool>(
+        &mut self,
+        input: [f64; 11],
+        scale: f64,
+        gb: f64,
+        cw: f64,
+    ) -> (f64, bool) {
         let [x, y, z, ex, ey, nx, ny, nz, mut ge, mut gn, mut a] = input;
         let (mut out, mut cs) = (0., 5.);
-        for layer in &mut self.layers {
+        let layer_count = self.layers.len();
+        for (idx, layer) in self.layers.iter_mut().enumerate() {
             if cs * scale < 2. || a <= 1.5 {
                 break;
             }
@@ -153,15 +186,42 @@ impl Gullies {
                 [pe * ex + pn * nx, pe * ey + pn * ny, pn * nz],
             );
             out += a * b[0];
+            let next_a = a * 0.45;
+            let next_cs = cs * 0.5;
+            if SIGN_ONLY && idx + 1 < layer_count {
+                // Exact upper bound on the remaining active octaves: every layer output
+                // `b[0]` is a convex combination of `cos` LUT values in `[-1, 1]`.
+                let mut rem = 0.0_f64;
+                let mut ra = next_a;
+                let mut rcs = next_cs;
+                for _ in (idx + 1)..layer_count {
+                    if rcs * scale < 2. || ra <= 1.5 {
+                        break;
+                    }
+                    rem += ra;
+                    ra *= 0.45;
+                    rcs *= 0.5;
+                }
+                if rem == 0.0 {
+                    return (out, true);
+                }
+                let bound = rem * 1.0001;
+                if gb + out - bound >= 0.0 {
+                    return (1.0 - gb, false);
+                }
+                if cw > 0.0 && gb + out + bound < -1.0e-3 {
+                    return (-1.0 - gb, false);
+                }
+            }
             let sx = b[1] * a / cs;
             let sy = b[2] * a / cs;
             let sz = b[3] * a / cs;
             ge += sx * ex + sy * ey;
             gn += sx * nx + sy * ny + sz * nz;
-            a *= 0.45;
-            cs *= 0.5;
+            a = next_a;
+            cs = next_cs;
         }
-        out
+        (out, true)
     }
 }
 #[cfg(test)]
