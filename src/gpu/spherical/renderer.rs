@@ -1524,14 +1524,7 @@ impl SphericalFieldRenderer {
         });
         let palette = plan
             .palette
-            .then(|| {
-                combined_palette(
-                    packet.layers().fill_palette(),
-                    !self.target_srgb
-                        && packet.layers().fill().field_id()
-                            == &crate::world::natural::potential_biome_field_id(),
-                )
-            })
+            .then(|| combined_palette(packet.layers().fill_palette(), !self.target_srgb))
             .transpose()?;
         let candidate_map_overlay = plan
             .map_overlay
@@ -2031,6 +2024,10 @@ impl SphericalFieldRenderer {
 
     /// Uploads pre-composited linear RGBA per-cell colors (stacked
     /// semi-transparent layers) drawn with alpha blending over the base fill.
+    ///
+    /// When the render attachment is non-sRGB (as with native `egui` surfaces),
+    /// RGB channels are encoded via IEC 61966-2-1 sRGB on upload while alpha
+    /// stays linear so GPU blending and legend colors stay aligned.
     pub fn set_composite_overlay_colors(
         &mut self,
         device: &wgpu::Device,
@@ -2041,7 +2038,17 @@ impl SphericalFieldRenderer {
             self.clear_composite_overlay();
             return;
         }
-        let bytes: &[u8] = bytemuck::cast_slice(colors);
+        let encoded: Vec<[f32; 4]>;
+        let upload_slice: &[[f32; 4]] = if self.target_srgb {
+            colors
+        } else {
+            encoded = colors
+                .iter()
+                .map(|&c| encode_rgb_for_non_srgb_target(c))
+                .collect();
+            &encoded
+        };
+        let bytes: &[u8] = bytemuck::cast_slice(upload_slice);
         let required = (bytes.len() as u64).max(MIN_BUFFER_BYTES);
         if required > self.composite_capacity {
             let new_capacity = required.next_power_of_two();
@@ -2076,6 +2083,16 @@ impl SphericalFieldRenderer {
         queue.write_buffer(&self.composite_buffer, 0, bytes);
         self.composite_cell_count = colors.len();
         self.composite_overlay_active = true;
+    }
+
+    /// Overwrites the installed per-cell fill values in place (e.g. swapping
+    /// between annual and monthly scalar slices for the active base field).
+    pub fn update_fill_raw_values(&mut self, queue: &wgpu::Queue, raw_values: &[u32]) {
+        let bytes: &[u8] = bytemuck::cast_slice(raw_values);
+        if bytes.is_empty() || (bytes.len() as u64) > self.fill_capacity {
+            return;
+        }
+        queue.write_buffer(&self.fill_buffer, 0, bytes);
     }
 
     /// Disables the translucent multi-layer composite pass.
@@ -2682,6 +2699,19 @@ fn validate_geometry(
     Ok(())
 }
 
+/// Encodes linear RGB into display sRGB floats for non-sRGB render targets
+/// while keeping alpha exact for straight-alpha GPU blending.
+#[inline]
+fn encode_rgb_for_non_srgb_target(color: [f32; 4]) -> [f32; 4] {
+    let [r, g, b, _] = LinearRgba::new(color[0], color[1], color[2], color[3]).to_srgba8();
+    [
+        f32::from(r) / 255.0,
+        f32::from(g) / 255.0,
+        f32::from(b) / 255.0,
+        color[3].clamp(0.0, 1.0),
+    ]
+}
+
 fn combined_palette(
     base: &[LinearRgba],
     encode_chart_colors: bool,
@@ -2697,7 +2727,7 @@ fn combined_palette(
     // once on upload when the target cannot perform the transfer function.
     combined.extend(base.iter().map(|color| {
         if encode_chart_colors {
-            color.to_srgba8().map(|v| f32::from(v) / 255.0)
+            encode_rgb_for_non_srgb_target(color.components())
         } else {
             color.components()
         }
@@ -5695,5 +5725,17 @@ mod tests {
                 PaletteId::Categorical,
             ),
         }
+    }
+
+    #[test]
+    fn non_srgb_target_encodes_composite_rgb_to_match_srgb_legend() {
+        let linear = [0.672_f32, 0.381, 0.216, 0.58];
+        let encoded = super::encode_rgb_for_non_srgb_target(linear);
+        let expected =
+            super::LinearRgba::new(linear[0], linear[1], linear[2], linear[3]).to_srgba8();
+        assert_eq!((encoded[0] * 255.0).round() as u8, expected[0]);
+        assert_eq!((encoded[1] * 255.0).round() as u8, expected[1]);
+        assert_eq!((encoded[2] * 255.0).round() as u8, expected[2]);
+        assert!((encoded[3] - 0.58).abs() < 1e-6);
     }
 }

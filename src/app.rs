@@ -1864,6 +1864,28 @@ impl TemplateApp {
                 renderer.clear_isoline_segments();
                 return;
             };
+            if presentation.layers().fill().field_id()
+                == &crate::world::natural::circulation_mean_air_temperature_c_field_id()
+            {
+                if let (Some(month), Some(climate)) =
+                    (selected_month, presentation.document().climate_snapshot())
+                {
+                    let m = month.min(crate::world::natural::CLIMATE_MONTH_COUNT - 1);
+                    let monthly_bits: Vec<u32> = climate
+                        .fields()
+                        .monthly_air_temperature_c()
+                        .values()
+                        .iter()
+                        .map(|row| row[m].to_bits())
+                        .collect();
+                    renderer.update_fill_raw_values(&render_state.queue, &monthly_bits);
+                } else {
+                    renderer.update_fill_raw_values(
+                        &render_state.queue,
+                        presentation.layers().fill().raw_values(),
+                    );
+                }
+            }
             if let Some(colors) = composite_overlay::build_composite_overlay_rgba(
                 presentation,
                 &active_layers,
@@ -3000,6 +3022,8 @@ impl TemplateApp {
                             Self::upload_coastline_segments(published, renderer, &render_state);
                         }
                     });
+                    self.spherical_canvas_state.mark_composite_dirty();
+                } else if invalidation.field_layers() {
                     self.spherical_canvas_state.mark_composite_dirty();
                 }
                 self.spherical_runtime_error = None;

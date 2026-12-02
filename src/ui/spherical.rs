@@ -2507,10 +2507,20 @@ pub fn paint_spherical_canvas_legend(
     let schema = entry.schema();
     let title = localized_field_key(schema.display.label_key());
     let unit = schema.unit.symbol();
-    let header = if unit.is_empty() {
-        title.into_owned()
+    let seasonal_title = if fill.field_id()
+        == &crate::world::natural::circulation_mean_air_temperature_c_field_id()
+    {
+        state
+            .selected_month
+            .map(|m| format!("月均气温 · {}月", m + 1))
     } else {
-        format!("{title} ({unit})")
+        None
+    };
+    let display_title = seasonal_title.as_deref().unwrap_or(title.as_ref());
+    let header = if unit.is_empty() {
+        display_title.to_owned()
+    } else {
+        format!("{display_title} ({unit})")
     };
 
     let overlay_info = if state.field_state().overlay_visible() {
