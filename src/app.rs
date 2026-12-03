@@ -5532,13 +5532,21 @@ mod natural_app_tests {
         // Reuse its production fields to exercise every nested strict decoder in RON.
         let inputs = imported.authoring.draft().clone();
         eframe::set_value(&mut storage, eframe::APP_KEY, &inputs);
-        // Historical flat RON predates atlas_shape. Remove the new field through the same
-        // production serializer instead of declaring a second copy of the old domain schemas.
+        // Historical flat RON predates atlas_shape and mineral_catalog. Remove both new fields
+        // through the same production serializer instead of declaring a second copy of old schemas.
         eframe::set_value(&mut storage, "atlas_shape_fixture", &inputs.atlas_shape);
+        eframe::set_value(
+            &mut storage,
+            "mineral_catalog_fixture",
+            &inputs.mineral_catalog,
+        );
         let shape = eframe::Storage::get_string(&storage, "atlas_shape_fixture").unwrap();
+        let catalog = eframe::Storage::get_string(&storage, "mineral_catalog_fixture").unwrap();
         let current = eframe::Storage::get_string(&storage, eframe::APP_KEY).unwrap();
-        let legacy = current.replace(&format!("atlas_shape:{shape},"), "");
-        assert_ne!(legacy, current);
+        let without_shape = current.replace(&format!("atlas_shape:{shape},"), "");
+        assert_ne!(without_shape, current);
+        let legacy = without_shape.replace(&format!(",mineral_catalog:{catalog}"), "");
+        assert_ne!(legacy, without_shape);
         eframe::Storage::set_string(&mut storage, eframe::APP_KEY, legacy);
         let fully_imported: TemplateApp = eframe::get_value(&storage, eframe::APP_KEY).unwrap();
         assert_eq!(fully_imported.authoring.draft(), &inputs);
