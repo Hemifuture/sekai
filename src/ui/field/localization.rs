@@ -566,6 +566,12 @@ pub(crate) const fn localized_mineral_preset(
 pub(crate) const SEKAI_REPO_URL: &str = "https://github.com/Hemifuture/sekai";
 /// Canonical GitHub Pages preview URL for brand attribution and in-app links.
 pub(crate) const SEKAI_PAGES_URL: &str = "https://hemifuture.github.io/sekai/";
+/// Community showcase page URL (`docs/SHOWCASE.md`) in the repository.
+pub(crate) const SEKAI_SHOWCASE_URL: &str =
+    "https://github.com/Hemifuture/sekai/blob/main/docs/SHOWCASE.md";
+/// Pre-filled GitHub Issue Form URL for submitting creator works to the showcase.
+pub(crate) const SEKAI_SHOWCASE_SUBMIT_URL: &str =
+    "https://github.com/Hemifuture/sekai/issues/new?template=showcase.yml";
 /// Recommended voluntary attribution line for creator works using Sekai-generated maps/data.
 pub(crate) const SEKAI_RECOMMENDED_ATTRIBUTION: &str =
     "Map generated with Sekai (github.com/Hemifuture/sekai)";
@@ -582,7 +588,7 @@ pub(crate) const SEKAI_EXPORT_ATTRIBUTION_HINT: &str =
     "生成的地图与气候数据可自由用于小说、跑团与独立游戏；欢迎在作品角落署名：Map generated with Sekai (github.com/Hemifuture/sekai)";
 /// About-window summary of soft voluntary attribution and creator showcase invitation.
 pub(crate) const SEKAI_ABOUT_ATTRIBUTION_BODY: &str =
-    "使用 Sekai 生成的地图与数据可自由用于小说、跑团、设定集与独立游戏。如果你愿意在作品或画面角落标注下方推荐署名，欢迎通过 GitHub Issues / Discussions 投稿反馈，我们会整理收录展示！";
+    "使用 Sekai 生成的地图与数据可自由用于小说、跑团、设定集与独立游戏。如果你愿意在作品或画面角落标注下方推荐署名，欢迎通过「投稿作品」提交截图与世界简介，我们会收录展示至 Sekai 作品墙！";
 /// About-window license and upstream attribution summary (strictly aligned with AGPL-3.0-only & NOTICE-ATLAS.md).
 pub(crate) const SEKAI_ABOUT_LICENSE_BODY: &str =
     "Sekai 软件源码按 AGPL-3.0-only 开源（不附加额外强制署名条款），其中地形初态模块 crates/civ-atlas-terrain 移植自 guaner-334/civ-atlas，完整上游致谢与许可声明见仓库 LICENSE-AGPL-3.0 与 NOTICE-ATLAS.md。";

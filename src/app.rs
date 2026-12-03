@@ -4508,7 +4508,11 @@ impl TemplateApp {
                         .color(crate::ui::theme::rgb(p.ink_muted)),
                 );
                 ui.add_space(6.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.hyperlink_to("作品墙", text::SEKAI_SHOWCASE_URL);
+                    ui.label("·");
+                    ui.hyperlink_to("投稿作品", text::SEKAI_SHOWCASE_SUBMIT_URL);
+                    ui.label("·");
                     ui.hyperlink_to("GitHub 仓库", text::SEKAI_REPO_URL);
                     ui.label("·");
                     ui.hyperlink_to("在线体验（WebGPU）", text::SEKAI_PAGES_URL);

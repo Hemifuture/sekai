@@ -8,7 +8,9 @@
   <p>
     <a href="https://hemifuture.github.io/sekai/"><strong>在线体验（WebGPU）</strong></a>
     &nbsp;·&nbsp;
-    <a href="https://github.com/Hemifuture/sekai/releases"><strong>下载桌面版（Nightly）</strong></a>
+    <a href="https://github.com/Hemifuture/sekai/releases"><strong>下载桌面版（Releases）</strong></a>
+    &nbsp;·&nbsp;
+    <a href="docs/SHOWCASE.md"><strong>作品墙</strong></a>
     &nbsp;·&nbsp;
     <a href="#本地运行与构建"><strong>本地构建</strong></a>
     &nbsp;·&nbsp;
@@ -141,7 +143,7 @@ trunk serve --release
 | 设计规格 | [快速诊断气候](docs/superpowers/specs/2026-11-30-atlas-diagnostic-climate-design.md) · [单层真值与纯呈现 LOD](docs/superpowers/specs/2026-11-03-world-truth-scope-design.md) · [Civ Atlas 接入](docs/superpowers/specs/2026-11-01-civ-atlas-terrain-adoption-design.md) · [站点气候导出](docs/superpowers/specs/2026-10-26-site-climatology-export-design.md) · [作者配方闭环](docs/superpowers/specs/2026-09-30-phase-a-authoring-loop-design.md) |
 | 兼容与实测 | [配方版本与来源兼容](docs/atlas-recipe-compatibility.md) · [海岸连通修复实测](docs/superpowers/measurements/2026-11-18-connected-atlas-coast.md) · [水体效率实测](docs/superpowers/measurements/2026-11-18-atlas-water-efficiency.md) · [C2 气候建议实测](docs/superpowers/measurements/2026-11-18-c2-climate-advisories.md) · [整合验证记录](docs/superpowers/plans/2026-11-01-integration-validation.md) |
 
-## 作品使用与推荐署名
+## 作品墙与推荐署名
 
 你使用 Sekai 生成的地图画面与气候／矿藏数据，可以自由用于小说、跑团、世界观设定集、视频演示与独立游戏创作（无额外强制限制条款）。
 
@@ -151,7 +153,7 @@ trunk serve --release
 Map generated with Sekai (github.com/Hemifuture/sekai)
 ```
 
-如果你用 Sekai 创作了有趣的世界、模组或独立游戏，非常欢迎在 [GitHub Issues / Discussions](https://github.com/Hemifuture/sekai) 投稿或留言反馈，我们会整理收录展示。
+欢迎浏览 **[Sekai 作品墙（docs/SHOWCASE.md）](docs/SHOWCASE.md)** 查看实机演示世界与社区作品，也欢迎通过 **[一键投稿表单](https://github.com/Hemifuture/sekai/issues/new?template=showcase.yml)** 提交你用 Sekai 创作的世界、跑团地图或独立游戏，我们会整理收录展示。
 
 ## 开源许可与致谢
 

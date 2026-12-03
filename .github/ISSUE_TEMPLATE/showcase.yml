@@ -1,0 +1,85 @@
+name: 作品墙投稿 / Submit to Showcase
+description: 投稿你使用 Sekai 生成的世界地图、小说设定、跑团战役或独立游戏作品，收录至作品墙展示。
+title: "[作品墙] "
+labels: ["showcase"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        欢迎向 **Sekai 作品墙（Community Showcase）** 投稿！
+        请填写下方信息并附上地图截图，审核整理后将收录到 [`docs/SHOWCASE.md`](../../blob/main/docs/SHOWCASE.md) 展示。
+
+  - type: input
+    id: title
+    attributes:
+      label: 作品名称 / 世界名称
+      description: 例如：《雾海纪元》大陆志 / 某某跑团战役地图 / 独立游戏项目名
+      placeholder: 请填写作品或世界名称
+    validations:
+      required: true
+
+  - type: input
+    id: creator
+    attributes:
+      label: 创作者署名
+      description: 希望展示在作品墙上的作者名、B站 ID 或 GitHub 用户名
+      placeholder: 例如：@你的昵称
+    validations:
+      required: true
+
+  - type: dropdown
+    id: category
+    attributes:
+      label: 创作类型
+      options:
+        - 小说 / 世界观设定
+        - 跑团（TRPG）战役地图
+        - 独立游戏 / 模组
+        - 视频演示 / 制图分享
+        - 其他
+    validations:
+      required: true
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: 简介与使用方式
+      description: 简短介绍这个世界观、你在 Sekai 中主要用到了哪些图层（地形、气候、洋流、矿藏等）或后续二次加工方式
+      placeholder: 例如：使用 Sekai 标准档生成双大陆世界，结合柯本气候与主导成矿带设定了南北帝国的贸易与资源冲突……
+    validations:
+      required: true
+
+  - type: textarea
+    id: screenshot
+    attributes:
+      label: 作品截图（直接拖拽或粘贴图片）
+      description: 建议上传 1–2 张清晰截图（保留或隐藏右下角 Sekai 制图角标均可）
+      placeholder: 在此拖拽或粘贴 PNG / JPG 截图
+    validations:
+      required: true
+
+  - type: input
+    id: seed_or_recipe
+    attributes:
+      label: 复现种子 / 关键参数（选填）
+      description: 如果愿意分享同款世界，可填写根种子、格数、预设等（例如：Seed 27276201 · 36000 格 · 幻想世界矿藏）
+      placeholder: 选填，例如：Seed 27276201 · Standard · Civ Atlas
+    validations:
+      required: false
+
+  - type: input
+    id: link
+    attributes:
+      label: 作品链接（选填）
+      description: B站视频、Steam、Itch.io、小说主页、开源仓库或个人主页链接
+      placeholder: https://...
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: consent
+    attributes:
+      label: 展示确认
+      options:
+        - label: 我确认拥有所提交截图与文案的展示权限，并同意将其收录展示在 Sekai 仓库的 `docs/SHOWCASE.md` 与 `README.md` 作品墙中（随时可留言要求修改或撤下）。
+          required: true
