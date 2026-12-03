@@ -1,0 +1,20 @@
+//! Parallel human-geography contracts built read-only atop the published natural truth layer T.
+
+pub mod constants;
+mod fields;
+mod habitat;
+
+pub use constants::{
+    HABITABILITY_DISPLAY_MAX, HABITABILITY_THEORETICAL_MAX, HUMAN_HABITAT_MODEL_VERSION,
+    MAJOR_RIVER_DISCHARGE_M3_S, PASS_MIN_ELEVATION_M, PASS_MIN_RIDGE_PROMINENCE_M,
+    PASS_MIN_VALLEY_DROP_M, RIVER_DISCHARGE_REF_M3_S,
+};
+pub use fields::{
+    habitability_field_id, land_route_cost_field_id, register_human_habitat_schemas,
+};
+pub use habitat::{
+    biome_agricultural_base, biome_land_impedance, compute_land_edge_static_cost,
+    evaluate_cell_habitability, evaluate_cell_habitability_from_atlas, ocean_cell_is_ice_free,
+    river_freshwater_score, CellHabitInputs, HabitabilityEvaluation, HabitabilityVeto,
+    HabitatSnapshot, HabitatValidationError, MountainPass,
+};

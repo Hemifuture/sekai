@@ -1058,9 +1058,13 @@ pub fn potential_biome_field_id() -> FieldId {
 /// # Errors
 /// Returns an error if `plate_count` is outside `MIN_PLATE_COUNT..=MAX_PLATE_COUNT`
 /// or if shared schema metadata is inconsistent.
-pub fn atlas_field_registry(plate_count: u16) -> Result<FieldRegistry, NaturalFieldRegistryError> {
+/// Registers the natural Atlas field schemas onto an existing registry builder so
+/// higher layers can compose orthogonal domain schemas without `natural` depending on them.
+pub(crate) fn register_atlas_natural_schemas(
+    builder: &mut FieldRegistryBuilder,
+    plate_count: u16,
+) -> Result<(), NaturalFieldRegistryError> {
     validate_plate_count(plate_count)?;
-    let mut builder = FieldRegistryBuilder::new();
     for schema in current_surface_schemas()? {
         builder.register(schema)?;
     }
@@ -1155,6 +1159,18 @@ pub fn atlas_field_registry(plate_count: u16) -> Result<FieldRegistry, NaturalFi
     ] {
         builder.register(schema)?;
     }
+    Ok(())
+}
+
+/// Builds the formal field registry for the independent Civ Atlas current state.
+///
+/// # Errors
+///
+/// Returns an error if `plate_count` is outside `MIN_PLATE_COUNT..=MAX_PLATE_COUNT`
+/// or if shared schema metadata is inconsistent.
+pub fn atlas_field_registry(plate_count: u16) -> Result<FieldRegistry, NaturalFieldRegistryError> {
+    let mut builder = FieldRegistryBuilder::new();
+    register_atlas_natural_schemas(&mut builder, plate_count)?;
     Ok(builder.build()?)
 }
 

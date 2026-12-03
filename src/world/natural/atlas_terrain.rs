@@ -773,6 +773,14 @@ impl AtlasTerrainSnapshot {
         }
     }
 
+    /// Returns the initialized lake index covering `cell` if it is a lake site.
+    pub(crate) fn cell_lake_id(&self, cell: usize) -> Option<usize> {
+        match self.site_water.sites.get(cell).copied().flatten() {
+            Some(AtlasSiteBody::Lake { lake, .. }) => Some(lake),
+            _ => None,
+        }
+    }
+
     /// Maps each cell index to a canonical routing node so all cells of a multi-cell lake
     /// share one node during cartographic Horton main-stem river selection.
     pub(crate) fn lake_canonical_cells(&self) -> Vec<u32> {

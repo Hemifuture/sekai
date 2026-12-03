@@ -76,6 +76,7 @@ pub use evolved_tectonics::{
     MAX_TECTONIC_AUTHORITY_RELATIVE_BUDGET_ERROR, MAX_TECTONIC_CONTROL_RELATIVE_BUDGET_ERROR,
     MAX_TECTONIC_FORCING_RATE_MM_PER_YEAR,
 };
+pub(crate) use fields::register_atlas_natural_schemas;
 pub use fields::{
     annual_local_runoff_mm_field_id, atlas_field_registry, bedrock_kind_field_id,
     boundary_kind_field_id, boundary_strength_field_id, circulation_annual_evaporation_mm_field_id,
