@@ -1874,11 +1874,18 @@ fn prepare_overlay_for_state(
     if state.overlay_field().is_some() {
         record_preparation(|counts| counts.overlay += 1);
     }
+    // `DisplayRangeMode::Manual` is always anchored to the active fill field's
+    // document preference (e.g. elevation sea-level radius or habitability 0..=150)
+    // and must never clamp an unrelated edge or vector overlay to the fill's scale.
+    let overlay_range_mode = match state.range_mode() {
+        DisplayRangeMode::Manual(_) => DisplayRangeMode::Data,
+        other => other,
+    };
     state
         .overlay_field()
         .and_then(|field| catalog.get(field))
         .and_then(|entry| entry.view())
-        .map(|field| prepare_overlay(field, cell_count, edge_count, state.range_mode()))
+        .map(|field| prepare_overlay(field, cell_count, edge_count, overlay_range_mode))
         .transpose()
 }
 
@@ -2968,6 +2975,123 @@ mod vector_glyph_tests {
                     != world_changed.revisions().overlay_palette
                 && repeated_high.revisions().vector_glyphs
                     != world_changed.revisions().vector_glyphs
+        );
+    }
+
+    #[test]
+    fn fill_manual_range_preference_does_not_clamp_edge_overlay_scale() {
+        let surface = GeodesicVoronoiBuilder::build(&SphericalSpaceSpec {
+            radius: Meters::new(6_371_000.0).unwrap(),
+            target_cell_count: 42,
+        })
+        .unwrap();
+        let source = SphericalPresentationSource::new(
+            RootSeed::new(7),
+            SurfaceRef::for_spherical(&surface),
+            BuildResultHash::new([7; 32]),
+            1,
+        );
+        let cell_count = surface.cells().len();
+        let edge_count = surface.edges().len();
+        let fill_id = FieldId::new("test.manual", "fill", 1).unwrap();
+        let edge_id = FieldId::new("test.manual", "edge_cost", 1).unwrap();
+        let mut builder = FieldRegistryBuilder::new();
+        builder
+            .register(FieldSchema {
+                id: fill_id.clone(),
+                domain: FieldDomain::Cells,
+                value_type: FieldValueType::ScalarF32,
+                unit: FieldUnit::Unitless,
+                valid_range: Some(ValueRange::new(0.0, 228.0).unwrap()),
+                missing: MissingValuePolicy::Forbidden,
+                dependencies: Vec::new(),
+                category_labels: Default::default(),
+                display: FieldDisplayMetadata::new(
+                    "field.test.manual.fill",
+                    FieldPaletteHint::Sequential,
+                    1,
+                )
+                .unwrap(),
+            })
+            .unwrap();
+        builder
+            .register(FieldSchema {
+                id: edge_id.clone(),
+                domain: FieldDomain::Edges,
+                value_type: FieldValueType::ScalarF32,
+                unit: FieldUnit::Unitless,
+                valid_range: None,
+                missing: MissingValuePolicy::Forbidden,
+                dependencies: Vec::new(),
+                category_labels: Default::default(),
+                display: FieldDisplayMetadata::new(
+                    "field.test.manual.edge_cost",
+                    FieldPaletteHint::Sequential,
+                    0,
+                )
+                .unwrap(),
+            })
+            .unwrap();
+        let registry = builder.build().unwrap();
+        let mut fields = ExtensionFieldSet::new();
+        fields
+            .insert(
+                &registry,
+                fill_id.clone(),
+                FieldData::ScalarF32(vec![80.0; cell_count]),
+                &DomainSizes::new(cell_count, edge_count),
+            )
+            .unwrap();
+        let mut edge_values = vec![0.0_f32; edge_count];
+        edge_values[0] = 140.0;
+        edge_values[1] = 1800.0;
+        fields
+            .insert(
+                &registry,
+                edge_id.clone(),
+                FieldData::ScalarF32(edge_values),
+                &DomainSizes::new(cell_count, edge_count),
+            )
+            .unwrap();
+        let catalog = crate::view::FieldCatalog::from_extension_fields(&registry, &fields).unwrap();
+
+        let mut state = super::SphericalFieldDisplayState::default();
+        state.select_overlay(Some(edge_id));
+        let mut clock = crate::view::DisplayRevisionClock::default();
+        let layers = super::prepare_spherical_field_layers(
+            source,
+            &catalog,
+            cell_count,
+            edge_count,
+            &[],
+            Some(fill_id.clone()),
+            |id| {
+                (*id == fill_id).then(|| {
+                    crate::view::DisplayRangeMode::Manual(ValueRange::new(0.0, 150.0).unwrap())
+                })
+            },
+            &mut state,
+            &mut clock,
+        )
+        .unwrap();
+
+        assert_eq!(
+            layers
+                .fill()
+                .display_range()
+                .expect("scalar fill range")
+                .bounds(),
+            (0.0, 150.0)
+        );
+        let Some(super::PreparedSphericalOverlay::Edge(edge_overlay)) = layers.overlay() else {
+            panic!("expected edge overlay");
+        };
+        assert_eq!(
+            edge_overlay
+                .display_range()
+                .expect("scalar edge range")
+                .bounds(),
+            (0.0, 1800.0)
         );
     }
 }

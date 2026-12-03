@@ -3274,6 +3274,41 @@ pub fn show_spherical_hover_panel(
                 },
             );
 
+            // 1a. M1 Human Geography live attribution (shown directly under Location when
+            // CivAtlas human layer is available, so hover inspection gives immediate feedback).
+            if let Some(atlas_doc) = presentation.document().atlas() {
+                let human_rows = format_human_cell_rows(
+                    atlas_doc.snapshot(),
+                    atlas_doc.habitat(),
+                    CellId::from_raw(idx as u32),
+                );
+                if !human_rows.is_empty() {
+                    ui.add_space(2.0);
+                    theme::section_card(
+                        ui,
+                        Some(DomainAccent::Biome),
+                        Some("人文地理（M1）"),
+                        |ui| {
+                            egui::Grid::new("hover_human_m1_grid")
+                                .num_columns(2)
+                                .spacing([8.0, 2.0])
+                                .show(ui, |ui| {
+                                    for row in &human_rows {
+                                        metric_label(ui, row.label());
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(row.value()).size(11.0),
+                                            )
+                                            .wrap(),
+                                        );
+                                        ui.end_row();
+                                    }
+                                });
+                        },
+                    );
+                }
+            }
+
             // 1b. Plate Tectonics (shown when tectonic fields are published)
             let plate = category_label_at_index(&plate_id_field_id(), idx);
             let crust = category_label_at_index(&crust_kind_field_id(), idx);
@@ -4706,81 +4741,11 @@ fn build_spherical_inspector_model_with_diagnostics(
             if let Some(atlas_doc) = presentation.document().atlas() {
                 let atlas = atlas_doc.snapshot();
                 let habitat = atlas_doc.habitat();
-                if let Some(eval) =
-                    crate::world::human::evaluate_cell_habitability_from_atlas(atlas, cell)
-                {
-                    let pass = habitat.pass_at(cell);
-                    human_expanded_by_default = state.fill_field()
-                        == Some(&crate::world::human::habitability_field_id())
-                        || pass.is_some();
-                    if let Some(veto) = eval.veto {
-                        let reason = match veto {
-                            crate::world::human::HabitabilityVeto::OceanCell => "海洋格元",
-                            crate::world::human::HabitabilityVeto::PolarIceCap => {
-                                "EF 极地冰盖（不可居、不可陆行）"
-                            }
-                            crate::world::human::HabitabilityVeto::InsufficientDryLand => {
-                                "干地比例不足（≤ 5%）"
-                            }
-                        };
-                        human_rows.push(SphericalInspectorRow {
-                            label: "宜居度",
-                            value: format!("0.0（硬否决：{reason}）"),
-                        });
-                    } else {
-                        human_rows.push(SphericalInspectorRow {
-                            label: "宜居度",
-                            value: format!("{:.1}", eval.score),
-                        });
-                        human_rows.push(SphericalInspectorRow {
-                            label: "归因算式",
-                            value: format!(
-                                "max(0, ({:.1} 群落 + {:.1} 灌溉 + {:.1} 冲积 + {:.1} 滨水 − {:.1} 地形) × {:.2} 干地)",
-                                eval.biome_base,
-                                eval.river_irrigation,
-                                eval.alluvial_bonus,
-                                eval.waterfront_bonus,
-                                eval.relief_penalty,
-                                eval.dry_fraction,
-                            ),
-                        });
-                        let slope_text = match eval.mean_slope_m_per_km {
-                            Some(slope) => format!("{slope:.2} m/km"),
-                            None => "无陆邻坡样本（孤岛）".to_owned(),
-                        };
-                        human_rows.push(SphericalInspectorRow {
-                            label: "陆邻均坡",
-                            value: slope_text,
-                        });
-                        let mut tags = Vec::new();
-                        if eval.is_natural_harbor {
-                            tags.push("天然良港代理");
-                        }
-                        if eval.is_estuary {
-                            tags.push("入海河口");
-                        }
-                        if eval.borders_open_lake {
-                            tags.push("开敞淡水湖岸");
-                        } else if eval.borders_closed_lake {
-                            tags.push("内流闭湖岸");
-                        }
-                        if !tags.is_empty() {
-                            human_rows.push(SphericalInspectorRow {
-                                label: "区位特征",
-                                value: tags.join(" · "),
-                            });
-                        }
-                    }
-                    if let Some(pass) = pass {
-                        human_rows.push(SphericalInspectorRow {
-                            label: "山脉关隘",
-                            value: format!(
-                                "高程 {:.0} m｜双侧山脊 +{:.0} m｜双侧谷地 −{:.0} m",
-                                pass.elevation_m, pass.ridge_prominence_m, pass.valley_drop_m
-                            ),
-                        });
-                    }
-                }
+                let pass = habitat.pass_at(cell);
+                human_expanded_by_default = state.fill_field()
+                    == Some(&crate::world::human::habitability_field_id())
+                    || pass.is_some();
+                human_rows.extend(format_human_cell_rows(atlas, habitat, cell));
             }
         }
         Some(SelectedSurfaceEntity::Edge(edge)) => {
@@ -4909,6 +4874,81 @@ fn build_spherical_inspector_model_with_diagnostics(
         human_expanded_by_default,
         diagnostics,
     })
+}
+
+fn format_human_cell_rows(
+    atlas: &crate::world::natural::AtlasTerrainSnapshot,
+    habitat: &crate::world::human::HabitatSnapshot,
+    cell: CellId,
+) -> Vec<SphericalInspectorRow> {
+    let Some(eval) = crate::world::human::evaluate_cell_habitability_from_atlas(atlas, cell) else {
+        return Vec::new();
+    };
+    let mut rows = Vec::new();
+    if let Some(veto) = eval.veto {
+        let reason = match veto {
+            crate::world::human::HabitabilityVeto::OceanCell => "海洋格元",
+            crate::world::human::HabitabilityVeto::PolarIceCap => "EF 极地冰盖（不可居、不可陆行）",
+            crate::world::human::HabitabilityVeto::InsufficientDryLand => "干地比例不足（≤ 5%）",
+        };
+        rows.push(SphericalInspectorRow {
+            label: "宜居度",
+            value: format!("0.0（硬否决：{reason}）"),
+        });
+    } else {
+        rows.push(SphericalInspectorRow {
+            label: "宜居度",
+            value: format!("{:.1}", eval.score),
+        });
+        rows.push(SphericalInspectorRow {
+            label: "归因算式",
+            value: format!(
+                "max(0, ({:.1} 群落 + {:.1} 灌溉 + {:.1} 冲积 + {:.1} 滨水 − {:.1} 地形) × {:.2} 干地)",
+                eval.biome_base,
+                eval.river_irrigation,
+                eval.alluvial_bonus,
+                eval.waterfront_bonus,
+                eval.relief_penalty,
+                eval.dry_fraction,
+            ),
+        });
+        let slope_text = match eval.mean_slope_m_per_km {
+            Some(slope) => format!("{slope:.2} m/km"),
+            None => "无陆邻坡样本（孤岛）".to_owned(),
+        };
+        rows.push(SphericalInspectorRow {
+            label: "陆邻均坡",
+            value: slope_text,
+        });
+        let mut tags = Vec::new();
+        if eval.is_natural_harbor {
+            tags.push("天然良港代理");
+        }
+        if eval.is_estuary {
+            tags.push("入海河口");
+        }
+        if eval.borders_open_lake {
+            tags.push("开敞淡水湖岸");
+        } else if eval.borders_closed_lake {
+            tags.push("内流闭湖岸");
+        }
+        if !tags.is_empty() {
+            rows.push(SphericalInspectorRow {
+                label: "区位特征",
+                value: tags.join(" · "),
+            });
+        }
+    }
+    if let Some(pass) = habitat.pass_at(cell) {
+        rows.push(SphericalInspectorRow {
+            label: "山脉关隘",
+            value: format!(
+                "高程 {:.0} m｜双侧山脊 +{:.0} m｜双侧谷地 −{:.0} m",
+                pass.elevation_m, pass.ridge_prominence_m, pass.valley_drop_m
+            ),
+        });
+    }
+    rows
 }
 
 #[derive(Clone, Copy)]
