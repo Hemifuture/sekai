@@ -487,6 +487,94 @@ pub(crate) fn biome_basis(source: u32, temp: f32, rain: f64, extrapolated: bool)
     format!("来源格 {source} 的年均温 {temp:.1} °C，年降水 {rain:.1} mm。这组温雨值在 Whittaker–Ricklefs 图上{relation}。")
 }
 
+pub(crate) const fn localized_mineral_category(
+    category: crate::world::natural::MineralCategory,
+) -> &'static str {
+    use crate::world::natural::MineralCategory;
+    match category {
+        MineralCategory::Metal => "金属",
+        MineralCategory::Precious => "贵金属与宝石",
+        MineralCategory::Energy => "能源",
+        MineralCategory::Industrial => "化工与盐类",
+        MineralCategory::Fantasy => "奇幻矿藏",
+    }
+}
+
+pub(crate) const fn localized_mineral_domain(
+    domain: crate::world::natural::MineralDomain,
+) -> &'static str {
+    use crate::world::natural::MineralDomain;
+    match domain {
+        MineralDomain::LandOnly => "仅陆地",
+        MineralDomain::LandAndShelf => "陆地与浅海陆架",
+        MineralDomain::OceanOnly => "仅海洋",
+        MineralDomain::All => "陆海全域",
+    }
+}
+
+pub(crate) const fn localized_mineral_pattern(
+    pattern: crate::world::natural::MineralPattern,
+) -> &'static str {
+    use crate::world::natural::MineralPattern;
+    match pattern {
+        MineralPattern::Belt => "成矿带尺度",
+        MineralPattern::Basin => "盆地省尺度",
+        MineralPattern::Cluster => "矿区集群尺度",
+    }
+}
+
+pub(crate) const fn localized_mineral_grade(
+    grade: crate::world::natural::MineralGrade,
+) -> &'static str {
+    use crate::world::natural::MineralGrade;
+    match grade {
+        MineralGrade::Poor => "贫矿",
+        MineralGrade::Moderate => "中等",
+        MineralGrade::Rich => "富矿",
+        MineralGrade::Bonanza => "特富矿",
+    }
+}
+
+pub(crate) const fn localized_mineral_genesis(
+    genesis: crate::world::natural::MineralGenesis,
+) -> &'static str {
+    use crate::world::natural::MineralGenesis;
+    match genesis {
+        MineralGenesis::SubductionArc => "俯冲火山弧（上盘）",
+        MineralGenesis::CollisionOrogen => "碰撞造山带",
+        MineralGenesis::ContinentalRift => "大陆裂谷",
+        MineralGenesis::OceanicRidge => "洋中脊热液（VMS）",
+        MineralGenesis::VolcanicHotspot => "火山热点",
+        MineralGenesis::CratonShield => "古老克拉通地盾",
+        MineralGenesis::SedimentaryBasin => "沉积盆地（陆架/前陆）",
+        MineralGenesis::RiverPlacer => "河道冲积砂矿",
+        MineralGenesis::Meteoritic => "陨击异常（作者先验）",
+    }
+}
+
+pub(crate) const fn localized_mineral_preset(
+    preset: crate::world::natural::MineralPreset,
+) -> &'static str {
+    use crate::world::natural::MineralPreset;
+    match preset {
+        MineralPreset::RealisticEarth => "写实地球（8 种）",
+        MineralPreset::FantasyWorld => "幻想世界（13 种）",
+    }
+}
+
+pub(crate) const fn localized_mineral_category_short(
+    cat: crate::world::natural::MineralCategory,
+) -> &'static str {
+    use crate::world::natural::MineralCategory;
+    match cat {
+        MineralCategory::Metal => "金属",
+        MineralCategory::Precious => "贵重",
+        MineralCategory::Energy => "能源",
+        MineralCategory::Industrial => "化工",
+        MineralCategory::Fantasy => "奇幻",
+    }
+}
+
 #[cfg(test)]
 mod quality_advisory_tests {
     use super::*;

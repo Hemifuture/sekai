@@ -1,12 +1,11 @@
 //! Field document for the independently generated Atlas current state.
 
 use crate::ui::field::localization as text;
-use std::sync::Arc;
 
 use super::field_document::{owned_view_diagnostics, FieldDocument};
 use super::spherical_formation_display::FormationDisplayCache;
-use crate::engine::BuildOutcome;
-use crate::generators::natural::AtlasTerrainArtifact;
+use crate::engine::{BuildOutcome, PreparedArtifact};
+use crate::generators::natural::{AtlasMetallogenicEnvArtifact, AtlasTerrainArtifact};
 use crate::view::{
     DisplayRangeMode, FieldCatalog, FieldPayloadRef, FieldViewError, OwnedViewDiagnostic,
     SphericalPresentationSource,
@@ -26,7 +25,8 @@ use crate::world::spatial::{SphericalSurfaceSnapshot, SurfaceRef};
 
 /// Immutable current terrain, initialized water and current climate from one verified build.
 pub struct AtlasFieldDocument {
-    artifact: Arc<AtlasTerrainArtifact>,
+    artifact: PreparedArtifact<AtlasTerrainArtifact>,
+    metallogenic_env: PreparedArtifact<AtlasMetallogenicEnvArtifact>,
     source: SphericalPresentationSource,
     registry: FieldRegistry,
     cache: FormationDisplayCache,
@@ -42,9 +42,13 @@ impl AtlasFieldDocument {
         let provenance = outcome.verified_provenance().map_err(|e| e.to_string())?;
         let artifact = outcome
             .artifacts
-            .get::<AtlasTerrainArtifact>()
+            .get_prepared::<AtlasTerrainArtifact>()
             .map_err(|e| e.to_string())?;
-        let snapshot = artifact.snapshot();
+        let metallogenic_env = outcome
+            .artifacts
+            .get_prepared::<AtlasMetallogenicEnvArtifact>()
+            .map_err(|e| e.to_string())?;
+        let snapshot = artifact.get().snapshot();
         let surface = snapshot.surface();
         let params = snapshot.fine_terrain().coarse_terrain().params();
         if u64::from(params.seed) != provenance.root_seed().raw() {
@@ -91,6 +95,7 @@ impl AtlasFieldDocument {
         });
         let document = Self {
             artifact,
+            metallogenic_env,
             source,
             registry,
             cache,
@@ -106,7 +111,17 @@ impl AtlasFieldDocument {
 
     /// Returns the same final snapshot used for terrain, water, climate and picking.
     pub fn snapshot(&self) -> &AtlasTerrainSnapshot {
-        self.artifact.snapshot()
+        self.artifact.get().snapshot()
+    }
+    /// Returns the validated, pre-hashed engine terrain artifact for downstream mineral stage execution.
+    pub(super) fn terrain_artifact(&self) -> PreparedArtifact<AtlasTerrainArtifact> {
+        self.artifact.clone()
+    }
+    /// Returns the validated, pre-hashed terrain-derived metallogenic environment artifact.
+    pub(super) fn metallogenic_env_artifact(
+        &self,
+    ) -> PreparedArtifact<AtlasMetallogenicEnvArtifact> {
+        self.metallogenic_env.clone()
     }
     /// Returns the verified presentation identity.
     pub fn presentation_source(&self) -> SphericalPresentationSource {

@@ -86,8 +86,12 @@ pub use formation::{
     VOLCANIC_COVER_INFLUENCE_THRESHOLD,
 };
 pub use formation::{
-    atlas_terrain_graph, AtlasGenerationError, AtlasTerrainArtifact, AtlasTerrainGenerator,
-    AtlasTerrainRequest, AtlasTerrainRequestArtifact, AtlasTerrainStage, AtlasTerrainStageInputs,
+    atlas_minerals_graph, atlas_terrain_graph, generate_atlas_minerals,
+    generate_atlas_minerals_preview, AtlasGenerationError, AtlasMetallogenicEnvArtifact,
+    AtlasMetallogenicEnvStage, AtlasMetallogenicEnvironment, AtlasMineralsArtifact,
+    AtlasMineralsStage, AtlasTerrainArtifact, AtlasTerrainGenerator, AtlasTerrainRequest,
+    AtlasTerrainRequestArtifact, AtlasTerrainStage, AtlasTerrainStageInputs,
+    MineralCatalogRequestArtifact,
 };
 pub(crate) use formation::{
     validate_climate_work_domain_maps_against, validate_climate_work_domain_reconstruction,

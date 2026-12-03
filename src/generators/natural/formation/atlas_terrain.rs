@@ -10,6 +10,7 @@ mod coast_regression;
 mod diagnostic_climate;
 mod geometry;
 mod lakes;
+pub(crate) mod minerals;
 mod runoff;
 
 use crate::engine::{
@@ -392,12 +393,14 @@ impl Stage for AtlasTerrainStage {
         })
     }
 }
-/// Independent source graph; it never requests or fabricates a P2/P3 artifact.
+/// Independent source graph; builds the atomic Atlas terrain/climate state and its
+/// terrain-derived metallogenic environment stage without coupling to editable world-data catalogs.
 /// Returns the engine's graph-validation error if its static declaration is inconsistent.
 pub fn atlas_terrain_graph() -> Result<StageGraph, GraphError> {
     StageGraphBuilder::new()
         .external::<AtlasTerrainRequestArtifact>()
         .stage(AtlasTerrainStage)
+        .stage(minerals::AtlasMetallogenicEnvStage)
         .build()
 }
 

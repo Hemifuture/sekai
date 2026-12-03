@@ -384,6 +384,23 @@ impl BuildArtifacts {
         })
     }
 
+    /// Returns a validated, already-hashed [`PreparedArtifact`] handle for reuse as an
+    /// external input to a downstream stage graph without re-validating or cloning payload data.
+    pub fn get_prepared<T: Artifact>(&self) -> Result<PreparedArtifact<T>, ArtifactError> {
+        let stored = self.entries.get(&T::KEY).ok_or(ArtifactError::Missing {
+            artifact_key: T::KEY,
+        })?;
+        if !stored.value.is::<T>() {
+            return Err(ArtifactError::TypeMismatch {
+                artifact_key: T::KEY,
+            });
+        }
+        Ok(PreparedArtifact {
+            stored: stored.clone(),
+            artifact: PhantomData,
+        })
+    }
+
     /// Returns the semantic content hash for a stored typed artifact.
     pub fn hash<T: Artifact>(&self) -> Result<ContentHash, ArtifactError> {
         ArtifactType::of::<T>().hash_in(self)

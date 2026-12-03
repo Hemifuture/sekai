@@ -586,11 +586,11 @@ impl TemplateApp {
             }
             .into(),
         );
-        let stamp = self.authoring.capture_save();
+        let stamp = self.authoring.capture_build_stamp();
         self.pending_open_build = Some(PendingOpenBuild {
             timing,
             epoch: stamp.epoch,
-            recipe_id: stamp.recipe_id,
+            recipe_id: stamp.terrain_recipe_id,
         });
     }
 
@@ -931,10 +931,11 @@ impl TemplateApp {
             );
         });
         if let Some(token) = self.published_world_token {
-            let stamp = self.authoring.capture_save();
+            let build_stamp = self.authoring.capture_build_stamp();
             let (map_text, map_accent) = if self.input_edit.is_some()
-                || token.epoch != stamp.epoch
-                || token.recipe_id != stamp.recipe_id
+                || self.preview_minerals.is_some()
+                || token.epoch != build_stamp.epoch
+                || token.recipe_id != build_stamp.terrain_recipe_id
             {
                 (
                     "参数已修改，地图仍为上次有效结果",

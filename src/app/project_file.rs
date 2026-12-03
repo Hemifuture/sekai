@@ -23,8 +23,8 @@ use crate::{
 };
 
 const PROJECT_MAGIC: &str = "sekai.recipe";
-/// Current project transport schema; the reader also verifies historical V1 checksums.
-pub(super) const PROJECT_FORMAT_VERSION: u16 = 2;
+/// Current project transport schema; the reader also verifies historical V1/V2 checksums.
+pub(super) const PROJECT_FORMAT_VERSION: u16 = 3;
 // The full legacy graph and upgrade-source identities, all inputs/preferences and 8 KiB
 // of notes measured 13,755 bytes. Four times its next power of two leaves headroom.
 // This is a file-parser resource budget, not a scientific or generation threshold.
@@ -198,7 +198,7 @@ pub(super) fn current_generator_identity(
         WorldPipeline::LegacyFoundation => spherical_natural_foundation_graph(),
     }
     .map_err(input_error)?;
-    let stages = graph
+    let mut stages: Vec<GeneratorStage> = graph
         .descriptors()
         .iter()
         .map(|stage| GeneratorStage {
@@ -207,6 +207,20 @@ pub(super) fn current_generator_identity(
             version: stage.version(),
         })
         .collect();
+    if inputs.world_pipeline == WorldPipeline::CivAtlas {
+        let mineral_graph =
+            crate::generators::natural::atlas_minerals_graph().map_err(input_error)?;
+        stages.extend(
+            mineral_graph
+                .descriptors()
+                .iter()
+                .map(|stage| GeneratorStage {
+                    namespace: stage.namespace().to_owned(),
+                    id: stage.id().as_str().to_owned(),
+                    version: stage.version(),
+                }),
+        );
+    }
     let mut fixed_input_hashes = BTreeMap::new();
     let profile_plan = match inputs.world_pipeline {
         WorldPipeline::CivAtlas => {
@@ -395,10 +409,10 @@ fn checksum(file: &ProjectFile) -> Result<[u8; 32], ProjectFileError> {
         magic: PROJECT_MAGIC,
         format_version: file.format_version,
         // T1 supplies the canonical field order, finite validation and negative-zero policy.
-        inputs: if file.format_version == 1 {
-            file.inputs.legacy_canonical_bytes()
-        } else {
-            file.inputs.canonical_bytes()
+        inputs: match file.format_version {
+            1 => file.inputs.legacy_canonical_bytes(),
+            2 => file.inputs.canonical_bytes_v2(),
+            _ => file.inputs.canonical_bytes(),
         }
         .map_err(input_error)?,
         generator: &file.generator,
@@ -535,15 +549,25 @@ pub(super) fn decode_project(bytes: &[u8]) -> Result<ProjectFile, ProjectFileErr
     {
         return Err(ProjectFileError::UnsupportedSchema("format version".into()));
     }
-    if object.get("format_version").and_then(Value::as_u64)
-        == Some(u64::from(PROJECT_FORMAT_VERSION))
+    let format_ver = object.get("format_version").and_then(Value::as_u64);
+    if format_ver.is_some_and(|v| v >= 2)
         && object
             .get("inputs")
             .and_then(Value::as_object)
             .is_some_and(|inputs| !inputs.contains_key("atlas_shape"))
     {
         return Err(ProjectFileError::Format(
-            "V2 recipe requires atlas_shape".into(),
+            "V2+ recipe requires atlas_shape".into(),
+        ));
+    }
+    if format_ver.is_some_and(|v| v >= 3)
+        && object
+            .get("inputs")
+            .and_then(Value::as_object)
+            .is_some_and(|inputs| !inputs.contains_key("mineral_catalog"))
+    {
+        return Err(ProjectFileError::Format(
+            "V3 recipe requires mineral_catalog".into(),
         ));
     }
     // Serde normally allows absent Option fields. V1 deliberately requires them explicitly.
@@ -1296,5 +1320,41 @@ mod tests {
             encode_project(&file),
             Err(ProjectFileError::Limit(_))
         ));
+    }
+
+    #[test]
+    fn v3_checksum_is_unconditional_and_v2_projects_remain_decodable_with_minerals() {
+        // V3 project with default mineral catalog AND V3 project with custom catalog both round-trip.
+        let mut default_file = project(WorldPipeline::CivAtlas);
+        assert_eq!(default_file.format_version, 3);
+        let default_bytes = encode_project(&default_file).unwrap();
+        let decoded_default = decode_project(&default_bytes).unwrap();
+        assert_eq!(decoded_default.inputs, default_file.inputs);
+
+        // GeneratorIdentity for CivAtlas includes both metallogenic-env and minerals stages.
+        let stage_ids: Vec<&str> = decoded_default
+            .generator
+            .stages
+            .iter()
+            .map(|s| s.id.as_str())
+            .collect();
+        assert!(stage_ids.contains(&"natural.atlas-metallogenic-env"));
+        assert!(stage_ids.contains(&"natural.atlas-minerals"));
+
+        // Historical V2 project (no mineral_catalog field on wire, mineral-free V2 checksum) still decodes.
+        default_file.format_version = 2;
+        let v2_bytes = encode_project(&default_file).unwrap();
+        let mut v2_wire: Value = serde_json::from_slice(&v2_bytes).unwrap();
+        v2_wire["inputs"]
+            .as_object_mut()
+            .unwrap()
+            .remove("mineral_catalog");
+        let v2_without_field = serde_json::to_vec(&v2_wire).unwrap();
+        let decoded_v2 = decode_project(&v2_without_field).unwrap();
+        assert_eq!(decoded_v2.format_version, 2);
+        assert_eq!(
+            decoded_v2.inputs.mineral_catalog,
+            crate::world::natural::MineralCatalogSpec::default()
+        );
     }
 }

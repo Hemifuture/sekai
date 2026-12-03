@@ -2,6 +2,11 @@
 
 mod atlas_terrain;
 mod causal;
+pub use atlas_terrain::minerals::{
+    atlas_minerals_graph, generate_atlas_minerals, generate_atlas_minerals_preview,
+    AtlasMetallogenicEnvArtifact, AtlasMetallogenicEnvStage, AtlasMetallogenicEnvironment,
+    AtlasMineralsArtifact, AtlasMineralsStage, MineralCatalogRequestArtifact,
+};
 pub use atlas_terrain::{
     atlas_terrain_graph, AtlasGenerationError, AtlasTerrainArtifact, AtlasTerrainGenerator,
     AtlasTerrainRequest, AtlasTerrainRequestArtifact, AtlasTerrainStage, AtlasTerrainStageInputs,

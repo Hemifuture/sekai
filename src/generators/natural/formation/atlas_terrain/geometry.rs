@@ -86,6 +86,7 @@ struct CellQuadrature {
     exposed: f64,
     dry_area: f64,
     ocean_area: f64,
+    shelf_ocean_area: f64,
     lake_area: f64,
     ocean_volume: f64,
     lake_volume: f64,
@@ -161,6 +162,10 @@ fn integrate_cell(
             SurfaceWaterKind::Ocean => {
                 out.ocean_area += area;
                 out.ocean_volume += volume;
+                let depth_m = level.map_or(0.0, |level| (level - bed).max(0.0));
+                if depth_m <= crate::world::natural::CONTINENTAL_SHELF_MAX_DEPTH_M {
+                    out.shelf_ocean_area += area;
+                }
             }
             SurfaceWaterKind::Lake => {
                 let lake = lake.expect("lake samples name their lake");
@@ -327,6 +332,7 @@ pub(super) fn build_geometry(
         bed_elevation_m: mean(|q| q.bed),
         exposed_elevation_m: mean(|q| q.exposed),
         ocean_fraction: mean(|q| q.ocean_area),
+        shelf_ocean_fraction: mean(|q| q.shelf_ocean_area),
         lake_fraction: mean(|q| q.lake_area),
         dry_fraction: mean(|q| q.dry_area),
         ocean_volume_m3: cells.iter().map(|q| q.ocean_volume).collect(),
@@ -405,6 +411,7 @@ fn build_tectonic_fields(
     if plate_id.len() != n
         || continental.len() != n
         || terrain.volcanic_influence().len() != n
+        || terrain.subduction_arc_influence().len() != n
         || omegas.len() != usize::from(plate_count)
     {
         return Err(AtlasGenerationError::Geometry(
@@ -473,6 +480,7 @@ fn build_tectonic_fields(
         boundary_kind,
         boundary_strength,
         volcanic_influence: terrain.volcanic_influence().to_vec(),
+        subduction_arc_influence: terrain.subduction_arc_influence().to_vec(),
     })
 }
 

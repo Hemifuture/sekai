@@ -8,7 +8,7 @@ pub use atlas_terrain::{
     AtlasTectonicFields, AtlasTerrainSnapshot, AtlasTerrainValidationError,
     ATLAS_BOUNDARY_CONVERGENCE_THRESHOLD, ATLAS_BOUNDARY_STRENGTH_SCALE, ATLAS_CURRENT_VERSION,
     ATLAS_FINE_SCALE, ATLAS_PLATE_VELOCITY_SCALE_CM_PER_YEAR, ATLAS_SUPPORT_DEPTH,
-    ATLAS_TERRAIN_MODEL_VERSION,
+    ATLAS_TERRAIN_MODEL_VERSION, CONTINENTAL_SHELF_MAX_DEPTH_M,
 };
 pub(crate) use biome::classify_koppen_peel_2007;
 mod climate;
@@ -29,6 +29,7 @@ mod hydro_erosion_spec;
 mod hydrology;
 mod hypsometry;
 mod mantle;
+mod minerals;
 mod primary_relief;
 mod profile;
 mod quality;
@@ -149,16 +150,17 @@ pub use global_circulation::{
     lcl_adjusted_orographic_condensation_kg_m2_s, linearized_outgoing_longwave_w_m2,
     p4_seasonal_storage_heat_capacities_j_m2_k, planetary_albedo_from_surface,
     raw_orographic_condensation_kg_m2_s, saturation_specific_humidity_kg_kg,
-    sea_ice_heat_exchange_fraction, seasonal_storage_equilibrium_temperature_c,
+    sea_ice_heat_exchange_fraction, seasonal_storage_equilibrium_temperature_c, unep_aridity_index,
     water_cycle_relative_imbalance, ClimateBudgetReport, ClimateCapabilityAvailability,
     ClimateCapabilityError, ClimateCapabilityId, ClimateCapabilitySet, ClimateCheckpoint,
     ClimateCheckpointError, ClimateLayerExchangeSpec, ClimateLayerLayout, ClimateLayerLayoutError,
     ClimateLayerRole, ClimateLayerSpec, ClimateModelProfile, ClimateQuantizationId,
     ClimateRemapReport, ClimateReportError, ClimateSolveReport, ClimateWorkDomainSnapshot,
     ClimateWorkDomainValidationError, GlobalCirculationFields, GlobalCirculationSnapshot,
-    GlobalCirculationValidationError, ProductionIntegratorId, BULK_MOISTURE_TRANSFER_COEFFICIENT,
-    CERES_EBAF_ABSORBED_SHORTWAVE_GLOBAL_MEAN_W_M2, CERES_EBAF_INCOMING_SHORTWAVE_GLOBAL_MEAN_W_M2,
-    CERES_EBAF_OUTGOING_LONGWAVE_GLOBAL_MEAN_W_M2, CERES_EBAF_REFLECTED_SHORTWAVE_GLOBAL_MEAN_W_M2,
+    GlobalCirculationValidationError, ProductionIntegratorId, UnepAridityIndex,
+    BULK_MOISTURE_TRANSFER_COEFFICIENT, CERES_EBAF_ABSORBED_SHORTWAVE_GLOBAL_MEAN_W_M2,
+    CERES_EBAF_INCOMING_SHORTWAVE_GLOBAL_MEAN_W_M2, CERES_EBAF_OUTGOING_LONGWAVE_GLOBAL_MEAN_W_M2,
+    CERES_EBAF_REFLECTED_SHORTWAVE_GLOBAL_MEAN_W_M2,
     CERES_EBAF_SURFACE_UP_LONGWAVE_GLOBAL_MEAN_W_M2, CERES_EBAF_TOA_NET_RADIATION_GLOBAL_MEAN_W_M2,
     CLIMATE_CHECKPOINT_SCHEMA_V2, CLIMATE_LAYER_LAYOUT_SCHEMA_V1,
     CLIMATE_OROGRAPHIC_LAPSE_RATE_C_PER_M, CLIMATE_WORK_DOMAIN_SCHEMA_V1,
@@ -253,6 +255,26 @@ pub use hypsometry::{
 pub use mantle::{
     Hotspot, MantleSnapshot, MantleValidationError, HEAT_FLOW_MAX_MW_M2, HEAT_FLOW_MIN_MW_M2,
     MANTLE_SNAPSHOT_SCHEMA_V1, MAX_HOTSPOT_STRENGTH_PERMILLE, MIN_HOTSPOT_STRENGTH_PERMILLE,
+};
+pub use minerals::{
+    MineralAffinities, MineralCatalogSpec, MineralCategory, MineralDeposit, MineralDomain,
+    MineralGenesis, MineralGrade, MineralLayerSnapshot, MineralLayerValidationError,
+    MineralPattern, MineralPreset, MineralSpec, MineralSpecError, MineralSpecField,
+    MAX_DEPOSITS_PER_SPECIES, MAX_MINERAL_CATALOG_JSON_BYTES, MAX_MINERAL_ID_LEN,
+    MAX_MINERAL_NAME_CHARS, MAX_MINERAL_SPECIES, METALLOGENIC_ENV_VERSION,
+    MINERAL_ACTIVE_MARGIN_CRATON_DECAY_KM, MINERAL_BOUNDARY_DECAY_MIN_INFLUENCE,
+    MINERAL_CATALOG_SCHEMA_VERSION, MINERAL_COLLISION_OROGEN_DECAY_KM,
+    MINERAL_CONTINENTAL_RIFT_DECAY_KM, MINERAL_FORELAND_BASIN_DECAY_KM,
+    MINERAL_GRADE_BONANZA_THRESHOLD, MINERAL_GRADE_MODERATE_THRESHOLD,
+    MINERAL_GRADE_RICH_THRESHOLD, MINERAL_METEORITIC_IMPACT_THRESHOLD, MINERAL_MODEL_VERSION,
+    MINERAL_OCEANIC_RIDGE_DECAY_KM, MINERAL_PATTERN_BASIN_FREQ, MINERAL_PATTERN_BELT_FREQ,
+    MINERAL_PATTERN_CLUSTER_FREQ, MINERAL_PLACER_DISCHARGE_SCALE_M3_S,
+    MINERAL_PLACER_MIN_DISCHARGE_M3_S, MINERAL_PLACER_TRANSPORT_DECAY_KM,
+    MINERAL_PROVINCE_MODULATION_FLOOR, MINERAL_PROVINCE_MODULATION_SPAN,
+    MINERAL_SAMPLING_SUITABILITY_EXPONENT, MINERAL_SEDIMENTARY_FLAT_SLOPE_DEG,
+    MINERAL_SEDIMENTARY_LOW_ELEVATION_M, MINERAL_SEDIMENTARY_MAX_ELEVATION_M,
+    MINERAL_SEDIMENTARY_STEEP_SLOPE_DEG, MINERAL_SIZE_INDEX_MAX, MINERAL_SIZE_INDEX_MIN,
+    MINERAL_SIZE_LOGNORMAL_MEDIAN, MINERAL_SIZE_LOGNORMAL_SIGMA,
 };
 pub use primary_relief::{
     constraint_status, effective_crust_density_kg_m3, land_fraction_constraint_tolerance,

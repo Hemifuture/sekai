@@ -20,7 +20,7 @@ use crate::world::natural::SurfaceWaterKind;
 use crate::world::spatial::UnitVector3;
 use crate::world::CellId;
 
-use super::field::localization::localized_field_key;
+use super::field::localization::{self as text, localized_field_key};
 use super::theme::{self, DomainAccent};
 
 /// Product copy for the display-only animation speed control.
@@ -557,12 +557,19 @@ impl SphericalCanvasState {
         std::mem::replace(&mut self.composite_dirty, false)
     }
 
-    /// Marks the composite/isoline GPU buffers for refresh (e.g. after world replacement).
+    /// Marks the composite/isoline GPU buffers for refresh and clears live/pinned probes
+    /// (used when the underlying world surface changes).
     pub fn mark_composite_dirty(&mut self) {
         self.composite_dirty = true;
         self.hovered_cell = None;
         self.hovered_direction = None;
         self.last_probed_cell = None;
+    }
+
+    /// Marks only the composite overlay GPU buffer for refresh without clearing the
+    /// user's hovered or pinned probe cell.
+    pub fn mark_overlay_dirty(&mut self) {
+        self.composite_dirty = true;
     }
 
     /// Returns `(cell, direction, is_live_hover)` for the hover inspector panel.
@@ -1386,6 +1393,22 @@ impl SphericalCanvasOutput {
     }
 }
 
+/// Canvas-side display state for the mineral deposit view, owned cleanly by the UI
+/// layer so `ui` never depends on `app` editor state.
+#[derive(Debug, Clone, Default)]
+pub struct MineralViewState {
+    /// Whether the top-bar "矿藏" quick view and subribbon are active.
+    pub mineral_mode: bool,
+    /// Whether discrete mineral deposit markers are painted on the map/globe.
+    pub show_deposits: bool,
+    /// Whether the continuous mineral potential heatmap is composited onto the map/globe.
+    pub show_heatmap: bool,
+    /// Optional category filter applied identically to markers, heatmap, and hover inspector.
+    pub category_filter: Option<crate::world::natural::MineralCategory>,
+    /// Optional focused species stable ASCII ID.
+    pub focused_species_id: Option<String>,
+}
+
 /// Allocates the canvas and collects input without capturing a deferred GPU packet yet.
 ///
 /// The caller must publish [`SphericalCanvasOutput::into_actions`] before calling
@@ -1394,6 +1417,17 @@ pub fn interact_spherical_canvas(
     ui: &mut egui::Ui,
     presentation: &PublishedSphericalPresentation,
     state: &mut SphericalCanvasState,
+) -> SphericalCanvasOutput {
+    interact_spherical_canvas_with_minerals(ui, presentation, state, None, None)
+}
+
+/// Allocates the canvas with optional mineral-view toolbar chips and subribbon controls.
+pub(crate) fn interact_spherical_canvas_with_minerals(
+    ui: &mut egui::Ui,
+    presentation: &PublishedSphericalPresentation,
+    state: &mut SphericalCanvasState,
+    minerals: Option<&crate::world::natural::MineralLayerSnapshot>,
+    mut mineral_view: Option<&mut MineralViewState>,
 ) -> SphericalCanvasOutput {
     let mut actions = Vec::new();
     let p = theme::palette(ui);
@@ -1425,12 +1459,27 @@ pub fn interact_spherical_canvas(
                         }
                     }
                 });
-                show_quick_overlay_bar(ui, presentation, state, &mut actions);
+                show_quick_overlay_bar(
+                    ui,
+                    presentation,
+                    state,
+                    &mut actions,
+                    minerals.is_some(),
+                    mineral_view.as_deref_mut(),
+                );
             });
         });
 
     // Tier 2: Compact contextual sub-ribbon (active theme sub-modes + 1-12 month season + flows).
-    show_contextual_subribbon(ui, presentation, state, &mut actions);
+    if let (Some(layer), Some(m_view)) = (minerals, mineral_view) {
+        if m_view.mineral_mode {
+            show_mineral_subribbon(ui, state, layer, m_view);
+        } else {
+            show_contextual_subribbon(ui, presentation, state, &mut actions);
+        }
+    } else {
+        show_contextual_subribbon(ui, presentation, state, &mut actions);
+    }
 
     let desired_size = ui.available_size();
     let (rect, response) = ui.allocate_exact_size(desired_size, egui::Sense::click_and_drag());
@@ -1658,8 +1707,10 @@ fn composite_layer_available(
 fn show_quick_overlay_bar(
     ui: &mut egui::Ui,
     presentation: &PublishedSphericalPresentation,
-    state: &SphericalCanvasState,
+    state: &mut SphericalCanvasState,
     actions: &mut Vec<SphericalCanvasAction>,
+    has_minerals: bool,
+    mut mineral_view: Option<&mut MineralViewState>,
 ) {
     use crate::world::natural::*;
     let Ok(catalog) = presentation.document().catalog_for_ui() else {
@@ -1699,7 +1750,8 @@ fn show_quick_overlay_bar(
     let asr_id = circulation_mean_absorbed_shortwave_w_m2_field_id();
     let olr_id = circulation_mean_outgoing_longwave_w_m2_field_id();
 
-    let cur_fill = state.field_state().fill_field();
+    let cur_fill = state.field_state().fill_field().cloned();
+    let cur_fill = cur_fill.as_ref();
     let is_terrain =
         matches!(cur_fill, Some(f) if *f == elev_id || *f == slope_id || *f == water_id);
     let is_tectonics =
@@ -1710,67 +1762,201 @@ fn show_quick_overlay_bar(
     let is_ocean = matches!(cur_fill, Some(f) if *f == sst_anom || *f == ssh_anom);
     let is_rad = matches!(cur_fill, Some(f) if *f == albedo_id || *f == asr_id || *f == olr_id);
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum QuickView {
+        Terrain,
+        Tectonics,
+        Minerals,
+        Koppen,
+        Biome,
+        Temp,
+        Rain,
+        Wind,
+        Ocean,
+        Radiation,
+        Other,
+    }
+
+    let mineral_active = mineral_view.as_ref().is_some_and(|m| m.mineral_mode);
+    let active_view = if mineral_active {
+        QuickView::Minerals
+    } else if is_terrain {
+        QuickView::Terrain
+    } else if is_tectonics {
+        QuickView::Tectonics
+    } else if cur_fill == Some(&koppen_id) {
+        QuickView::Koppen
+    } else if cur_fill == Some(&biome_id) {
+        QuickView::Biome
+    } else if is_temp {
+        QuickView::Temp
+    } else if is_rain {
+        QuickView::Rain
+    } else if is_wind {
+        QuickView::Wind
+    } else if is_ocean {
+        QuickView::Ocean
+    } else if is_rad {
+        QuickView::Radiation
+    } else {
+        QuickView::Other
+    };
+    let mut next_view: Option<QuickView> = None;
+
     ui.separator();
     if has(&elev_id)
-        && theme::domain_chip(ui, is_terrain, "高程", DomainAccent::Terrain).clicked()
-        && !is_terrain
+        && theme::domain_chip(
+            ui,
+            active_view == QuickView::Terrain,
+            "高程",
+            DomainAccent::Terrain,
+        )
+        .clicked()
+        && active_view != QuickView::Terrain
     {
-        push_quick_view(actions, elev_id, None);
+        next_view = Some(QuickView::Terrain);
+        push_quick_view(actions, elev_id.clone(), None);
     }
     if has(&plate_id)
-        && theme::domain_chip(ui, is_tectonics, "构造", DomainAccent::Warn).clicked()
-        && !is_tectonics
+        && theme::domain_chip(
+            ui,
+            active_view == QuickView::Tectonics,
+            "构造",
+            DomainAccent::Warn,
+        )
+        .clicked()
+        && active_view != QuickView::Tectonics
     {
+        next_view = Some(QuickView::Tectonics);
         push_quick_view(actions, plate_id, has(&boundary_id).then_some(boundary_id));
+    }
+    if has_minerals {
+        if let Some(m_view) = mineral_view.as_deref_mut() {
+            if theme::domain_chip(
+                ui,
+                active_view == QuickView::Minerals,
+                "矿藏",
+                DomainAccent::Primary,
+            )
+            .clicked()
+            {
+                if active_view == QuickView::Minerals {
+                    // Clicking active "矿藏" toggles cleanly back out of mineral mode.
+                    next_view = Some(QuickView::Terrain);
+                } else {
+                    m_view.mineral_mode = true;
+                    m_view.show_deposits = true;
+                    m_view.show_heatmap = true;
+                    if has(&elev_id) && cur_fill != Some(&elev_id) {
+                        push_quick_view(actions, elev_id, None);
+                    }
+                    state.mark_overlay_dirty();
+                }
+            }
+        }
     }
     if has(&koppen_id)
         && theme::domain_chip(
             ui,
-            cur_fill == Some(&koppen_id),
+            active_view == QuickView::Koppen,
             "柯本",
             DomainAccent::Climate,
         )
         .clicked()
+        && active_view != QuickView::Koppen
     {
+        next_view = Some(QuickView::Koppen);
         push_quick_view(actions, koppen_id, None);
     }
     if has(&biome_id)
-        && theme::domain_chip(ui, cur_fill == Some(&biome_id), "植被", DomainAccent::Biome)
-            .clicked()
+        && theme::domain_chip(
+            ui,
+            active_view == QuickView::Biome,
+            "植被",
+            DomainAccent::Biome,
+        )
+        .clicked()
+        && active_view != QuickView::Biome
     {
+        next_view = Some(QuickView::Biome);
         push_quick_view(actions, biome_id, None);
     }
     if has(&temp_mean)
-        && theme::domain_chip(ui, is_temp, "气温", DomainAccent::Temp).clicked()
-        && !is_temp
+        && theme::domain_chip(
+            ui,
+            active_view == QuickView::Temp,
+            "气温",
+            DomainAccent::Temp,
+        )
+        .clicked()
+        && active_view != QuickView::Temp
     {
+        next_view = Some(QuickView::Temp);
         push_quick_view(actions, temp_mean, None);
     }
     if has(&rain_ann)
-        && theme::domain_chip(ui, is_rain, "降水", DomainAccent::Hydro).clicked()
-        && !is_rain
+        && theme::domain_chip(
+            ui,
+            active_view == QuickView::Rain,
+            "降水",
+            DomainAccent::Hydro,
+        )
+        .clicked()
+        && active_view != QuickView::Rain
     {
+        next_view = Some(QuickView::Rain);
         push_quick_view(actions, rain_ann, None);
     }
     if has(&monsoon_id)
         && has(&wind_jul)
-        && theme::domain_chip(ui, is_wind, "风场", DomainAccent::Wind).clicked()
-        && !is_wind
+        && theme::domain_chip(
+            ui,
+            active_view == QuickView::Wind,
+            "风场",
+            DomainAccent::Wind,
+        )
+        .clicked()
+        && active_view != QuickView::Wind
     {
+        next_view = Some(QuickView::Wind);
         push_quick_view(actions, monsoon_id, Some(wind_jul));
     }
     if has(&sst_anom)
         && has(&ocean_curr)
-        && theme::domain_chip(ui, is_ocean, "洋流", DomainAccent::Ocean).clicked()
-        && !is_ocean
+        && theme::domain_chip(
+            ui,
+            active_view == QuickView::Ocean,
+            "洋流",
+            DomainAccent::Ocean,
+        )
+        .clicked()
+        && active_view != QuickView::Ocean
     {
+        next_view = Some(QuickView::Ocean);
         push_quick_view(actions, sst_anom, Some(ocean_curr));
     }
     if has(&albedo_id)
-        && theme::domain_chip(ui, is_rad, "辐射", DomainAccent::Ice).clicked()
-        && !is_rad
+        && theme::domain_chip(
+            ui,
+            active_view == QuickView::Radiation,
+            "辐射",
+            DomainAccent::Ice,
+        )
+        .clicked()
+        && active_view != QuickView::Radiation
     {
+        next_view = Some(QuickView::Radiation);
         push_quick_view(actions, albedo_id, None);
+    }
+    if next_view.is_some_and(|v| v != QuickView::Minerals) {
+        if let Some(m_view) = mineral_view.as_deref_mut() {
+            let was_active = m_view.mineral_mode || m_view.show_heatmap;
+            m_view.mineral_mode = false;
+            m_view.show_heatmap = false;
+            if was_active {
+                state.mark_overlay_dirty();
+            }
+        }
     }
 
     ui.separator();
@@ -1856,7 +2042,110 @@ fn show_quick_overlay_bar(
         {
             actions.push(SphericalCanvasAction::SetGraticuleVisible(grat));
         }
+        if let Some(m_view) = mineral_view {
+            let mut show_m = m_view.show_deposits;
+            if ui.checkbox(&mut show_m, "矿藏点位").changed() {
+                m_view.show_deposits = show_m;
+            }
+        }
     });
+}
+
+fn show_mineral_subribbon(
+    ui: &mut egui::Ui,
+    state: &mut SphericalCanvasState,
+    layer: &crate::world::natural::MineralLayerSnapshot,
+    m_view: &mut MineralViewState,
+) {
+    use crate::world::natural::MineralCategory;
+    let p = theme::palette(ui);
+    egui::Frame::NONE
+        .fill(theme::rgb(p.subtoolbar_bg))
+        .inner_margin(egui::Margin::symmetric(8, 2))
+        .stroke(egui::Stroke::new(1.0_f32, theme::rgb(p.border_subtle)))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(4.0, 2.0);
+                ui.label(
+                    egui::RichText::new("矿藏")
+                        .size(11.5)
+                        .strong()
+                        .color(DomainAccent::Primary.color(p)),
+                );
+                if theme::soft_pill(ui, m_view.show_deposits, "显示矿点", DomainAccent::Primary)
+                    .clicked()
+                {
+                    m_view.show_deposits = !m_view.show_deposits;
+                }
+                if theme::soft_pill(ui, m_view.show_heatmap, "成矿潜力图", DomainAccent::Warn)
+                    .on_hover_text("叠加当前聚焦矿种／分类（或全局综合）的连续成矿潜力热力图")
+                    .clicked()
+                {
+                    m_view.show_heatmap = !m_view.show_heatmap;
+                    state.mark_overlay_dirty();
+                }
+
+                ui.separator();
+                if theme::soft_pill(
+                    ui,
+                    m_view.category_filter.is_none() && m_view.focused_species_id.is_none(),
+                    "全部",
+                    DomainAccent::Primary,
+                )
+                .clicked()
+                {
+                    m_view.category_filter = None;
+                    m_view.focused_species_id = None;
+                    if m_view.show_heatmap {
+                        state.mark_overlay_dirty();
+                    }
+                }
+                for cat in MineralCategory::ALL {
+                    let active =
+                        m_view.category_filter == Some(cat) && m_view.focused_species_id.is_none();
+                    let accent = match cat {
+                        MineralCategory::Metal => DomainAccent::Temp,
+                        MineralCategory::Precious => DomainAccent::Warn,
+                        MineralCategory::Energy => DomainAccent::Terrain,
+                        MineralCategory::Industrial => DomainAccent::Ice,
+                        MineralCategory::Fantasy => DomainAccent::Climate,
+                    };
+                    if theme::soft_pill(ui, active, text::localized_mineral_category(cat), accent)
+                        .clicked()
+                    {
+                        m_view.category_filter = if active { None } else { Some(cat) };
+                        m_view.focused_species_id = None;
+                        if m_view.show_heatmap {
+                            state.mark_overlay_dirty();
+                        }
+                    }
+                }
+
+                ui.separator();
+                for (idx, spec) in layer.catalog().species.iter().enumerate() {
+                    if !spec.enabled {
+                        continue;
+                    }
+                    if let Some(cat) = m_view.category_filter {
+                        if spec.category != cat {
+                            continue;
+                        }
+                    }
+                    let count = layer.species_counts().get(idx).copied().unwrap_or(0);
+                    let active = m_view.focused_species_id.as_deref() == Some(spec.id.as_str());
+                    let label = format!("{} ({count})", spec.name);
+                    if theme::soft_pill(ui, active, &label, DomainAccent::Warn).clicked() {
+                        m_view.focused_species_id =
+                            if active { None } else { Some(spec.id.clone()) };
+                        m_view.show_deposits = true;
+                        if m_view.show_heatmap {
+                            state.mark_overlay_dirty();
+                        }
+                    }
+                }
+            });
+        });
 }
 
 /// Renders the grouped multi-select translucent overlay picker inside the ribbon popover.
@@ -2005,7 +2294,8 @@ fn show_contextual_subribbon(
         return;
     };
     let has = |id: &FieldId| catalog.get(id).and_then(|e| e.view()).is_some();
-    let cur_fill = state.field_state().fill_field();
+    let cur_fill = state.field_state().fill_field().cloned();
+    let cur_fill = cur_fill.as_ref();
     let cur_overlay = state.field_state().overlay_field();
 
     let elev_id = surface_elevation_m_field_id();
@@ -2995,6 +3285,451 @@ pub fn paint_spherical_canvas_legend(
     }
 }
 
+/// Paints discrete mineral deposit markers (distinct shapes by category, sized by
+/// grade) over both 2D map projections and the 3D globe, plus a compact bottom-right
+/// mineral legend when mineral markers or suitability heatmap are visible.
+pub(crate) fn paint_mineral_deposits(
+    ui: &egui::Ui,
+    state: &SphericalCanvasState,
+    rect: egui::Rect,
+    layer: &crate::world::natural::MineralLayerSnapshot,
+    m_view: &MineralViewState,
+) {
+    use crate::view::{
+        mineral_category_shape, mineral_grade_marker_scale, sample_mineral_species_heatmap_srgb,
+        MINERAL_LABEL_FG_RGBA, MINERAL_LABEL_SHADOW_RGBA, MINERAL_LEGEND_STROKE_DARK_RGBA,
+        MINERAL_LEGEND_STROKE_LIGHT_RGBA, MINERAL_MARKER_BONANZA_RING_RGBA,
+        MINERAL_MARKER_RIM_RGBA, MINERAL_MARKER_SHADOW_RGBA,
+    };
+    use crate::world::natural::{MineralCategory, MineralGrade};
+
+    if (!m_view.show_deposits && !m_view.show_heatmap)
+        || rect.width() < 200.0
+        || rect.height() < 120.0
+    {
+        return;
+    }
+    let painter = ui.painter_at(rect);
+    let dark = ui.visuals().dark_mode;
+    let rgba = |c: [u8; 4]| egui::Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]);
+    let canvas_size = [f64::from(rect.width()), f64::from(rect.height())];
+    let to_pos = |p: [f64; 2]| rect.min + egui::vec2(p[0] as f32, p[1] as f32);
+
+    let map_transform = match state.view_mode() {
+        SphericalViewMode::Map => crate::view::MapScreenTransform::new(
+            state.projection(),
+            state.map_camera(),
+            canvas_size,
+        ),
+        SphericalViewMode::Globe => None,
+    };
+    let zoom = match state.view_mode() {
+        SphericalViewMode::Map => state.map_camera().zoom(state.projection().kind()) as f32,
+        SphericalViewMode::Globe => state.globe_camera().orthographic_scale() as f32,
+    };
+    let zoom_boost = (0.90 + 0.18 * zoom.ln().max(0.0)).clamp(0.90, 1.50);
+    let focused_id = m_view.focused_species_id.as_deref();
+
+    if m_view.show_deposits {
+        let shadow = rgba(MINERAL_MARKER_SHADOW_RGBA);
+        let rim = rgba(MINERAL_MARKER_RIM_RGBA);
+        let bonanza_ring = rgba(MINERAL_MARKER_BONANZA_RING_RGBA);
+        let label_fg = rgba(MINERAL_LABEL_FG_RGBA);
+        let label_shadow = rgba(MINERAL_LABEL_SHADOW_RGBA);
+        let font_label = egui::FontId::proportional(11.0);
+
+        for dep in layer.deposits() {
+            let Some(spec) = layer.catalog().species.get(dep.species_index) else {
+                continue;
+            };
+            if !spec.enabled {
+                continue;
+            }
+            if let Some(fid) = focused_id {
+                if spec.id != fid {
+                    continue;
+                }
+            } else if let Some(cat) = m_view.category_filter {
+                if spec.category != cat {
+                    continue;
+                }
+            }
+
+            let pos3 = dep.position.components();
+            let screen_pos = match state.view_mode() {
+                SphericalViewMode::Map => {
+                    let Some(transform) = map_transform else {
+                        continue;
+                    };
+                    let Some(proj) = crate::view::project_unit_direction(state.projection(), pos3)
+                    else {
+                        continue;
+                    };
+                    let s =
+                        transform.to_screen(crate::view::ProjectionPoint::new(proj[0], proj[1]));
+                    to_pos(s)
+                }
+                SphericalViewMode::Globe => {
+                    let Some(s) = state
+                        .globe_camera()
+                        .project_visible_point_to_screen(pos3, canvas_size)
+                    else {
+                        continue;
+                    };
+                    to_pos(s)
+                }
+            };
+            if !rect.contains(screen_pos) {
+                continue;
+            }
+
+            let shape = mineral_category_shape(spec.category);
+            let r = (5.6 * mineral_grade_marker_scale(dep.grade) * zoom_boost).clamp(4.4, 12.5);
+            let fill =
+                egui::Color32::from_rgb(spec.color_srgb[0], spec.color_srgb[1], spec.color_srgb[2]);
+            let inner_rim = if dep.grade == MineralGrade::Bonanza {
+                bonanza_ring
+            } else {
+                rim
+            };
+
+            // Double-framed cartographic pin: dark drop shadow -> crisp bright rim -> vivid fill.
+            if dep.grade == MineralGrade::Bonanza {
+                painter.circle_stroke(
+                    screen_pos,
+                    r + 3.8,
+                    egui::Stroke::new(1.5_f32, bonanza_ring),
+                );
+            }
+            paint_mineral_shape(
+                &painter,
+                screen_pos + egui::vec2(0.0, 0.8),
+                r + 2.4,
+                shape,
+                shadow,
+                egui::Stroke::NONE,
+            );
+            paint_mineral_shape(
+                &painter,
+                screen_pos,
+                r + 1.25,
+                shape,
+                inner_rim,
+                egui::Stroke::NONE,
+            );
+            paint_mineral_shape(
+                &painter,
+                screen_pos,
+                r,
+                shape,
+                fill,
+                egui::Stroke::new(0.8_f32, shadow),
+            );
+
+            let show_label = focused_id.is_some()
+                || (dep.grade == MineralGrade::Bonanza && zoom >= 1.15)
+                || (spec.category == MineralCategory::Fantasy && zoom >= 1.35)
+                || zoom >= 2.6;
+            if show_label {
+                let label_text = if focused_id.is_some() && dep.grade >= MineralGrade::Rich {
+                    format!("{}·{}", spec.name, text::localized_mineral_grade(dep.grade))
+                } else {
+                    spec.name.clone()
+                };
+                let label_pos = screen_pos + egui::vec2(r + 5.0, 0.0);
+                for offset in [
+                    egui::vec2(-1.0, 0.0),
+                    egui::vec2(1.0, 0.0),
+                    egui::vec2(0.0, -1.0),
+                    egui::vec2(0.0, 1.0),
+                    egui::vec2(1.0, 1.0),
+                ] {
+                    painter.text(
+                        label_pos + offset,
+                        egui::Align2::LEFT_CENTER,
+                        &label_text,
+                        font_label.clone(),
+                        label_shadow,
+                    );
+                }
+                painter.text(
+                    label_pos,
+                    egui::Align2::LEFT_CENTER,
+                    label_text,
+                    font_label.clone(),
+                    label_fg,
+                );
+            }
+        }
+    }
+
+    // Compact bottom-right mineral legend card (clear of bottom-left primary legend).
+    let visible_species: Vec<_> = layer
+        .catalog()
+        .species
+        .iter()
+        .enumerate()
+        .filter(|(_, spec)| {
+            spec.enabled
+                && focused_id.is_none_or(|f| spec.id == f)
+                && (focused_id.is_some()
+                    || m_view.category_filter.is_none_or(|c| spec.category == c))
+        })
+        .collect();
+    if visible_species.is_empty() || rect.width() < 520.0 {
+        return;
+    }
+    let p = theme::palette(ui);
+    let bg = theme::rgba(p.legend_bg);
+    let border = egui::Stroke::new(1.0_f32, theme::rgba(p.legend_border));
+    let ink = theme::rgb(p.ink_primary);
+    let muted = theme::rgb(p.ink_secondary);
+    let font_title = egui::FontId::proportional(12.0);
+    let font_tick = egui::FontId::proportional(10.5);
+    let pad = 10.0_f32;
+    let margin = 14.0_f32;
+    let cols = if visible_species.len() > 6 { 2 } else { 1 };
+    let rows = visible_species.len().div_ceil(cols);
+    let col_w = 112.0_f32;
+    let row_h = 15.0_f32;
+    let focused_spec =
+        focused_id.and_then(|id| layer.catalog().species.iter().find(|s| s.id == id));
+    let heat_h = if !m_view.show_heatmap {
+        0.0_f32
+    } else if focused_spec.is_some() {
+        32.0_f32
+    } else {
+        16.0_f32
+    };
+    let box_w = (cols as f32 * col_w).max(256.0) + 2.0 * pad;
+    let box_h = pad + 18.0 + rows as f32 * row_h + heat_h + 16.0 + pad;
+    let box_rect = egui::Rect::from_min_size(
+        egui::pos2(rect.max.x - margin - box_w, rect.max.y - margin - box_h),
+        egui::vec2(box_w, box_h),
+    );
+    painter.rect_filled(box_rect, 10.0_f32, bg);
+    painter.rect_stroke(box_rect, 10.0_f32, border, egui::StrokeKind::Inside);
+
+    let mut y = box_rect.min.y + pad;
+    let header = match focused_spec {
+        Some(spec) => format!("矿藏 · {}", spec.name),
+        None => {
+            let preset_name = text::localized_mineral_preset(layer.catalog().preset);
+            if layer.catalog().matches_origin_preset() {
+                format!("矿藏图例（{preset_name}）")
+            } else {
+                format!("矿藏图例（{preset_name} · 已自定义）")
+            }
+        }
+    };
+    painter.text(
+        egui::pos2(box_rect.min.x + pad, y),
+        egui::Align2::LEFT_TOP,
+        header,
+        font_title,
+        ink,
+    );
+    y += 18.0;
+    let legend_stroke = egui::Stroke::new(
+        0.8_f32,
+        rgba(if dark {
+            MINERAL_LEGEND_STROKE_DARK_RGBA
+        } else {
+            MINERAL_LEGEND_STROKE_LIGHT_RGBA
+        }),
+    );
+    for (i, (s_idx, spec)) in visible_species.iter().enumerate() {
+        let col = i / rows;
+        let row = i % rows;
+        let x = box_rect.min.x + pad + col as f32 * col_w;
+        let ry = y + row as f32 * row_h;
+        let fill =
+            egui::Color32::from_rgb(spec.color_srgb[0], spec.color_srgb[1], spec.color_srgb[2]);
+        paint_mineral_shape(
+            &painter,
+            egui::pos2(x + 5.0, ry + 6.5),
+            4.2,
+            mineral_category_shape(spec.category),
+            fill,
+            legend_stroke,
+        );
+        let count = layer.species_counts().get(*s_idx).copied().unwrap_or(0);
+        painter.text(
+            egui::pos2(x + 14.0, ry),
+            egui::Align2::LEFT_TOP,
+            format!("{} ({count})", spec.name),
+            font_tick.clone(),
+            muted,
+        );
+    }
+    let mut foot_y = y + rows as f32 * row_h + 3.0;
+    if m_view.show_heatmap {
+        if let Some(spec) = focused_spec {
+            painter.text(
+                egui::pos2(box_rect.min.x + pad, foot_y),
+                egui::Align2::LEFT_TOP,
+                format!("底图热力：{} 成矿潜力", spec.name),
+                font_tick.clone(),
+                ink,
+            );
+            foot_y += 15.0;
+            let bar_x = box_rect.min.x + pad + 16.0;
+            let bar_w = (box_w - 2.0 * pad - 34.0).max(80.0);
+            let bar_h = 8.0_f32;
+            painter.text(
+                egui::pos2(box_rect.min.x + pad, foot_y - 1.5),
+                egui::Align2::LEFT_TOP,
+                "低",
+                font_tick.clone(),
+                muted,
+            );
+            let segs = 24usize;
+            let seg_w = bar_w / segs as f32;
+            for s in 0..segs {
+                let t = (s as f32 + 0.5) / segs as f32;
+                let [r, g, b] = sample_mineral_species_heatmap_srgb(spec.color_srgb, t);
+                let seg_rect = egui::Rect::from_min_size(
+                    egui::pos2(bar_x + s as f32 * seg_w, foot_y + 1.5),
+                    egui::vec2(seg_w + 0.6, bar_h),
+                );
+                painter.rect_filled(seg_rect, 0.0, egui::Color32::from_rgb(r, g, b));
+            }
+            let bar_rect = egui::Rect::from_min_size(
+                egui::pos2(bar_x, foot_y + 1.5),
+                egui::vec2(bar_w, bar_h),
+            );
+            painter.rect_stroke(bar_rect, 2.0, border, egui::StrokeKind::Inside);
+            painter.text(
+                egui::pos2(bar_x + bar_w + 4.0, foot_y - 1.5),
+                egui::Align2::LEFT_TOP,
+                "高",
+                font_tick.clone(),
+                muted,
+            );
+            foot_y += 16.0;
+        } else {
+            let province_label = match m_view.category_filter {
+                Some(cat) => format!(
+                    "底图着色：{}主导成矿带（色标同上）",
+                    text::localized_mineral_category(cat)
+                ),
+                None => "底图着色：主导成矿带（色标同上·越亮越富）".to_owned(),
+            };
+            painter.text(
+                egui::pos2(box_rect.min.x + pad, foot_y),
+                egui::Align2::LEFT_TOP,
+                province_label,
+                font_tick.clone(),
+                ink,
+            );
+            foot_y += 16.0;
+        }
+    }
+    let mut gx = box_rect.min.x + pad;
+    let gy = foot_y + 6.5;
+    for &cat in &MineralCategory::ALL {
+        let shape = mineral_category_shape(cat);
+        let [cr, cg, cb] = crate::view::mineral_category_rgb(cat);
+        paint_mineral_shape(
+            &painter,
+            egui::pos2(gx + 3.8, gy),
+            3.6,
+            shape,
+            egui::Color32::from_rgb(cr, cg, cb),
+            legend_stroke,
+        );
+        let label = text::localized_mineral_category_short(cat);
+        let galley = painter.layout_no_wrap(label.to_owned(), font_tick.clone(), muted);
+        let text_w = galley.size().x;
+        painter.galley(egui::pos2(gx + 9.5, foot_y), galley, muted);
+        gx += 9.5 + text_w + 8.0;
+    }
+}
+
+fn paint_mineral_shape(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    r: f32,
+    shape: crate::view::MineralMarkerShape,
+    fill: egui::Color32,
+    stroke: egui::Stroke,
+) {
+    use crate::view::MineralMarkerShape;
+    match shape {
+        MineralMarkerShape::Diamond => {
+            let pts = vec![
+                center + egui::vec2(0.0, -r),
+                center + egui::vec2(r * 0.9, 0.0),
+                center + egui::vec2(0.0, r),
+                center + egui::vec2(-r * 0.9, 0.0),
+            ];
+            painter.add(egui::Shape::convex_polygon(pts, fill, stroke));
+        }
+        MineralMarkerShape::FivePointStar => {
+            let outer = r * 1.12;
+            let inner = r * 0.46;
+            let mut pts = Vec::with_capacity(10);
+            for k in 0..10 {
+                let angle =
+                    -std::f32::consts::FRAC_PI_2 + (k as f32) * (std::f32::consts::PI / 5.0);
+                let rad = if k % 2 == 0 { outer } else { inner };
+                pts.push(center + egui::vec2(angle.cos() * rad, angle.sin() * rad));
+            }
+            for k in 0..5 {
+                let tri = vec![center, pts[2 * k], pts[(2 * k + 1) % 10]];
+                painter.add(egui::Shape::convex_polygon(tri, fill, egui::Stroke::NONE));
+                let tri2 = vec![center, pts[(2 * k + 1) % 10], pts[(2 * k + 2) % 10]];
+                painter.add(egui::Shape::convex_polygon(tri2, fill, egui::Stroke::NONE));
+            }
+            if stroke.width > 0.0 {
+                painter.add(egui::Shape::closed_line(pts, stroke));
+            }
+        }
+        MineralMarkerShape::Square => {
+            let half = r * 0.82;
+            let sq = egui::Rect::from_center_size(center, egui::vec2(half * 2.0, half * 2.0));
+            painter.rect(sq, 1.5, fill, stroke, egui::StrokeKind::Middle);
+        }
+        MineralMarkerShape::Triangle => {
+            let pts = vec![
+                center + egui::vec2(0.0, -r * 1.05),
+                center + egui::vec2(r * 0.95, r * 0.78),
+                center + egui::vec2(-r * 0.95, r * 0.78),
+            ];
+            painter.add(egui::Shape::convex_polygon(pts, fill, stroke));
+        }
+        MineralMarkerShape::FourPointSparkle => {
+            let outer = r * 1.18;
+            let inner = r * 0.44;
+            let pts = vec![
+                center + egui::vec2(0.0, -outer),
+                center + egui::vec2(inner, -inner),
+                center + egui::vec2(outer, 0.0),
+                center + egui::vec2(inner, inner),
+                center + egui::vec2(0.0, outer),
+                center + egui::vec2(-inner, inner),
+                center + egui::vec2(-outer, 0.0),
+                center + egui::vec2(-inner, -inner),
+            ];
+            let v_diamond = vec![pts[0], pts[1], pts[4], pts[7]];
+            let h_diamond = vec![pts[2], pts[3], pts[6], pts[5]];
+            painter.add(egui::Shape::convex_polygon(
+                v_diamond,
+                fill,
+                egui::Stroke::NONE,
+            ));
+            painter.add(egui::Shape::convex_polygon(
+                h_diamond,
+                fill,
+                egui::Stroke::NONE,
+            ));
+            if stroke.width > 0.0 {
+                painter.add(egui::Shape::closed_line(pts, stroke));
+            }
+        }
+    }
+}
+
 /// Renders the dedicated right-hand hover inspection area showing real-time
 /// multi-layer physical values for the cell currently under the mouse cursor.
 pub fn show_spherical_hover_panel(
@@ -3002,6 +3737,8 @@ pub fn show_spherical_hover_panel(
     presentation: &PublishedSphericalPresentation,
     state: &SphericalCanvasState,
     derived: Option<&SphericalDerivedPick>,
+    minerals: Option<&crate::world::natural::MineralLayerSnapshot>,
+    mineral_category_filter: Option<crate::world::natural::MineralCategory>,
 ) {
     use crate::world::natural::*;
     let p = theme::palette(ui);
@@ -3250,6 +3987,84 @@ pub fn show_spherical_hover_panel(
                             });
                     },
                 );
+            }
+
+            // 1c. Mineral Deposits & Metallogenic Potential
+            if let Some(mineral_layer) = minerals {
+                let cell_deposits = mineral_layer.deposits_at_cell(cell);
+                let top_potentials = mineral_layer.top_potentials_at_cell(
+                    cell,
+                    mineral_category_filter,
+                    crate::view::MINERAL_DISPLAY_MIN_SUITABILITY,
+                    3,
+                );
+                if !cell_deposits.is_empty() || !top_potentials.is_empty() {
+                    ui.add_space(2.0);
+                    theme::section_card(
+                        ui,
+                        Some(DomainAccent::Primary),
+                        Some("矿藏与成矿潜力"),
+                        |ui| {
+                            for dep in &cell_deposits {
+                                if let Some(spec) =
+                                    mineral_layer.catalog().species.get(dep.species_index)
+                                {
+                                    ui.horizontal_wrapped(|ui| {
+                                        let swatch = egui::Color32::from_rgb(
+                                            spec.color_srgb[0],
+                                            spec.color_srgb[1],
+                                            spec.color_srgb[2],
+                                        );
+                                        let (r, _) = ui.allocate_exact_size(
+                                            egui::vec2(9.0, 9.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter().rect_filled(r, 2.0, swatch);
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "{} · {}",
+                                                spec.name,
+                                                text::localized_mineral_grade(dep.grade)
+                                            ))
+                                            .strong()
+                                            .size(11.5),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "（{}｜规模指数 {:.1}）",
+                                                text::localized_mineral_genesis(
+                                                    dep.dominant_genesis
+                                                ),
+                                                dep.size_index
+                                            ))
+                                            .size(10.5)
+                                            .color(theme::rgb(p.ink_secondary)),
+                                        );
+                                    });
+                                }
+                            }
+                            if !top_potentials.is_empty() {
+                                if !cell_deposits.is_empty() {
+                                    ui.add_space(2.0);
+                                }
+                                egui::Grid::new("hover_mineral_potential_grid")
+                                    .num_columns(2)
+                                    .spacing([8.0, 1.5])
+                                    .show(ui, |ui| {
+                                        for (s_idx, score) in top_potentials {
+                                            if let Some(spec) =
+                                                mineral_layer.catalog().species.get(s_idx)
+                                            {
+                                                metric_label(ui, &spec.name);
+                                                ui.monospace(format!("{:.0}%", score * 100.0));
+                                                ui.end_row();
+                                            }
+                                        }
+                                    });
+                            }
+                        },
+                    );
+                }
             }
 
             // 2. Highlighted Active Translucent Overlay Stack

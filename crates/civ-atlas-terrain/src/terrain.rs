@@ -36,6 +36,7 @@ pub struct Terrain {
     plate_id: Vec<u32>,
     plate_angular_velocity: Vec<[f32; 3]>,
     volcanic_influence: Vec<f32>,
+    subduction_arc_influence: Vec<f32>,
     pub(crate) river_threshold: f64,
     pub(crate) max_elevation: f64,
 }
@@ -52,7 +53,7 @@ impl Terrain {
     /// Integers use fixed-width little endian encoding, independent of host usize.
     /// Returns the destination writer's I/O error without publishing partial data.
     pub fn write_identity(&self, out: &mut impl std::io::Write) -> std::io::Result<()> {
-        out.write_all(b"civ-atlas.author-content.v2\0")?;
+        out.write_all(b"civ-atlas.author-content.v3\0")?;
         out.write_all(crate::UPSTREAM_REVISION.as_bytes())?;
         out.write_all(&crate::UPSTREAM_GENERATOR_VERSION.to_le_bytes())?;
         out.write_all(&self.params.seed.to_le_bytes())?;
@@ -134,6 +135,10 @@ impl Terrain {
         for value in &self.volcanic_influence {
             out.write_all(&value.to_bits().to_le_bytes())?;
         }
+        out.write_all(&(self.subduction_arc_influence.len() as u64).to_le_bytes())?;
+        for value in &self.subduction_arc_influence {
+            out.write_all(&value.to_bits().to_le_bytes())?;
+        }
         out.write_all(&(self.initial_rivers.len() as u64).to_le_bytes())?;
         for river in &self.initial_rivers {
             out.write_all(&(river.pts.len() as u64).to_le_bytes())?;
@@ -170,6 +175,12 @@ impl Terrain {
     /// subduction volcanic arcs, mantle-plume hotspot tracks, and divergent ridges/rifts.
     pub fn volcanic_influence(&self) -> &[f32] {
         &self.volcanic_influence
+    }
+    /// Return per-site overriding-plate subduction magmatic arc influence in `[0.0, 1.0]`,
+    /// derived strictly from upstream `SIDE_ARC` polarity (distinguishing overriding arc from
+    /// subducting slab even at ocean-ocean trenches).
+    pub fn subduction_arc_influence(&self) -> &[f32] {
+        &self.subduction_arc_influence
     }
     /// Return original spherical triangle site indices, three consecutive indices per face.
     pub fn site_triangles(&self) -> &[usize] {
@@ -408,6 +419,7 @@ fn generate_on_mesh(
         plate_id,
         plate_angular_velocity: tect.plate_angular_velocity,
         volcanic_influence: tect.volcanic_influence,
+        subduction_arc_influence: tect.subduction_arc_influence,
         river_threshold,
         max_elevation,
     };
@@ -475,6 +487,16 @@ impl Terrain {
         {
             return Err(TerrainError::InvalidOutput {
                 field: "volcanic influence",
+            });
+        }
+        if self.subduction_arc_influence.len() != n
+            || self
+                .subduction_arc_influence
+                .iter()
+                .any(|v| !v.is_finite() || !(0.0..=1.0).contains(v))
+        {
+            return Err(TerrainError::InvalidOutput {
+                field: "subduction arc influence",
             });
         }
         if self.initial_receiver.len() != n

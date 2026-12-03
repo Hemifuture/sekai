@@ -72,6 +72,16 @@ fn composite_over_all_surfaces(accum: &mut [[f32; 4]], cell: usize, rgb: [f32; 3
     composite_over(&mut accum[base + 2], rgb, alpha);
 }
 
+/// Parameters controlling the mineral thematic overlay (neutral relief backdrop + optional
+/// metallogenic province / single-species potential heatmap).
+pub(crate) struct MineralOverlayRequest<'a> {
+    pub(crate) mute_backdrop: bool,
+    pub(crate) show_heatmap: bool,
+    pub(crate) layer: &'a crate::world::natural::MineralLayerSnapshot,
+    pub(crate) focused_species_id: Option<&'a str>,
+    pub(crate) category_filter: Option<crate::world::natural::MineralCategory>,
+}
+
 /// Builds the 4-slot per-cell linear RGBA composite buffer (`4 * cell_count`):
 /// - `[cell * 4 + 0]` = fine-LOD dry-land composite (land + global layers)
 /// - `[cell * 4 + 1]` = fine-LOD ocean composite (ocean + global layers)
@@ -84,8 +94,12 @@ pub(crate) fn build_composite_overlay_rgba(
     active_layers: &[CompositeOverlayLayer],
     layer_opacity: f32,
     selected_month: Option<usize>,
+    mineral_overlay: Option<MineralOverlayRequest<'_>>,
 ) -> Option<Vec<[f32; 4]>> {
-    if active_layers.is_empty() {
+    let has_mineral = mineral_overlay
+        .as_ref()
+        .is_some_and(|m| m.mute_backdrop || m.show_heatmap);
+    if active_layers.is_empty() && !has_mineral {
         return None;
     }
     let surface = presentation.document().surface_for_ui();
@@ -546,6 +560,20 @@ pub(crate) fn build_composite_overlay_rgba(
         }
     }
 
+    if let Some(m_req) = mineral_overlay {
+        if m_req.mute_backdrop || m_req.show_heatmap {
+            let backdrop_alpha = if m_req.show_heatmap {
+                crate::view::MINERAL_BACKDROP_HEATMAP_ALPHA
+            } else {
+                crate::view::MINERAL_BACKDROP_MARKERS_ALPHA
+            };
+            composite_mineral_backdrop(&mut accum, n, elevation, backdrop_alpha);
+        }
+        if m_req.show_heatmap {
+            composite_mineral_overlay(&mut accum, n, &m_req, opacity);
+        }
+    }
+
     // Fill slot 3 (coarse fallback) from each cell's coarse water class.
     for (i, &water) in coarse_water.iter().enumerate() {
         let base = i * COMPOSITE_SLOTS_PER_CELL;
@@ -569,6 +597,158 @@ pub(crate) fn build_composite_overlay_rgba(
         }
     }
     Some(accum)
+}
+
+fn composite_mineral_backdrop(
+    accum: &mut [[f32; 4]],
+    n: usize,
+    elevation: Option<&[f32]>,
+    alpha: f32,
+) {
+    for i in 0..n {
+        let elev = elevation.and_then(|e| e.get(i).copied()).unwrap_or(0.0);
+        let base = i * COMPOSITE_SLOTS_PER_CELL;
+        composite_over(
+            &mut accum[base],
+            crate::view::mineral_backdrop_land_linear(elev),
+            alpha,
+        );
+        composite_over(
+            &mut accum[base + 1],
+            crate::view::mineral_backdrop_ocean_linear(elev),
+            alpha,
+        );
+        composite_over(
+            &mut accum[base + 2],
+            crate::view::MINERAL_BACKDROP_LAKE_LINEAR,
+            alpha,
+        );
+    }
+}
+
+/// Renders either:
+/// - Focused single-species full-range suitability gradient (down to `MINERAL_DISPLAY_MIN_SUITABILITY`), or
+/// - Multi-species dominant metallogenic provinces using each species' own `min_suitability`
+///   threshold and a Top-2 power-weighted species-color blend (prevents 13-color grey muddiness
+///   while preserving smooth overlap transitions and 1:1 legend color correspondence).
+fn composite_mineral_overlay(
+    accum: &mut [[f32; 4]],
+    n: usize,
+    req: &MineralOverlayRequest<'_>,
+    opacity: f32,
+) {
+    let max_alpha = (opacity + 0.34).clamp(0.72, 0.94);
+
+    if let Some(focused_id) = req.focused_species_id {
+        if let Some((idx, spec)) = req
+            .layer
+            .catalog()
+            .species
+            .iter()
+            .enumerate()
+            .find(|(_, s)| s.id == focused_id)
+        {
+            if let Some(suitability) = req.layer.species_suitability(idx) {
+                let min_vis = crate::view::MINERAL_DISPLAY_MIN_SUITABILITY;
+                let span = (1.0 - min_vis).max(1.0e-5);
+                for (i, &score) in suitability.iter().enumerate().take(n) {
+                    if score >= min_vis {
+                        let norm = ((score - min_vis) / span).clamp(0.0, 1.0);
+                        let rgb = crate::view::sample_mineral_species_heatmap_linear(
+                            spec.color_srgb,
+                            norm,
+                        );
+                        let alpha = (0.34 + 0.66 * norm.powf(0.65)) * max_alpha;
+                        composite_over_all_surfaces(accum, i, rgb, alpha.clamp(0.0, 0.94));
+                    }
+                }
+                return;
+            }
+        }
+    }
+
+    // Collect enabled candidate species (filtered by category if set) with their authored
+    // min_suitability thresholds and pre-lifted linear swatches.
+    struct Candidate<'a> {
+        suitability: &'a [f32],
+        threshold: f32,
+        inv_span: f32,
+        rgb: [f32; 3],
+    }
+    let candidates: Vec<Candidate<'_>> = req
+        .layer
+        .catalog()
+        .species
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.enabled && req.category_filter.is_none_or(|cat| s.category == cat))
+        .filter_map(|(idx, s)| {
+            let suitability = req.layer.species_suitability(idx)?;
+            let threshold = s.min_suitability.clamp(0.18, 0.92);
+            let inv_span = 1.0 / (1.0 - threshold).max(0.15);
+            Some(Candidate {
+                suitability,
+                threshold,
+                inv_span,
+                rgb: crate::view::mineral_province_swatch_linear(s.color_srgb),
+            })
+        })
+        .collect();
+    if candidates.is_empty() {
+        return;
+    }
+
+    let power = crate::view::MINERAL_PROVINCE_BLEND_POWER;
+    for i in 0..n {
+        let mut best_e = 0.0_f32;
+        let mut best_rgb = [0.0_f32; 3];
+        let mut second_e = 0.0_f32;
+        let mut second_rgb = [0.0_f32; 3];
+
+        for cand in &candidates {
+            let score = cand.suitability.get(i).copied().unwrap_or(0.0);
+            if score <= cand.threshold {
+                continue;
+            }
+            let excess = ((score - cand.threshold) * cand.inv_span).clamp(0.0, 1.0);
+            if excess > best_e {
+                second_e = best_e;
+                second_rgb = best_rgb;
+                best_e = excess;
+                best_rgb = cand.rgb;
+            } else if excess > second_e {
+                second_e = excess;
+                second_rgb = cand.rgb;
+            }
+        }
+
+        if best_e <= 0.04 {
+            continue;
+        }
+        let mixed = if second_e > 0.04 {
+            let w1 = best_e.powf(power);
+            let w2 = second_e.powf(power);
+            let inv_sum = 1.0 / (w1 + w2);
+            [
+                (best_rgb[0] * w1 + second_rgb[0] * w2) * inv_sum,
+                (best_rgb[1] * w1 + second_rgb[1] * w2) * inv_sum,
+                (best_rgb[2] * w1 + second_rgb[2] * w2) * inv_sum,
+            ]
+        } else {
+            best_rgb
+        };
+        let strength = ((best_e - 0.04) / 0.96).clamp(0.0, 1.0);
+        // Subtle brightness lift toward province cores while preserving exact species hue.
+        let core_lift = 0.20 * strength * strength;
+        let shade = 0.62 + 0.38 * strength.powf(0.65);
+        let rgb = [
+            (mixed[0] * shade + (0.98 - mixed[0] * shade) * core_lift).clamp(0.0, 1.0),
+            (mixed[1] * shade + (0.98 - mixed[1] * shade) * core_lift).clamp(0.0, 1.0),
+            (mixed[2] * shade + (0.98 - mixed[2] * shade) * core_lift).clamp(0.0, 1.0),
+        ];
+        let alpha = (0.24 + 0.76 * strength.powf(0.65)) * max_alpha;
+        composite_over_all_surfaces(accum, i, rgb, alpha.clamp(0.0, 0.92));
+    }
 }
 
 /// Computes relative humidity (%) for one cell/month from specific humidity and air temperature.
