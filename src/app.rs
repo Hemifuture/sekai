@@ -1840,6 +1840,28 @@ impl TemplateApp {
         );
     }
 
+    fn upload_human_markers(
+        presentation: &PublishedSphericalPresentation,
+        renderer: &mut crate::gpu::spherical::SphericalFieldRenderer,
+        render_state: &RenderState,
+    ) {
+        let Some(atlas_doc) = presentation.document().atlas() else {
+            renderer.clear_human_markers();
+            return;
+        };
+        let (map_markers, globe_markers) = crate::view::prepare_pass_markers(
+            atlas_doc.snapshot(),
+            atlas_doc.habitat(),
+            presentation.map().projection(),
+        );
+        renderer.set_human_markers(
+            &render_state.device,
+            &render_state.queue,
+            &map_markers,
+            &globe_markers,
+        );
+    }
+
     fn sync_composite_overlay_if_needed(&mut self) {
         if !self.spherical_canvas_state.take_composite_dirty() {
             return;
@@ -2697,6 +2719,7 @@ impl TemplateApp {
             projected
         });
         Self::upload_coastline_segments(&published, &mut renderer, render_state);
+        Self::upload_human_markers(&published, &mut renderer, render_state);
         Ok(PreparedWorldPublication {
             token: completion.token,
             cancellation: pending.cancellation.clone(),
@@ -3020,6 +3043,7 @@ impl TemplateApp {
                     self.spherical_presentation.read_resource(|current| {
                         if let Some(published) = current.as_ref() {
                             Self::upload_coastline_segments(published, renderer, &render_state);
+                            Self::upload_human_markers(published, renderer, &render_state);
                         }
                     });
                     self.spherical_canvas_state.mark_composite_dirty();

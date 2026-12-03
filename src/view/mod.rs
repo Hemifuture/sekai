@@ -3,6 +3,7 @@
 mod diagnostics;
 mod field;
 mod field_layers;
+mod human_overlay;
 mod palette;
 mod prepared;
 mod resident;
@@ -36,6 +37,9 @@ pub(crate) use field_layers::{
     FieldLayerPreparationCounts,
 };
 pub(crate) use field_layers::{prepare_globe_vector_glyphs, prepare_map_vector_glyphs};
+pub use human_overlay::{
+    prepare_pass_markers, resolve_dry_anchors, HumanGlobeMarker, HumanMapMarker, HumanMarkerShape,
+};
 pub use palette::{
     built_in_palette, category_color, prepare_cell_field, resolve_display_range, sample_palette,
     scalar_color, DisplayPrepareError, DisplayRangeMode, LinearRgba, PaletteId, PreparedCellField,

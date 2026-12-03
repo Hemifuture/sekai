@@ -4,6 +4,7 @@ use crate::view::PaletteId;
 use crate::world::fields::{EntityKind, FieldDomain, FieldSchema, FieldValueType, StableIdKind};
 
 const NATURAL_FIELD_PREFIX: &str = "field.sekai.core.natural.";
+const HUMAN_FIELD_PREFIX: &str = "field.sekai.core.human.";
 
 pub(crate) const TERRAIN_SOURCE_LABEL: &str = "地形来源";
 pub(crate) const UNPUBLISHED_WORLD_LABEL: &str = "当前尚未发布世界";
@@ -250,6 +251,14 @@ pub(crate) const fn site_capability_reason_label(
 }
 
 pub(crate) fn localized_field_key(key: &str) -> Cow<'_, str> {
+    if let Some(tail) = key.strip_prefix(HUMAN_FIELD_PREFIX) {
+        let label = match tail {
+            "habitability" => "地理宜居度",
+            "land_route_cost" => "陆路通行代价（等效 km）",
+            _ => return Cow::Borrowed(key),
+        };
+        return Cow::Borrowed(label);
+    }
     let Some(tail) = key.strip_prefix(NATURAL_FIELD_PREFIX) else {
         return Cow::Borrowed(key);
     };

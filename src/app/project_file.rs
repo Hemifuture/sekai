@@ -193,7 +193,7 @@ pub(super) fn current_generator_identity(
 ) -> Result<GeneratorIdentity, ProjectFileError> {
     inputs.validate().map_err(input_error)?;
     let graph = match inputs.world_pipeline {
-        WorldPipeline::CivAtlas => crate::generators::natural::atlas_terrain_graph(),
+        WorldPipeline::CivAtlas => crate::generators::human::civ_atlas_world_graph(),
         WorldPipeline::Formation => causal_natural_formation_graph(),
         WorldPipeline::LegacyFoundation => spherical_natural_foundation_graph(),
     }
@@ -1296,5 +1296,32 @@ mod tests {
             encode_project(&file),
             Err(ProjectFileError::Limit(_))
         ));
+    }
+
+    #[test]
+    fn adding_human_habitat_stage_upgrades_old_civ_atlas_recipes_without_touching_formation() {
+        let mut old_civ_atlas = project(WorldPipeline::CivAtlas);
+        old_civ_atlas
+            .generator
+            .stages
+            .retain(|stage| stage.namespace != "sekai.human");
+        let current_civ_atlas = current_generator_identity(&old_civ_atlas.inputs).unwrap();
+        let compat = compare_generator(&old_civ_atlas.generator, &current_civ_atlas);
+        assert!(
+            matches!(
+                &compat,
+                Compatibility::UpgradeRequired(reasons)
+                    if reasons.iter().any(|reason| reason == "stage namespace/id/version")
+            ),
+            "old CivAtlas recipe without HabitatStage must require stage upgrade, got {compat:?}"
+        );
+
+        let formation = project(WorldPipeline::Formation);
+        let current_formation = current_generator_identity(&formation.inputs).unwrap();
+        assert_eq!(
+            compare_generator(&formation.generator, &current_formation),
+            Compatibility::Exact,
+            "Formation recipes must stay Exact when CivAtlas adds human stages"
+        );
     }
 }

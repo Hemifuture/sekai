@@ -76,6 +76,11 @@ pub(crate) const SITE_FOOTPRINT_SRGB: [u8; 3] = [255, 196, 0];
 /// Requested-region outline in sRGB when climate support widens the footprint.
 pub(crate) const SITE_REQUESTED_FOOTPRINT_SRGB: [u8; 3] = [255, 255, 255];
 
+/// Linear-space fill color for M1 mountain-pass diamond markers (warm amber-gold, high legibility).
+pub const PASS_MARKER_FILL_LINEAR: [f32; 4] = [0.92, 0.42, 0.08, 0.96];
+/// Linear-space outline color for M1 mountain-pass diamond markers (deep charcoal ink).
+pub const PASS_MARKER_OUTLINE_LINEAR: [f32; 4] = [0.06, 0.05, 0.04, 0.96];
+
 /// sRGB color tokens for the application chrome, cards, controls, floating legend,
 /// and semantic domain accents.
 ///

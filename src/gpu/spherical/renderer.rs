@@ -8,11 +8,11 @@ use super::overlay::{
     GpuMapOverlayInstance, PreparedGlobeOverlayInstances, PreparedMapOverlayInstances,
 };
 use crate::view::{
-    DisplayRevision, GlobeCamera, LinearRgba, MapCamera, MapScreenTransform, OwnedViewDiagnostic,
-    PreparedFieldKind, PreparedFieldLayers, PreparedGlobeMesh, PreparedProjectedMap,
-    PreparedSphericalOverlay, SphericalLayerVisibility, SphericalPresentationSource,
-    VectorAnimationUniform, DIAGNOSTIC_ERROR_COLOR, DIAGNOSTIC_INFO_COLOR,
-    DIAGNOSTIC_WARNING_COLOR,
+    DisplayRevision, GlobeCamera, HumanGlobeMarker, HumanMapMarker, LinearRgba, MapCamera,
+    MapScreenTransform, OwnedViewDiagnostic, PreparedFieldKind, PreparedFieldLayers,
+    PreparedGlobeMesh, PreparedProjectedMap, PreparedSphericalOverlay, SphericalLayerVisibility,
+    SphericalPresentationSource, VectorAnimationUniform, DIAGNOSTIC_ERROR_COLOR,
+    DIAGNOSTIC_INFO_COLOR, DIAGNOSTIC_WARNING_COLOR,
 };
 
 const MIN_BUFFER_BYTES: u64 = 16;
@@ -137,6 +137,27 @@ pub(crate) mod validation_probe {
             slot.set(counts);
         });
     }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct GpuMapMarkerInstance {
+    center: [f32; 2],
+    radius_px: f32,
+    shape: u32,
+    fill_color: [f32; 4],
+    outline_color: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct GpuGlobeMarkerInstance {
+    center: [f32; 3],
+    radius_px: f32,
+    fill_color: [f32; 4],
+    outline_color: [f32; 4],
+    shape: u32,
+    _pad: [u32; 3],
 }
 
 #[repr(C)]
@@ -1069,6 +1090,7 @@ pub struct SphericalFieldRenderer {
     coastlines_visible: bool,
     rivers_visible: bool,
     isolines_visible: bool,
+    passes_visible: bool,
     /// The map-plane rebase anchor shared by the amplified map mesh and
     /// the map river instances (set with the mesh, reused by rivers).
     amplified_map_origin: [f64; 2],
@@ -1081,6 +1103,12 @@ pub struct SphericalFieldRenderer {
     river_map_instance_count: u32,
     river_globe_buffer: Option<wgpu::Buffer>,
     river_globe_instance_count: u32,
+    marker_map_pipeline: wgpu::RenderPipeline,
+    marker_globe_pipeline: wgpu::RenderPipeline,
+    marker_map_buffer: Option<wgpu::Buffer>,
+    marker_map_instance_count: u32,
+    marker_globe_buffer: Option<wgpu::Buffer>,
+    marker_globe_instance_count: u32,
     coastline_map_buffer: Option<wgpu::Buffer>,
     coastline_map_instance_count: u32,
     coastline_globe_buffer: Option<wgpu::Buffer>,
@@ -1258,6 +1286,18 @@ impl SphericalFieldRenderer {
             Some("vs_globe_river"),
             "fs_river",
         );
+        let marker_map_pipeline = create_marker_pipeline(
+            device,
+            target_format,
+            &bind_group_layout,
+            SphericalRenderMode::Map,
+        );
+        let marker_globe_pipeline = create_marker_pipeline(
+            device,
+            target_format,
+            &bind_group_layout,
+            SphericalRenderMode::Globe,
+        );
         let amplified_map_pipeline = create_amplified_pipeline(
             device,
             target_format,
@@ -1343,6 +1383,7 @@ impl SphericalFieldRenderer {
             coastlines_visible: true,
             rivers_visible: true,
             isolines_visible: false,
+            passes_visible: true,
             amplified_map_origin: [0.0; 2],
             amplified_globe_anchor: [0.0; 3],
             river_map_pipeline,
@@ -1351,6 +1392,12 @@ impl SphericalFieldRenderer {
             river_map_instance_count: 0,
             river_globe_buffer: None,
             river_globe_instance_count: 0,
+            marker_map_pipeline,
+            marker_globe_pipeline,
+            marker_map_buffer: None,
+            marker_map_instance_count: 0,
+            marker_globe_buffer: None,
+            marker_globe_instance_count: 0,
             coastline_map_buffer: None,
             coastline_map_instance_count: 0,
             coastline_globe_buffer: None,
@@ -1948,6 +1995,60 @@ impl SphericalFieldRenderer {
         self.river_globe_instance_count = 0;
     }
 
+    /// Installs (or replaces) independent human-geography billboard markers
+    /// (mountain passes in M1, settlements in M2) on both map and globe views.
+    pub fn set_human_markers(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        map: &[HumanMapMarker],
+        globe: &[HumanGlobeMarker],
+    ) {
+        let map_instances: Vec<GpuMapMarkerInstance> = map
+            .iter()
+            .map(|marker| GpuMapMarkerInstance {
+                center: marker.position,
+                radius_px: marker.radius_px,
+                shape: marker.shape as u32,
+                fill_color: marker.fill_color,
+                outline_color: marker.outline_color,
+            })
+            .collect();
+        let globe_instances: Vec<GpuGlobeMarkerInstance> = globe
+            .iter()
+            .map(|marker| GpuGlobeMarkerInstance {
+                center: marker.position,
+                radius_px: marker.radius_px,
+                fill_color: marker.fill_color,
+                outline_color: marker.outline_color,
+                shape: marker.shape as u32,
+                _pad: [0; 3],
+            })
+            .collect();
+        (self.marker_map_buffer, self.marker_map_instance_count) = upload_instance_buffer(
+            device,
+            queue,
+            "Spherical Human Map Markers",
+            bytemuck::cast_slice(&map_instances),
+            map_instances.len(),
+        );
+        (self.marker_globe_buffer, self.marker_globe_instance_count) = upload_instance_buffer(
+            device,
+            queue,
+            "Spherical Human Globe Markers",
+            bytemuck::cast_slice(&globe_instances),
+            globe_instances.len(),
+        );
+    }
+
+    /// Drops the display human-geography markers.
+    pub fn clear_human_markers(&mut self) {
+        self.marker_map_buffer = None;
+        self.marker_map_instance_count = 0;
+        self.marker_globe_buffer = None;
+        self.marker_globe_instance_count = 0;
+    }
+
     /// Installs (or replaces) crisp land–ocean coastline segments drawn over
     /// non-amplified scalar/climate fills on both map and globe views.
     pub fn set_coastline_segments(
@@ -2194,10 +2295,12 @@ impl SphericalFieldRenderer {
         coastlines: bool,
         rivers: bool,
         isolines: bool,
+        passes: bool,
     ) {
         self.coastlines_visible = coastlines;
         self.rivers_visible = rivers;
         self.isolines_visible = isolines;
+        self.passes_visible = passes;
     }
 
     pub(super) fn prepare_frame(
@@ -2317,6 +2420,15 @@ impl SphericalFieldRenderer {
                         0..self.map_overlay_instance_count,
                     );
                 }
+                if let (true, Some(instances)) = (
+                    self.passes_visible && self.marker_map_instance_count > 0,
+                    &self.marker_map_buffer,
+                ) {
+                    pass.set_pipeline(&self.marker_map_pipeline);
+                    pass.set_bind_group(0, &self.map_bind_group, &[]);
+                    pass.set_vertex_buffer(0, instances.slice(..));
+                    pass.draw(0..6, 0..self.marker_map_instance_count);
+                }
             }
             SphericalRenderMode::Globe => {
                 if self.globe_index_count == 0 {
@@ -2404,6 +2516,15 @@ impl SphericalFieldRenderer {
                         0..OVERLAY_VERTICES_PER_INSTANCE,
                         0..self.globe_overlay_instance_count,
                     );
+                }
+                if let (true, Some(instances)) = (
+                    self.passes_visible && self.marker_globe_instance_count > 0,
+                    &self.marker_globe_buffer,
+                ) {
+                    pass.set_pipeline(&self.marker_globe_pipeline);
+                    pass.set_bind_group(0, &self.globe_bind_group, &[]);
+                    pass.set_vertex_buffer(0, instances.slice(..));
+                    pass.draw(0..6, 0..self.marker_globe_instance_count);
                 }
             }
         }
@@ -3252,6 +3373,90 @@ fn create_overlay_pipeline(
         fragment: Some(wgpu::FragmentState {
             module: &shader,
             entry_point: Some(fragment_entry),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: target_format,
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            strip_index_format: None,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: None,
+            unclipped_depth: false,
+            polygon_mode: wgpu::PolygonMode::Fill,
+            conservative: false,
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview: None,
+        cache: None,
+    })
+}
+
+fn create_marker_pipeline(
+    device: &wgpu::Device,
+    target_format: wgpu::TextureFormat,
+    bind_group_layout: &wgpu::BindGroupLayout,
+    mode: SphericalRenderMode,
+) -> wgpu::RenderPipeline {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("Spherical Human Marker Shader"),
+        source: wgpu::ShaderSource::Wgsl(
+            include_str!("../../../assets/shaders/spherical_field.wgsl").into(),
+        ),
+    });
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("Spherical Human Marker Pipeline Layout"),
+        bind_group_layouts: &[bind_group_layout],
+        push_constant_ranges: &[],
+    });
+    const MAP_ATTRIBUTES: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![
+        0 => Float32x2,
+        1 => Float32,
+        2 => Uint32,
+        3 => Float32x4,
+        4 => Float32x4
+    ];
+    const GLOBE_ATTRIBUTES: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![
+        0 => Float32x3,
+        1 => Float32,
+        2 => Float32x4,
+        3 => Float32x4,
+        4 => Uint32
+    ];
+    let (label, entry_point, array_stride, attributes) = match mode {
+        SphericalRenderMode::Map => (
+            "Spherical Map Human Marker Pipeline",
+            "vs_map_marker",
+            std::mem::size_of::<GpuMapMarkerInstance>() as u64,
+            &MAP_ATTRIBUTES[..],
+        ),
+        SphericalRenderMode::Globe => (
+            "Spherical Globe Human Marker Pipeline",
+            "vs_globe_marker",
+            std::mem::size_of::<GpuGlobeMarkerInstance>() as u64,
+            &GLOBE_ATTRIBUTES[..],
+        ),
+    };
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(&layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some(entry_point),
+            buffers: &[wgpu::VertexBufferLayout {
+                array_stride,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes,
+            }],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_marker"),
             targets: &[Some(wgpu::ColorTargetState {
                 format: target_format,
                 blend: Some(wgpu::BlendState::ALPHA_BLENDING),
@@ -5737,5 +5942,101 @@ mod tests {
         assert_eq!((encoded[1] * 255.0).round() as u8, expected[1]);
         assert_eq!((encoded[2] * 255.0).round() as u8, expected[2]);
         assert!((encoded[3] - 0.58).abs() < 1e-6);
+    }
+
+    #[test]
+    fn human_markers_render_and_toggle_independently_in_map_and_globe() {
+        let Some((device, queue)) = request_test_device() else {
+            return;
+        };
+        let fixture = packet_fixture(TestFieldKind::Scalar, 12);
+        let mut renderer =
+            SphericalFieldRenderer::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb);
+        renderer
+            .prepare_packet(&device, &queue, &fixture.packet)
+            .unwrap();
+
+        let map_marker = crate::view::HumanMapMarker {
+            position: [0.0, 0.0],
+            radius_px: 10.0,
+            fill_color: [0.95, 0.2, 0.05, 1.0],
+            outline_color: [0.02, 0.02, 0.02, 1.0],
+            shape: crate::view::HumanMarkerShape::PassDiamond,
+        };
+        let globe_marker = crate::view::HumanGlobeMarker {
+            position: [0.0, 0.0, 1.0],
+            radius_px: 10.0,
+            fill_color: [0.95, 0.2, 0.05, 1.0],
+            outline_color: [0.02, 0.02, 0.02, 1.0],
+            shape: crate::view::HumanMarkerShape::PassDiamond,
+        };
+
+        let viewport = [128, 128];
+        for mode in [SphericalRenderMode::Map, SphericalRenderMode::Globe] {
+            let uniform = match mode {
+                SphericalRenderMode::Map => {
+                    SphericalFrameUniform::for_map(&fixture.packet, MapCamera::default(), viewport)
+                        .unwrap()
+                }
+                SphericalRenderMode::Globe => SphericalFrameUniform::for_globe(
+                    &fixture.packet,
+                    GlobeCamera::default(),
+                    viewport,
+                )
+                .unwrap(),
+            };
+            renderer.prepare_frame(&queue, mode, &uniform).unwrap();
+
+            renderer.clear_human_markers();
+            let baseline = readback_renderer(&device, &queue, &renderer, mode, viewport);
+
+            renderer.set_human_markers(&device, &queue, &[map_marker], &[globe_marker]);
+            renderer.set_auxiliary_visibility(true, true, false, true);
+            let visible = readback_renderer(&device, &queue, &renderer, mode, viewport);
+            assert_ne!(
+                visible, baseline,
+                "pass marker should alter pixels in {mode:?} when passes_visible=true"
+            );
+
+            renderer.set_auxiliary_visibility(true, true, false, false);
+            let hidden = readback_renderer(&device, &queue, &renderer, mode, viewport);
+            assert_eq!(
+                hidden, baseline,
+                "pass marker must disappear completely in {mode:?} when passes_visible=false"
+            );
+        }
+
+        // Verify back-hemisphere globe markers are culled before rasterization.
+        let back_globe_marker = crate::view::HumanGlobeMarker {
+            position: [0.0, 0.0, -1.0],
+            ..globe_marker
+        };
+        let globe_uniform =
+            SphericalFrameUniform::for_globe(&fixture.packet, GlobeCamera::default(), viewport)
+                .unwrap();
+        renderer
+            .prepare_frame(&queue, SphericalRenderMode::Globe, &globe_uniform)
+            .unwrap();
+        renderer.clear_human_markers();
+        let globe_baseline = readback_renderer(
+            &device,
+            &queue,
+            &renderer,
+            SphericalRenderMode::Globe,
+            viewport,
+        );
+        renderer.set_human_markers(&device, &queue, &[], &[back_globe_marker]);
+        renderer.set_auxiliary_visibility(true, true, false, true);
+        let globe_back = readback_renderer(
+            &device,
+            &queue,
+            &renderer,
+            SphericalRenderMode::Globe,
+            viewport,
+        );
+        assert_eq!(
+            globe_back, globe_baseline,
+            "back-hemisphere pass marker must be culled in Globe mode"
+        );
     }
 }

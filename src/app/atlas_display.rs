@@ -6,27 +6,34 @@ use std::sync::Arc;
 use super::field_document::{owned_view_diagnostics, FieldDocument};
 use super::spherical_formation_display::FormationDisplayCache;
 use crate::engine::BuildOutcome;
+use crate::generators::human::HabitatArtifact;
 use crate::generators::natural::AtlasTerrainArtifact;
 use crate::view::{
     DisplayRangeMode, FieldCatalog, FieldPayloadRef, FieldViewError, OwnedViewDiagnostic,
     SphericalPresentationSource,
 };
-use crate::world::fields::{FieldId, FieldRegistry};
+use crate::world::fields::{FieldId, FieldRegistry, FieldRegistryBuilder, ValueRange};
+use crate::world::human::{
+    habitability_field_id, land_route_cost_field_id, register_human_habitat_schemas,
+    HabitatSnapshot, HABITABILITY_DISPLAY_MAX,
+};
 use crate::world::natural::atlas_terrain::{
     atlas_climate_face_resolution, atlas_climate_model_profile,
 };
 use crate::world::natural::{
-    atlas_field_registry, boundary_kind_field_id, boundary_strength_field_id,
-    circulation_surface_albedo_field_id, crust_kind_field_id, land_ocean_field_id,
-    plate_id_field_id, plate_velocity_field_id, surface_elevation_m_field_id,
-    surface_water_kind_field_id, volcanic_influence_field_id, AtlasTerrainSnapshot,
-    ClimateModelProfile, NaturalQualityProfile, SurfaceWaterField,
+    boundary_kind_field_id, boundary_strength_field_id, circulation_surface_albedo_field_id,
+    crust_kind_field_id, land_ocean_field_id, plate_id_field_id, plate_velocity_field_id,
+    register_atlas_natural_schemas, surface_elevation_m_field_id, surface_water_kind_field_id,
+    volcanic_influence_field_id, AtlasTerrainSnapshot, ClimateModelProfile, NaturalQualityProfile,
+    SurfaceWaterField,
 };
 use crate::world::spatial::{SphericalSurfaceSnapshot, SurfaceRef};
 
-/// Immutable current terrain, initialized water and current climate from one verified build.
+/// Immutable current terrain, initialized water, current climate, and M1 human-geography base from one verified build.
 pub struct AtlasFieldDocument {
     artifact: Arc<AtlasTerrainArtifact>,
+    habitat: Arc<HabitatArtifact>,
+    land_route_cost_display: Vec<f32>,
     source: SphericalPresentationSource,
     registry: FieldRegistry,
     cache: FormationDisplayCache,
@@ -44,7 +51,16 @@ impl AtlasFieldDocument {
             .artifacts
             .get::<AtlasTerrainArtifact>()
             .map_err(|e| e.to_string())?;
+        let habitat = outcome
+            .artifacts
+            .get::<HabitatArtifact>()
+            .map_err(|e| e.to_string())?;
         let snapshot = artifact.snapshot();
+        habitat
+            .snapshot()
+            .validate_against(snapshot)
+            .map_err(|e| e.to_string())?;
+        let land_route_cost_display = habitat.snapshot().finite_land_route_cost_display();
         let surface = snapshot.surface();
         let params = snapshot.fine_terrain().coarse_terrain().params();
         if u64::from(params.seed) != provenance.root_seed().raw() {
@@ -61,8 +77,11 @@ impl AtlasFieldDocument {
             *provenance.result_hash(),
             1,
         );
-        let registry =
-            atlas_field_registry(snapshot.tectonics().plate_count()).map_err(|e| e.to_string())?;
+        let mut registry_builder = FieldRegistryBuilder::new();
+        register_atlas_natural_schemas(&mut registry_builder, snapshot.tectonics().plate_count())
+            .map_err(|e| e.to_string())?;
+        register_human_habitat_schemas(&mut registry_builder).map_err(|e| e.to_string())?;
+        let registry = registry_builder.build().map_err(|e| e.to_string())?;
         let cache = FormationDisplayCache::build(
             surface,
             snapshot.climate(),
@@ -91,6 +110,8 @@ impl AtlasFieldDocument {
         });
         let document = Self {
             artifact,
+            habitat,
+            land_route_cost_display,
             source,
             registry,
             cache,
@@ -107,6 +128,10 @@ impl AtlasFieldDocument {
     /// Returns the same final snapshot used for terrain, water, climate and picking.
     pub fn snapshot(&self) -> &AtlasTerrainSnapshot {
         self.artifact.snapshot()
+    }
+    /// Returns the bound M1 human-geography base snapshot (habitability, land route cost, passes).
+    pub fn habitat(&self) -> &HabitatSnapshot {
+        self.habitat.snapshot()
     }
     /// Returns the verified presentation identity.
     pub fn presentation_source(&self) -> SphericalPresentationSource {
@@ -181,6 +206,14 @@ impl FieldDocument for AtlasFieldDocument {
                 volcanic_influence_field_id(),
                 FieldPayloadRef::ScalarF32(tectonics.volcanic_influence()),
             ),
+            (
+                habitability_field_id(),
+                FieldPayloadRef::ScalarF32(self.habitat.snapshot().habitability()),
+            ),
+            (
+                land_route_cost_field_id(),
+                FieldPayloadRef::ScalarF32(&self.land_route_cost_display),
+            ),
         ]);
         FieldCatalog::from_payloads(&self.registry, payloads)
     }
@@ -191,6 +224,11 @@ impl FieldDocument for AtlasFieldDocument {
         Some(surface_elevation_m_field_id())
     }
     fn preferred_range(&self, field: &FieldId) -> Option<DisplayRangeMode> {
+        if *field == habitability_field_id() {
+            return ValueRange::new(0.0, HABITABILITY_DISPLAY_MAX)
+                .ok()
+                .map(DisplayRangeMode::Manual);
+        }
         super::spherical_formation_display::formation_preferred_range(
             &self.registry,
             0.0,
@@ -262,6 +300,13 @@ pub(super) fn show_summary(ui: &mut egui::Ui, document: &AtlasFieldDocument) {
                 ))
                 .monospace()
                 .size(11.5),
+            );
+            ui.end_row();
+            label_col(ui, "山脉关隘");
+            ui.label(
+                egui::RichText::new(document.habitat().mountain_passes().len().to_string())
+                    .monospace()
+                    .size(11.5),
             );
             ui.end_row();
         });

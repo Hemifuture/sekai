@@ -21,6 +21,7 @@ pub struct SphericalPaintCallback {
     coastlines_visible: bool,
     rivers_visible: Option<bool>,
     isolines_visible: bool,
+    passes_visible: bool,
     prepared_generation: AtomicU64,
 }
 
@@ -46,6 +47,7 @@ impl SphericalPaintCallback {
             coastlines_visible: true,
             rivers_visible: None,
             isolines_visible: false,
+            passes_visible: false,
             prepared_generation: AtomicU64::new(0),
         }
     }
@@ -77,6 +79,12 @@ impl SphericalPaintCallback {
     /// Toggles cartographic isolines (0 °C frost isotherm and elevation contours).
     pub fn with_isolines_visible(mut self, visible: bool) -> Self {
         self.isolines_visible = visible;
+        self
+    }
+
+    /// Toggles M1 human-geography mountain-pass markers.
+    pub fn with_passes_visible(mut self, visible: bool) -> Self {
+        self.passes_visible = visible;
         self
     }
 }
@@ -128,6 +136,7 @@ impl egui_wgpu::CallbackTrait for SphericalPaintCallback {
             self.rivers_visible
                 .unwrap_or(self.layer_visibility.amplified),
             self.isolines_visible,
+            self.passes_visible,
         );
         let result = uniform.and_then(|uniform| renderer.prepare_frame(queue, self.mode, &uniform));
         match result {

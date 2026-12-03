@@ -77,6 +77,12 @@ impl SphericalWorldFieldDocument {
             None
         }
     }
+
+    /// Returns the published M1 human-geography base snapshot when active (Civ Atlas worlds).
+    pub fn habitat(&self) -> Option<&crate::world::human::HabitatSnapshot> {
+        self.atlas()
+            .map(super::atlas_display::AtlasFieldDocument::habitat)
+    }
     /// Returns the verified presentation source derived from the document.
     pub fn presentation_source(&self) -> SphericalPresentationSource {
         match self {
@@ -1877,7 +1883,8 @@ pub(super) fn run_spherical_world_build_observed(
     };
     match request.target {
         SphericalWorldBuildTarget::CivAtlas(atlas) => {
-            use crate::generators::natural::{atlas_terrain_graph, AtlasTerrainRequestArtifact};
+            use crate::generators::human::civ_atlas_world_graph;
+            use crate::generators::natural::AtlasTerrainRequestArtifact;
             let mut external = ExternalArtifacts::new();
             external.insert(
                 AtlasTerrainRequestArtifact::new(atlas)
@@ -1885,9 +1892,10 @@ pub(super) fn run_spherical_world_build_observed(
             )?;
             WorldBuildPhase::Graph.enter(phase);
             let graph_timing = observation.map(|o| o.span(BuildPhase::Graph, Some(1)));
+            // Keep enough entries for multi-stage Civ Atlas graphs (AtlasTerrain + Habitat + M2).
             let mut private_cache =
-                MemoryStageCache::with_max_entries(1).expect("one cache entry is valid");
-            let outcome = BuildEngine::new(atlas_terrain_graph()?).build_with_cancellation(
+                MemoryStageCache::with_max_entries(3).expect("three cache entries are valid");
+            let outcome = BuildEngine::new(civ_atlas_world_graph()?).build_with_cancellation(
                 request.root_seed,
                 external,
                 &mut private_cache,

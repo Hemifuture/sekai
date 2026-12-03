@@ -530,3 +530,113 @@ fn fs_overlay(input: OverlayOutput) -> @location(0) vec4<f32> {
     }
     return outlined;
 }
+
+struct MarkerOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) fill_color: vec4<f32>,
+    @location(2) outline_color: vec4<f32>,
+    @location(3) @interpolate(flat) shape: u32,
+    @location(4) local_ndc: vec2<f32>,
+};
+
+fn degenerate_marker(
+    fill_color: vec4<f32>,
+    outline_color: vec4<f32>,
+    shape: u32,
+) -> MarkerOutput {
+    var out: MarkerOutput;
+    out.position = vec4<f32>(0.0, 0.0, 2.0, 1.0);
+    out.uv = vec2<f32>(2.0, 2.0);
+    out.fill_color = fill_color;
+    out.outline_color = outline_color;
+    out.shape = shape;
+    out.local_ndc = vec2<f32>(0.0, 0.0);
+    return out;
+}
+
+fn expand_marker_billboard(
+    center_clip: vec4<f32>,
+    radius_px: f32,
+    fill_color: vec4<f32>,
+    outline_color: vec4<f32>,
+    shape: u32,
+    vertex: u32,
+) -> MarkerOutput {
+    if abs(center_clip.w) <= 0.000001 || radius_px <= 0.0 {
+        return degenerate_marker(fill_color, outline_color, shape);
+    }
+    var corner = vec2<f32>(-1.0, -1.0);
+    if vertex == 1u || vertex == 3u {
+        corner = vec2<f32>(1.0, -1.0);
+    } else if vertex == 2u || vertex == 5u {
+        corner = vec2<f32>(-1.0, 1.0);
+    } else if vertex == 4u {
+        corner = vec2<f32>(1.0, 1.0);
+    }
+    let center_ndc = center_clip.xy / center_clip.w;
+    let offset_ndc = corner * (radius_px * 2.0) / max(frame.viewport_pixels, vec2<f32>(1.0, 1.0));
+    let pos_ndc = center_ndc + offset_ndc;
+    var out: MarkerOutput;
+    out.position = vec4<f32>(pos_ndc * center_clip.w, center_clip.z, center_clip.w);
+    out.uv = corner;
+    out.fill_color = fill_color;
+    out.outline_color = outline_color;
+    out.shape = shape;
+    out.local_ndc = pos_ndc;
+    return out;
+}
+
+@vertex
+fn vs_map_marker(
+    @location(0) center: vec2<f32>,
+    @location(1) radius_px: f32,
+    @location(2) shape: u32,
+    @location(3) fill_color: vec4<f32>,
+    @location(4) outline_color: vec4<f32>,
+    @builtin(vertex_index) vertex: u32,
+) -> MarkerOutput {
+    let center_clip = frame.transform * vec4<f32>(center, 0.0, 1.0);
+    return expand_marker_billboard(center_clip, radius_px, fill_color, outline_color, shape, vertex);
+}
+
+@vertex
+fn vs_globe_marker(
+    @location(0) center: vec3<f32>,
+    @location(1) radius_px: f32,
+    @location(2) fill_color: vec4<f32>,
+    @location(3) outline_color: vec4<f32>,
+    @location(4) shape: u32,
+    @builtin(vertex_index) vertex: u32,
+) -> MarkerOutput {
+    let center_clip = frame.transform * vec4<f32>(center, 1.0);
+    let horizon = center_clip.w * 0.5;
+    if center_clip.z < horizon {
+        return degenerate_marker(fill_color, outline_color, shape);
+    }
+    return expand_marker_billboard(center_clip, radius_px, fill_color, outline_color, shape, vertex);
+}
+
+@fragment
+fn fs_marker(input: MarkerOutput) -> @location(0) vec4<f32> {
+    if frame.globe_silhouette_clip != 0u {
+        let radius = vec2<f32>(
+            length(vec3<f32>(frame.transform[0].x, frame.transform[1].x, frame.transform[2].x)),
+            length(vec3<f32>(frame.transform[0].y, frame.transform[1].y, frame.transform[2].y)),
+        );
+        let normalized = input.local_ndc / radius;
+        if dot(normalized, normalized) > 1.04 {
+            discard;
+        }
+    }
+    // Shape 0: mountain-pass diamond (M1); extensible for M2 settlement symbols.
+    let dist = abs(input.uv.x) + abs(input.uv.y);
+    if dist > 1.0 {
+        discard;
+    }
+    let aa = max(fwidth(dist), 0.04);
+    let edge_alpha = 1.0 - smoothstep(1.0 - aa, 1.0, dist);
+    let border_mix = smoothstep(0.64 - aa, 0.64 + aa, dist);
+    let base_color = mix(input.fill_color, input.outline_color, border_mix);
+    return vec4<f32>(base_color.rgb, base_color.a * edge_alpha);
+}

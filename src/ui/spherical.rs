@@ -74,6 +74,8 @@ pub enum SphericalCanvasAction {
     SetRiversVisible(bool),
     /// Shows or hides cartographic isolines (0 °C frost isotherm and elevation contours).
     SetIsolinesVisible(bool),
+    /// Shows or hides M1 human-geography mountain-pass markers (Civ Atlas worlds).
+    SetPassesVisible(bool),
     /// Shows or hides the dedicated right-hand hover inspection panel.
     SetHoverPanelVisible(bool),
     /// Toggles one semi-transparent data layer in the multi-select overlay stack.
@@ -192,6 +194,7 @@ pub struct SphericalCanvasState {
     show_coastlines: bool,
     show_rivers: bool,
     show_isolines: bool,
+    show_passes: bool,
     show_hover_panel: bool,
     composite_layers: Vec<CompositeOverlayLayer>,
     composite_opacity: f32,
@@ -219,6 +222,7 @@ impl Default for SphericalCanvasState {
             show_coastlines: true,
             show_rivers: true,
             show_isolines: true,
+            show_passes: true,
             show_hover_panel: true,
             composite_layers: Vec::new(),
             composite_opacity: 0.48,
@@ -357,6 +361,10 @@ impl SphericalCanvasState {
                     self.show_isolines = visible;
                     self.composite_dirty = true;
                 }
+                Ok(SphericalCanvasInvalidation::ACTIVE_PRESENTER_UNIFORM)
+            }
+            SphericalCanvasAction::SetPassesVisible(visible) => {
+                self.show_passes = visible;
                 Ok(SphericalCanvasInvalidation::ACTIVE_PRESENTER_UNIFORM)
             }
             SphericalCanvasAction::SetHoverPanelVisible(visible) => {
@@ -830,6 +838,7 @@ impl SphericalCanvasStateWire {
             show_coastlines: true,
             show_rivers: true,
             show_isolines: true,
+            show_passes: true,
             show_hover_panel: true,
             composite_layers: Vec::new(),
             composite_opacity: 0.48,
@@ -1127,6 +1136,7 @@ impl SphericalCanvasPreferencesWire {
             show_coastlines: true,
             show_rivers: true,
             show_isolines: true,
+            show_passes: true,
             show_hover_panel: true,
             composite_layers: Vec::new(),
             composite_opacity: 0.48,
@@ -1576,7 +1586,8 @@ pub fn queue_spherical_canvas_callback(
     .with_layer_visibility(state.field_state().layer_visibility())
     .with_coastlines_visible(state.show_coastlines)
     .with_rivers_visible(state.show_rivers)
-    .with_isolines_visible(state.show_isolines);
+    .with_isolines_visible(state.show_isolines)
+    .with_passes_visible(state.show_passes && presentation.document().habitat().is_some());
     ui.painter()
         .add(eframe::egui_wgpu::Callback::new_paint_callback(
             rect, callback,
@@ -1675,6 +1686,7 @@ fn show_quick_overlay_bar(
     let boundary_id = boundary_kind_field_id();
     let koppen_id = circulation_koppen_climate_field_id();
     let biome_id = potential_biome_field_id();
+    let habitability_id = crate::world::human::habitability_field_id();
     let temp_mean = circulation_mean_air_temperature_c_field_id();
     let temp_jan = circulation_january_air_temperature_c_field_id();
     let temp_jul = circulation_july_air_temperature_c_field_id();
@@ -1739,6 +1751,17 @@ fn show_quick_overlay_bar(
             .clicked()
     {
         push_quick_view(actions, biome_id, None);
+    }
+    if has(&habitability_id)
+        && theme::domain_chip(
+            ui,
+            cur_fill == Some(&habitability_id),
+            "宜居度",
+            DomainAccent::Biome,
+        )
+        .clicked()
+    {
+        push_quick_view(actions, habitability_id, None);
     }
     if has(&temp_mean)
         && theme::domain_chip(ui, is_temp, "气温", DomainAccent::Temp).clicked()
@@ -1811,13 +1834,16 @@ fn show_quick_overlay_bar(
         show_composite_overlay_picker(ui, presentation, state, actions);
     });
 
-    // Popover 2: Cartographic map elements (isolines, coastlines, rivers, graticule).
+    // Popover 2: Cartographic map elements (isolines, coastlines, rivers, graticule, optional passes).
+    let has_human = presentation.document().habitat().is_some();
+    let total_elements = if has_human { 5 } else { 4 };
     let active_elements = usize::from(state.show_isolines)
         + usize::from(state.show_coastlines)
         + usize::from(state.show_rivers)
-        + usize::from(state.show_graticule);
+        + usize::from(state.show_graticule)
+        + usize::from(has_human && state.show_passes);
     let elem_button = egui::Button::new(
-        egui::RichText::new(format!("要素 ({active_elements}/4)"))
+        egui::RichText::new(format!("要素 ({active_elements}/{total_elements})"))
             .size(11.5)
             .color(theme::rgb(p.ink_secondary)),
     )
@@ -1855,6 +1881,16 @@ fn show_quick_overlay_bar(
             .changed()
         {
             actions.push(SphericalCanvasAction::SetGraticuleVisible(grat));
+        }
+        if has_human {
+            let mut passes = state.show_passes;
+            if ui
+                .checkbox(&mut passes, "山脉关隘（4 强臂鞍点）")
+                .on_hover_text("M1 人文地理层检测的战略山脉关隘（橙金菱形标）")
+                .changed()
+            {
+                actions.push(SphericalCanvasAction::SetPassesVisible(passes));
+            }
         }
     });
 }
@@ -2017,6 +2053,7 @@ fn show_contextual_subribbon(
     let boundary_kind_id = boundary_kind_field_id();
     let boundary_strength_id = boundary_strength_field_id();
     let plate_velocity_id = plate_velocity_field_id();
+    let land_route_cost_id = crate::world::human::land_route_cost_field_id();
     let temp_mean = circulation_mean_air_temperature_c_field_id();
     let temp_jan = circulation_january_air_temperature_c_field_id();
     let temp_jul = circulation_july_air_temperature_c_field_id();
@@ -2060,7 +2097,8 @@ fn show_contextual_subribbon(
         is_terrain || is_tectonics || is_temp || is_rain || is_wind || is_ocean || is_rad;
     let has_tectonic_overlays =
         has(&boundary_kind_id) || has(&boundary_strength_id) || has(&plate_velocity_id);
-    if !has_submodes && !has_climate && !has_tectonic_overlays {
+    let has_human_overlays = has(&land_route_cost_id);
+    if !has_submodes && !has_climate && !has_tectonic_overlays && !has_human_overlays {
         return;
     }
 
@@ -2420,6 +2458,31 @@ fn show_contextual_subribbon(
                                 )));
                                 actions.push(SphericalCanvasAction::SetOverlayVisible(true));
                             }
+                        }
+                    }
+                }
+
+                if has_human_overlays {
+                    if has_submodes || has_climate || has_tectonic_overlays {
+                        ui.separator();
+                    }
+                    ui.label(
+                        egui::RichText::new("人文叠层")
+                            .size(11.5)
+                            .strong()
+                            .color(DomainAccent::Biome.color(p)),
+                    );
+                    let overlay_vis = state.field_state().overlay_visible();
+                    let selected = cur_overlay == Some(&land_route_cost_id) && overlay_vis;
+                    if theme::soft_pill(ui, selected, "陆路阻力", DomainAccent::Biome).clicked()
+                    {
+                        if selected {
+                            actions.push(SphericalCanvasAction::SelectOverlay(None));
+                        } else {
+                            actions.push(SphericalCanvasAction::SelectOverlay(Some(
+                                land_route_cost_id.clone(),
+                            )));
+                            actions.push(SphericalCanvasAction::SetOverlayVisible(true));
                         }
                     }
                 }
@@ -4147,6 +4210,16 @@ pub fn show_spherical_inspector(ui: &mut egui::Ui, model: &SphericalInspectorMod
                 ui.label(format!("{}: {}", row.label(), row.value()));
             }
         }
+        if !model.human_rows().is_empty() {
+            ui.add_space(4.0);
+            egui::CollapsingHeader::new("人文地理（M1）")
+                .default_open(model.human_expanded_by_default())
+                .show(ui, |ui| {
+                    for row in model.human_rows() {
+                        ui.label(format!("{}: {}", row.label(), row.value()));
+                    }
+                });
+        }
         for diagnostic in model.diagnostics() {
             let accent = match diagnostic.severity() {
                 ViewDiagnosticSeverity::Info => DomainAccent::Primary,
@@ -4405,6 +4478,8 @@ impl SphericalInspectorDiagnostic {
 pub struct SphericalInspectorModel {
     entity: Option<SelectedSurfaceEntity>,
     rows: Vec<SphericalInspectorRow>,
+    human_rows: Vec<SphericalInspectorRow>,
+    human_expanded_by_default: bool,
     diagnostics: Vec<SphericalInspectorDiagnostic>,
 }
 
@@ -4417,6 +4492,16 @@ impl SphericalInspectorModel {
     /// Returns formatted rows in stable display order.
     pub fn rows(&self) -> &[SphericalInspectorRow] {
         &self.rows
+    }
+
+    /// Returns formatted M1 human-geography attribution and pass rows for the selected entity.
+    pub fn human_rows(&self) -> &[SphericalInspectorRow] {
+        &self.human_rows
+    }
+
+    /// Returns whether the human-geography inspector section should open by default.
+    pub const fn human_expanded_by_default(&self) -> bool {
+        self.human_expanded_by_default
     }
 
     /// Returns whether a row is present.
@@ -4554,6 +4639,8 @@ fn build_spherical_inspector_model_with_diagnostics(
     let surface = presentation.document().surface_for_ui();
     let entity = state.selected_entity();
     let mut rows = Vec::new();
+    let mut human_rows = Vec::new();
+    let mut human_expanded_by_default = false;
 
     match entity {
         Some(SelectedSurfaceEntity::Cell(cell)) => {
@@ -4616,6 +4703,85 @@ fn build_spherical_inspector_model_with_diagnostics(
                     value: format_field_id(&schema.id),
                 });
             }
+            if let Some(atlas_doc) = presentation.document().atlas() {
+                let atlas = atlas_doc.snapshot();
+                let habitat = atlas_doc.habitat();
+                if let Some(eval) =
+                    crate::world::human::evaluate_cell_habitability_from_atlas(atlas, cell)
+                {
+                    let pass = habitat.pass_at(cell);
+                    human_expanded_by_default = state.fill_field()
+                        == Some(&crate::world::human::habitability_field_id())
+                        || pass.is_some();
+                    if let Some(veto) = eval.veto {
+                        let reason = match veto {
+                            crate::world::human::HabitabilityVeto::OceanCell => "海洋格元",
+                            crate::world::human::HabitabilityVeto::PolarIceCap => {
+                                "EF 极地冰盖（不可居、不可陆行）"
+                            }
+                            crate::world::human::HabitabilityVeto::InsufficientDryLand => {
+                                "干地比例不足（≤ 5%）"
+                            }
+                        };
+                        human_rows.push(SphericalInspectorRow {
+                            label: "宜居度",
+                            value: format!("0.0（硬否决：{reason}）"),
+                        });
+                    } else {
+                        human_rows.push(SphericalInspectorRow {
+                            label: "宜居度",
+                            value: format!("{:.1}", eval.score),
+                        });
+                        human_rows.push(SphericalInspectorRow {
+                            label: "归因算式",
+                            value: format!(
+                                "max(0, ({:.1} 群落 + {:.1} 灌溉 + {:.1} 冲积 + {:.1} 滨水 − {:.1} 地形) × {:.2} 干地)",
+                                eval.biome_base,
+                                eval.river_irrigation,
+                                eval.alluvial_bonus,
+                                eval.waterfront_bonus,
+                                eval.relief_penalty,
+                                eval.dry_fraction,
+                            ),
+                        });
+                        let slope_text = match eval.mean_slope_m_per_km {
+                            Some(slope) => format!("{slope:.2} m/km"),
+                            None => "无陆邻坡样本（孤岛）".to_owned(),
+                        };
+                        human_rows.push(SphericalInspectorRow {
+                            label: "陆邻均坡",
+                            value: slope_text,
+                        });
+                        let mut tags = Vec::new();
+                        if eval.is_natural_harbor {
+                            tags.push("天然良港代理");
+                        }
+                        if eval.is_estuary {
+                            tags.push("入海河口");
+                        }
+                        if eval.borders_open_lake {
+                            tags.push("开敞淡水湖岸");
+                        } else if eval.borders_closed_lake {
+                            tags.push("内流闭湖岸");
+                        }
+                        if !tags.is_empty() {
+                            human_rows.push(SphericalInspectorRow {
+                                label: "区位特征",
+                                value: tags.join(" · "),
+                            });
+                        }
+                    }
+                    if let Some(pass) = pass {
+                        human_rows.push(SphericalInspectorRow {
+                            label: "山脉关隘",
+                            value: format!(
+                                "高程 {:.0} m｜双侧山脊 +{:.0} m｜双侧谷地 −{:.0} m",
+                                pass.elevation_m, pass.ridge_prominence_m, pass.valley_drop_m
+                            ),
+                        });
+                    }
+                }
+            }
         }
         Some(SelectedSurfaceEntity::Edge(edge)) => {
             let index = edge.raw() as usize;
@@ -4625,11 +4791,22 @@ fn build_spherical_inspector_model_with_diagnostics(
                 .and_then(|entry| entry.view())
                 .filter(|view| view.schema().domain == FieldDomain::Edges)
                 .ok_or(SphericalUiError::UnsupportedInspectorEntity)?;
+            let is_impassable_land_route = view.schema().id
+                == crate::world::human::land_route_cost_field_id()
+                && presentation
+                    .document()
+                    .habitat()
+                    .and_then(|h| h.land_edge_cost().get(index))
+                    .is_some_and(|cost| !cost.is_finite());
             let value =
                 format_field_value(view, index).ok_or(SphericalUiError::EntityValueMissing)?;
             rows.push(SphericalInspectorRow {
                 label: "边值",
-                value: value.text,
+                value: if is_impassable_land_route {
+                    "不可通行（海洋或极地冰盖）".to_owned()
+                } else {
+                    value.text
+                },
             });
             let owners = surface
                 .edge(edge)
@@ -4728,6 +4905,8 @@ fn build_spherical_inspector_model_with_diagnostics(
     Ok(SphericalInspectorModel {
         entity,
         rows,
+        human_rows,
+        human_expanded_by_default,
         diagnostics,
     })
 }

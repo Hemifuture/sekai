@@ -93,9 +93,8 @@ impl HabitatGenerator {
             is_land[i] = land;
             if land {
                 let lat_rad = f64::asin(cell.centroid.components()[2].clamp(-1.0, 1.0));
-                is_ice_cap[i] =
-                    classify_koppen_peel_2007(false, lat_rad, &air_temp[i], &precip[i])
-                        == KOPPEN_ICE_CAP_CLASS;
+                is_ice_cap[i] = classify_koppen_peel_2007(false, lat_rad, &air_temp[i], &precip[i])
+                    == KOPPEN_ICE_CAP_CLASS;
                 if let Some(lake_id) = atlas.cell_lake_id(i) {
                     if let Some(lake) = atlas.lakes().get(lake_id) {
                         if lake.monthly_outflow_m3_s().iter().any(|&v| v > 0.0) {
@@ -197,11 +196,7 @@ impl HabitatGenerator {
             }
             let dist_km = edge.center_distance.get() / 1_000.0;
             land_edge_cost[ei] = compute_land_edge_static_cost(
-                dist_km,
-                exposed[u],
-                exposed[v],
-                biomes[u],
-                biomes[v],
+                dist_km, exposed[u], exposed[v], biomes[u], biomes[v],
             );
         }
 
@@ -376,7 +371,10 @@ mod tests {
     #[test]
     fn four_arm_saddle_treats_equal_elevation_as_neutral() {
         let ring = [1200.0, 1000.0, 820.0, 1000.0, 1170.0, 860.0];
-        assert_eq!(classify_four_arm_saddle(1000.0, &ring), Some((170.0, 140.0)));
+        assert_eq!(
+            classify_four_arm_saddle(1000.0, &ring),
+            Some((170.0, 140.0))
+        );
     }
 
     #[test]
@@ -423,8 +421,8 @@ mod tests {
             let cancel = BuildCancellation::new();
             let atlas = AtlasTerrainGenerator::generate(&req, &cancel).expect("atlas generate");
             let t0 = std::time::Instant::now();
-            let habitat = HabitatGenerator::generate(atlas.snapshot(), &cancel)
-                .expect("habitat generate");
+            let habitat =
+                HabitatGenerator::generate(atlas.snapshot(), &cancel).expect("habitat generate");
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
             habitat
@@ -460,7 +458,11 @@ mod tests {
                 seed,
                 elapsed_ms,
                 habitat.mountain_passes().len(),
-                habitat.land_edge_cost().iter().filter(|v| v.is_finite()).count()
+                habitat
+                    .land_edge_cost()
+                    .iter()
+                    .filter(|v| v.is_finite())
+                    .count()
             );
 
             // Verify identity-only artifact serialization (avoids JSON hashing dense vectors).
