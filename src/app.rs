@@ -66,10 +66,11 @@ use crate::{
         spherical::{
             apply_spherical_canvas_action, derived_pick_rows,
             interact_spherical_canvas_with_minerals, paint_mineral_deposits,
-            paint_spherical_canvas_legend, paint_spherical_graticule,
-            queue_spherical_canvas_callback, show_spherical_controls, show_spherical_derived_pick,
-            show_spherical_hover_panel, show_spherical_inspector, SphericalCanvasAction,
-            SphericalCanvasState, SphericalDerivedPick, SphericalInspectorCache,
+            paint_spherical_attribution_badge, paint_spherical_canvas_legend,
+            paint_spherical_graticule, queue_spherical_canvas_callback, show_spherical_controls,
+            show_spherical_derived_pick, show_spherical_hover_panel, show_spherical_inspector,
+            SphericalCanvasAction, SphericalCanvasState, SphericalDerivedPick,
+            SphericalInspectorCache,
         },
     },
     view::{DisplayRevisionClock, VectorGlyphLod},
@@ -1052,6 +1053,8 @@ pub struct TemplateApp {
     mineral_view: crate::ui::spherical::MineralViewState,
     mineral_editor: mineral_panel::MineralPanelEditorState,
     mineral_validation_error: Option<crate::world::natural::MineralSpecError>,
+    show_about_window: bool,
+    about_attribution_copied: bool,
     stage_cache: MemoryStageCache,
     frame_sampler: FrameSampler,
     build_observation: Option<BuildObservation>,
@@ -1228,6 +1231,8 @@ impl Default for TemplateApp {
             mineral_view: crate::ui::spherical::MineralViewState::default(),
             mineral_editor: mineral_panel::MineralPanelEditorState::default(),
             mineral_validation_error: None,
+            show_about_window: false,
+            about_attribution_copied: false,
             stage_cache: MemoryStageCache::new(),
             frame_sampler: frame_stats::runtime_frame_sampler(),
             build_observation: None,
@@ -3314,6 +3319,7 @@ impl TemplateApp {
                             &self.spherical_canvas_state,
                             rect,
                         );
+                        paint_spherical_attribution_badge(ui, &self.spherical_canvas_state, rect);
                         true
                     })
                 });
@@ -3510,6 +3516,19 @@ impl eframe::App for TemplateApp {
                     #[cfg(not(target_arch = "wasm32"))]
                     {
                         self.show_project_menus(ui, &mut project_actions);
+                    }
+                    if crate::ui::theme::soft_pill(
+                        ui,
+                        self.show_about_window,
+                        "关于",
+                        crate::ui::theme::DomainAccent::Primary,
+                    )
+                    .clicked()
+                    {
+                        self.show_about_window = !self.show_about_window;
+                        if !self.show_about_window {
+                            self.about_attribution_copied = false;
+                        }
                     }
                     if !show_world_tab && self.world_build.is_some() {
                         ui.separator();
@@ -4371,11 +4390,136 @@ impl eframe::App for TemplateApp {
         self.try_start_open_build();
         self.try_start_pending_rebuild();
 
+        self.show_about_dialog(ctx, &mut spherical_actions);
         self.show_active_canvas_after_actions(ctx, std::mem::take(&mut spherical_actions));
     }
 }
 
 impl TemplateApp {
+    fn show_about_dialog(
+        &mut self,
+        ctx: &egui::Context,
+        spherical_actions: &mut Vec<SphericalCanvasAction>,
+    ) {
+        if !self.show_about_window {
+            return;
+        }
+        use crate::ui::field::localization as text;
+        let p = crate::ui::theme::palette_for_ctx(ctx);
+        let mut open = self.show_about_window;
+        egui::Window::new("关于 Sekai")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(420.0)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    crate::ui::theme::paint_brand_mark(ui);
+                    ui.vertical(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!("Sekai v{}", env!("CARGO_PKG_VERSION")))
+                                .strong()
+                                .size(15.0)
+                                .color(crate::ui::theme::rgb(p.ink_primary)),
+                        );
+                        ui.label(
+                            egui::RichText::new("球面幻想世界地图生成器（Rust · egui · wgpu）")
+                                .size(11.5)
+                                .color(crate::ui::theme::rgb(p.ink_secondary)),
+                        );
+                    });
+                });
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                ui.label(
+                    egui::RichText::new("作品使用与推荐署名")
+                        .strong()
+                        .size(12.5)
+                        .color(crate::ui::theme::rgb(p.ink_primary)),
+                );
+                ui.add_space(3.0);
+                ui.label(
+                    egui::RichText::new(text::SEKAI_ABOUT_ATTRIBUTION_BODY)
+                        .size(11.5)
+                        .color(crate::ui::theme::rgb(p.ink_secondary)),
+                );
+                ui.add_space(6.0);
+
+                egui::Frame::NONE
+                    .fill(crate::ui::theme::rgb(p.card_tint_bg))
+                    .stroke(egui::Stroke::new(
+                        1.0_f32,
+                        crate::ui::theme::rgb(p.border_subtle),
+                    ))
+                    .corner_radius(egui::CornerRadius::same(6))
+                    .inner_margin(egui::Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            egui::RichText::new(text::SEKAI_RECOMMENDED_ATTRIBUTION)
+                                .monospace()
+                                .size(11.5)
+                                .color(crate::ui::theme::rgb(p.ink_primary)),
+                        );
+                    });
+                ui.add_space(5.0);
+                ui.horizontal(|ui| {
+                    if crate::ui::theme::primary_button(ui, true, "复制推荐署名").clicked() {
+                        ctx.copy_text(text::SEKAI_RECOMMENDED_ATTRIBUTION.to_owned());
+                        self.about_attribution_copied = true;
+                    }
+                    if self.about_attribution_copied {
+                        ui.label(
+                            egui::RichText::new("已复制到剪贴板")
+                                .size(11.0)
+                                .color(crate::ui::theme::DomainAccent::Ok.color(p)),
+                        );
+                    }
+                });
+
+                ui.add_space(8.0);
+                let mut show_badge = self.spherical_canvas_state.show_attribution_badge();
+                if ui
+                    .checkbox(&mut show_badge, text::SEKAI_ATTRIBUTION_BADGE_TOGGLE_LABEL)
+                    .on_hover_text(text::SEKAI_ATTRIBUTION_BADGE_TOGGLE_HINT)
+                    .changed()
+                {
+                    spherical_actions.push(SphericalCanvasAction::SetAttributionBadgeVisible(
+                        show_badge,
+                    ));
+                }
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new("开源协议与上游致谢")
+                        .strong()
+                        .size(12.0)
+                        .color(crate::ui::theme::rgb(p.ink_primary)),
+                );
+                ui.add_space(2.0);
+                ui.label(
+                    egui::RichText::new(text::SEKAI_ABOUT_LICENSE_BODY)
+                        .size(11.0)
+                        .color(crate::ui::theme::rgb(p.ink_muted)),
+                );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.hyperlink_to("GitHub 仓库", text::SEKAI_REPO_URL);
+                    ui.label("·");
+                    ui.hyperlink_to("在线体验（WebGPU）", text::SEKAI_PAGES_URL);
+                });
+            });
+        if !open {
+            self.show_about_window = false;
+            self.about_attribution_copied = false;
+        }
+    }
+
     fn finish_author_input(
         &mut self,
         editing: AuthorInputs,

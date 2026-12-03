@@ -74,6 +74,8 @@ pub enum SphericalCanvasAction {
     SetRiversVisible(bool),
     /// Shows or hides cartographic isolines (0 °C frost isotherm and elevation contours).
     SetIsolinesVisible(bool),
+    /// Shows or hides the restrained cartographic attribution badge in the viewport corner.
+    SetAttributionBadgeVisible(bool),
     /// Shows or hides the dedicated right-hand hover inspection panel.
     SetHoverPanelVisible(bool),
     /// Toggles one semi-transparent data layer in the multi-select overlay stack.
@@ -192,6 +194,7 @@ pub struct SphericalCanvasState {
     show_coastlines: bool,
     show_rivers: bool,
     show_isolines: bool,
+    show_attribution_badge: bool,
     show_hover_panel: bool,
     composite_layers: Vec<CompositeOverlayLayer>,
     composite_opacity: f32,
@@ -219,6 +222,7 @@ impl Default for SphericalCanvasState {
             show_coastlines: true,
             show_rivers: true,
             show_isolines: true,
+            show_attribution_badge: true,
             show_hover_panel: true,
             composite_layers: Vec::new(),
             composite_opacity: 0.48,
@@ -358,6 +362,10 @@ impl SphericalCanvasState {
                     self.composite_dirty = true;
                 }
                 Ok(SphericalCanvasInvalidation::ACTIVE_PRESENTER_UNIFORM)
+            }
+            SphericalCanvasAction::SetAttributionBadgeVisible(visible) => {
+                self.show_attribution_badge = visible;
+                Ok(SphericalCanvasInvalidation::NONE)
             }
             SphericalCanvasAction::SetHoverPanelVisible(visible) => {
                 self.show_hover_panel = visible;
@@ -525,6 +533,12 @@ impl SphericalCanvasState {
     /// Returns whether cartographic isolines (0 °C frost line and contours) are enabled.
     pub const fn show_isolines(&self) -> bool {
         self.show_isolines
+    }
+
+    /// Returns whether the restrained cartographic attribution badge is visible in the viewport
+    /// corner (shared by live 2D/3D canvases and future image export).
+    pub const fn show_attribution_badge(&self) -> bool {
+        self.show_attribution_badge
     }
 
     /// Returns whether river polylines are enabled.
@@ -800,6 +814,7 @@ struct SphericalCanvasStateWire {
     globe_camera: GlobeCameraWire,
     field_state: SphericalFieldStateWire,
     vector_phase: f32,
+    show_attribution_badge: bool,
 }
 
 impl Default for SphericalCanvasStateWire {
@@ -818,6 +833,7 @@ impl SphericalCanvasStateWire {
             globe_camera: GlobeCameraWire::from_camera(state.globe_camera),
             field_state: SphericalFieldStateWire::from_state(&state.field_state),
             vector_phase: state.vector_animation.phase(),
+            show_attribution_badge: state.show_attribution_badge,
         }
     }
 
@@ -837,6 +853,7 @@ impl SphericalCanvasStateWire {
             show_coastlines: true,
             show_rivers: true,
             show_isolines: true,
+            show_attribution_badge: self.show_attribution_badge,
             show_hover_panel: true,
             composite_layers: Vec::new(),
             composite_opacity: 0.48,
@@ -1134,6 +1151,7 @@ impl SphericalCanvasPreferencesWire {
             show_coastlines: true,
             show_rivers: true,
             show_isolines: true,
+            show_attribution_badge: true,
             show_hover_panel: true,
             composite_layers: Vec::new(),
             composite_opacity: 0.48,
@@ -2048,6 +2066,15 @@ fn show_quick_overlay_bar(
                 m_view.show_deposits = show_m;
             }
         }
+        ui.separator();
+        let mut badge = state.show_attribution_badge;
+        if ui
+            .checkbox(&mut badge, text::SEKAI_ATTRIBUTION_BADGE_TOGGLE_LABEL)
+            .on_hover_text(text::SEKAI_ATTRIBUTION_BADGE_TOGGLE_HINT)
+            .changed()
+        {
+            actions.push(SphericalCanvasAction::SetAttributionBadgeVisible(badge));
+        }
     });
 }
 
@@ -2851,6 +2878,80 @@ pub fn paint_spherical_graticule(ui: &egui::Ui, state: &SphericalCanvasState, re
     }
 }
 
+/// Fixed height (logical px) of the restrained cartographic attribution badge at the
+/// bottom-right corner of the 2D/3D viewport, shared for mineral-legend clearance.
+const ATTRIBUTION_BADGE_HEIGHT: f32 = 22.0;
+
+/// Paints a restrained, low-saturation cartographic attribution badge at the bottom-right corner
+/// of the 2D/3D map viewport when enabled (`state.show_attribution_badge()`).
+///
+/// Uses the active theme's legend glass/border/ink tokens so it stays legible yet unobtrusive in
+/// both light and dark themes, and never overlaps the primary bottom-left legend or the lifted
+/// mineral legend card.
+pub(crate) fn paint_spherical_attribution_badge(
+    ui: &egui::Ui,
+    state: &SphericalCanvasState,
+    rect: egui::Rect,
+) {
+    if !state.show_attribution_badge || rect.width() < 320.0 || rect.height() < 180.0 {
+        return;
+    }
+    let painter = ui.painter_at(rect);
+    let p = theme::palette(ui);
+    let [bg_r, bg_g, bg_b, bg_a] = p.legend_bg;
+    let bg = egui::Color32::from_rgba_unmultiplied(bg_r, bg_g, bg_b, ((bg_a as f32) * 0.84) as u8);
+    let [br_r, br_g, br_b, br_a] = p.legend_border;
+    let border = egui::Stroke::new(
+        1.0_f32,
+        egui::Color32::from_rgba_unmultiplied(br_r, br_g, br_b, ((br_a as f32) * 0.85) as u8),
+    );
+    let [ink_r, ink_g, ink_b] = p.ink_secondary;
+    let ink = egui::Color32::from_rgba_unmultiplied(ink_r, ink_g, ink_b, 212);
+    let [acc_r, acc_g, acc_b] = p.accent_primary;
+    let dot_fill = egui::Color32::from_rgba_unmultiplied(acc_r, acc_g, acc_b, 196);
+
+    let font = egui::FontId::proportional(10.5);
+    let galley = painter.layout_no_wrap(text::SEKAI_CARTOGRAPHIC_BADGE_TEXT.to_owned(), font, ink);
+    let pad_x = 9.0_f32;
+    let dot_space = 11.0_f32;
+    let pill_w = pad_x * 2.0 + dot_space + galley.size().x;
+    let pill_h = ATTRIBUTION_BADGE_HEIGHT;
+    let margin_x = 14.0_f32;
+    let margin_y = 12.0_f32;
+    let pill_rect = egui::Rect::from_min_size(
+        egui::pos2(
+            rect.max.x - margin_x - pill_w,
+            rect.max.y - margin_y - pill_h,
+        ),
+        egui::vec2(pill_w, pill_h),
+    );
+
+    painter.rect_filled(pill_rect, 6.0_f32, bg);
+    painter.rect_stroke(pill_rect, 6.0_f32, border, egui::StrokeKind::Inside);
+
+    // Subtle 4-point compass diamond accent left of the caption.
+    let cx = pill_rect.min.x + pad_x + 3.2;
+    let cy = pill_rect.center().y;
+    let dr = 3.2_f32;
+    let diamond = vec![
+        egui::pos2(cx, cy - dr),
+        egui::pos2(cx + dr * 0.85, cy),
+        egui::pos2(cx, cy + dr),
+        egui::pos2(cx - dr * 0.85, cy),
+    ];
+    painter.add(egui::Shape::convex_polygon(
+        diamond,
+        dot_fill,
+        egui::Stroke::NONE,
+    ));
+
+    let text_pos = egui::pos2(
+        pill_rect.min.x + pad_x + dot_space,
+        pill_rect.center().y - galley.size().y * 0.5,
+    );
+    painter.galley(text_pos, galley, ink);
+}
+
 /// Paints a compact, SSOT-driven floating legend/colorbar on the bottom-left
 /// of the spherical canvas so scalar ranges, zero anchors, categories, and
 /// vector speed scales read directly alongside the map.
@@ -3503,8 +3604,16 @@ pub(crate) fn paint_mineral_deposits(
     };
     let box_w = (cols as f32 * col_w).max(256.0) + 2.0 * pad;
     let box_h = pad + 18.0 + rows as f32 * row_h + heat_h + 16.0 + pad;
+    let badge_clearance = if state.show_attribution_badge {
+        ATTRIBUTION_BADGE_HEIGHT + 8.0
+    } else {
+        0.0
+    };
     let box_rect = egui::Rect::from_min_size(
-        egui::pos2(rect.max.x - margin - box_w, rect.max.y - margin - box_h),
+        egui::pos2(
+            rect.max.x - margin - box_w,
+            rect.max.y - margin - badge_clearance - box_h,
+        ),
         egui::vec2(box_w, box_h),
     );
     painter.rect_filled(box_rect, 10.0_f32, bg);
@@ -5682,4 +5791,37 @@ pub enum SphericalUiError {
     /// A publication update failed and must retain the prior complete state.
     #[error(transparent)]
     Presentation(#[from] SphericalPresentationError),
+}
+
+#[cfg(test)]
+mod attribution_badge_tests {
+    use super::*;
+
+    #[test]
+    fn attribution_badge_defaults_on_persists_and_needs_no_gpu_invalidation() {
+        let mut state = SphericalCanvasState::default();
+        assert!(state.show_attribution_badge());
+
+        let invalidation = state
+            .apply(SphericalCanvasAction::SetAttributionBadgeVisible(false))
+            .expect("toggling attribution badge succeeds");
+        assert_eq!(invalidation, SphericalCanvasInvalidation::NONE);
+        assert!(!state.show_attribution_badge());
+
+        let json = serde_json::to_string(&state).expect("serialize canvas state");
+        let restored: SphericalCanvasState =
+            serde_json::from_str(&json).expect("deserialize canvas state");
+        assert!(!restored.show_attribution_badge());
+
+        // Legacy persisted state lacking `show_attribution_badge` must default to enabled.
+        let mut legacy_value: serde_json::Value =
+            serde_json::from_str(&json).expect("parse canvas state JSON");
+        legacy_value
+            .as_object_mut()
+            .expect("canvas state wire is object")
+            .remove("show_attribution_badge");
+        let migrated: SphericalCanvasState =
+            serde_json::from_value(legacy_value).expect("migrate legacy canvas state");
+        assert!(migrated.show_attribution_badge());
+    }
 }

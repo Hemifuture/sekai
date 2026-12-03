@@ -562,6 +562,31 @@ pub(crate) const fn localized_mineral_preset(
     }
 }
 
+/// Canonical repository URL for brand attribution and in-app links.
+pub(crate) const SEKAI_REPO_URL: &str = "https://github.com/Hemifuture/sekai";
+/// Canonical GitHub Pages preview URL for brand attribution and in-app links.
+pub(crate) const SEKAI_PAGES_URL: &str = "https://hemifuture.github.io/sekai/";
+/// Recommended voluntary attribution line for creator works using Sekai-generated maps/data.
+pub(crate) const SEKAI_RECOMMENDED_ATTRIBUTION: &str =
+    "Map generated with Sekai (github.com/Hemifuture/sekai)";
+/// Restrained cartographic watermark badge rendered at the bottom-right corner of map/globe views.
+pub(crate) const SEKAI_CARTOGRAPHIC_BADGE_TEXT: &str =
+    "Generated with Sekai · hemifuture.github.io/sekai";
+/// Checkbox label for toggling the cartographic attribution badge.
+pub(crate) const SEKAI_ATTRIBUTION_BADGE_TOGGLE_LABEL: &str = "制图角标（Sekai 署名）";
+/// Hover description explaining the voluntary, hideable cartographic attribution badge.
+pub(crate) const SEKAI_ATTRIBUTION_BADGE_TOGGLE_HINT: &str =
+    "在地图右下角显示克制的制图角标，截屏或分享时自然带出 Sekai 标识，可随时关闭";
+/// Friendly voluntary attribution note shown alongside data/map export actions.
+pub(crate) const SEKAI_EXPORT_ATTRIBUTION_HINT: &str =
+    "生成的地图与气候数据可自由用于小说、跑团与独立游戏；欢迎在作品角落署名：Map generated with Sekai (github.com/Hemifuture/sekai)";
+/// About-window summary of soft voluntary attribution and creator showcase invitation.
+pub(crate) const SEKAI_ABOUT_ATTRIBUTION_BODY: &str =
+    "使用 Sekai 生成的地图与数据可自由用于小说、跑团、设定集与独立游戏。如果你愿意在作品或画面角落标注下方推荐署名，欢迎通过 GitHub Issues / Discussions 投稿反馈，我们会整理收录展示！";
+/// About-window license and upstream attribution summary (strictly aligned with AGPL-3.0-only & NOTICE-ATLAS.md).
+pub(crate) const SEKAI_ABOUT_LICENSE_BODY: &str =
+    "Sekai 软件源码按 AGPL-3.0-only 开源（不附加额外强制署名条款），其中地形初态模块 crates/civ-atlas-terrain 移植自 guaner-334/civ-atlas，完整上游致谢与许可声明见仓库 LICENSE-AGPL-3.0 与 NOTICE-ATLAS.md。";
+
 pub(crate) const fn localized_mineral_category_short(
     cat: crate::world::natural::MineralCategory,
 ) -> &'static str {
