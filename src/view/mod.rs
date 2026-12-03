@@ -52,7 +52,17 @@ pub use palette::{
     TEMPERATURE_DISPLAY_MIN_C, TEMPERATURE_SEASONALITY_DISPLAY_MAX_C,
     TERRAIN_SLOPE_DISPLAY_MAX_DEG, WATER_BALANCE_DISPLAY_RADIUS_MM_YR,
 };
-pub(crate) use palette::{terrain_water_color, SITE_FOOTPRINT_SRGB, SITE_REQUESTED_FOOTPRINT_SRGB};
+pub(crate) use palette::{
+    mineral_backdrop_land_linear, mineral_backdrop_ocean_linear, mineral_category_rgb,
+    mineral_category_shape, mineral_grade_marker_scale, mineral_province_swatch_linear,
+    sample_mineral_species_heatmap_linear, sample_mineral_species_heatmap_srgb,
+    terrain_water_color, MineralMarkerShape, MINERAL_BACKDROP_HEATMAP_ALPHA,
+    MINERAL_BACKDROP_LAKE_LINEAR, MINERAL_BACKDROP_MARKERS_ALPHA, MINERAL_DISPLAY_MIN_SUITABILITY,
+    MINERAL_LABEL_FG_RGBA, MINERAL_LABEL_SHADOW_RGBA, MINERAL_LEGEND_STROKE_DARK_RGBA,
+    MINERAL_LEGEND_STROKE_LIGHT_RGBA, MINERAL_MARKER_BONANZA_RING_RGBA, MINERAL_MARKER_RIM_RGBA,
+    MINERAL_MARKER_SHADOW_RGBA, MINERAL_PROVINCE_BLEND_POWER, SITE_FOOTPRINT_SRGB,
+    SITE_REQUESTED_FOOTPRINT_SRGB,
+};
 pub(crate) use palette::{UiThemePalette, BRAND_MARK_DARK, UI_THEME_DARK, UI_THEME_LIGHT};
 pub(crate) use palette::{
     WorldLoadingPalette, WORLD_LOADING_PALETTE_DARK, WORLD_LOADING_PALETTE_LIGHT,

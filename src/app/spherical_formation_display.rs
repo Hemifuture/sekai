@@ -605,12 +605,10 @@ impl FormationDisplayCache {
             }
             mean_relative_humidity_pct
                 .push(((rh_sum / CLIMATE_MONTH_COUNT as f64) * 100.0).clamp(0.0, 100.0) as f32);
-            let ai = if pet_yr > 1.0 {
-                (f64::from(precip_yr) / pet_yr).min(10.0)
-            } else if precip_yr > 0.0 {
-                10.0
-            } else {
-                0.0
+            let ai = match crate::world::natural::unep_aridity_index(f64::from(precip_yr), pet_yr) {
+                crate::world::natural::UnepAridityIndex::Finite(ratio) => ratio.min(10.0),
+                crate::world::natural::UnepAridityIndex::WetLimit => 10.0,
+                crate::world::natural::UnepAridityIndex::Undefined => 0.0,
             };
             aridity_index.push(ai as f32);
             budyko_runoff_mm.push(runoff_yr as f32);

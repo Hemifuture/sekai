@@ -1,13 +1,14 @@
 //! Field document for the independently generated Atlas current state.
 
 use crate::ui::field::localization as text;
+
 use std::sync::Arc;
 
 use super::field_document::{owned_view_diagnostics, FieldDocument};
 use super::spherical_formation_display::FormationDisplayCache;
-use crate::engine::BuildOutcome;
+use crate::engine::{BuildOutcome, PreparedArtifact};
 use crate::generators::human::HabitatArtifact;
-use crate::generators::natural::AtlasTerrainArtifact;
+use crate::generators::natural::{AtlasMetallogenicEnvArtifact, AtlasTerrainArtifact};
 use crate::view::{
     DisplayRangeMode, FieldCatalog, FieldPayloadRef, FieldViewError, OwnedViewDiagnostic,
     SphericalPresentationSource,
@@ -31,7 +32,8 @@ use crate::world::spatial::{SphericalSurfaceSnapshot, SurfaceRef};
 
 /// Immutable current terrain, initialized water, current climate, and M1 human-geography base from one verified build.
 pub struct AtlasFieldDocument {
-    artifact: Arc<AtlasTerrainArtifact>,
+    artifact: PreparedArtifact<AtlasTerrainArtifact>,
+    metallogenic_env: PreparedArtifact<AtlasMetallogenicEnvArtifact>,
     habitat: Arc<HabitatArtifact>,
     land_route_cost_display: Vec<f32>,
     source: SphericalPresentationSource,
@@ -49,13 +51,17 @@ impl AtlasFieldDocument {
         let provenance = outcome.verified_provenance().map_err(|e| e.to_string())?;
         let artifact = outcome
             .artifacts
-            .get::<AtlasTerrainArtifact>()
+            .get_prepared::<AtlasTerrainArtifact>()
+            .map_err(|e| e.to_string())?;
+        let metallogenic_env = outcome
+            .artifacts
+            .get_prepared::<AtlasMetallogenicEnvArtifact>()
             .map_err(|e| e.to_string())?;
         let habitat = outcome
             .artifacts
             .get::<HabitatArtifact>()
             .map_err(|e| e.to_string())?;
-        let snapshot = artifact.snapshot();
+        let snapshot = artifact.get().snapshot();
         habitat
             .snapshot()
             .validate_against(snapshot)
@@ -110,6 +116,7 @@ impl AtlasFieldDocument {
         });
         let document = Self {
             artifact,
+            metallogenic_env,
             habitat,
             land_route_cost_display,
             source,
@@ -127,7 +134,17 @@ impl AtlasFieldDocument {
 
     /// Returns the same final snapshot used for terrain, water, climate and picking.
     pub fn snapshot(&self) -> &AtlasTerrainSnapshot {
-        self.artifact.snapshot()
+        self.artifact.get().snapshot()
+    }
+    /// Returns the validated, pre-hashed engine terrain artifact for downstream mineral stage execution.
+    pub(super) fn terrain_artifact(&self) -> PreparedArtifact<AtlasTerrainArtifact> {
+        self.artifact.clone()
+    }
+    /// Returns the validated, pre-hashed terrain-derived metallogenic environment artifact.
+    pub(super) fn metallogenic_env_artifact(
+        &self,
+    ) -> PreparedArtifact<AtlasMetallogenicEnvArtifact> {
+        self.metallogenic_env.clone()
     }
     /// Returns the bound M1 human-geography base snapshot (habitability, land route cost, passes).
     pub fn habitat(&self) -> &HabitatSnapshot {

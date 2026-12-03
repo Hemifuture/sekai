@@ -18,14 +18,18 @@ use crate::world::spatial::{dot, SphericalSurfaceSnapshot, SurfaceRef, UnitVecto
 use crate::world::CellId;
 
 /// Identity version for fixed-bed water classes, material prior, tectonics, and current runoff.
-/// Version 10 exposes Civ Atlas's authoritative present-day spherical plate-tectonic fields
-/// (`plate_id`, `crust_kind`, `plate_velocity`, `boundary_kind`, `boundary_strength`,
-/// `volcanic_influence`) without altering the fixed fine bed, water classes, or quadrature rule.
-pub const ATLAS_TERRAIN_MODEL_VERSION: u32 = 10;
+/// Version 11 exposes overriding-plate `subduction_arc_influence` (strictly `SIDE_ARC`) and
+/// fine-quadrature `shelf_ocean_fraction` (`0 <= depth <= CONTINENTAL_SHELF_MAX_DEPTH_M`)
+/// without altering the fixed fine bed, water classes, or quadrature rule.
+pub const ATLAS_TERRAIN_MODEL_VERSION: u32 = 11;
 /// Atomic Atlas product epoch.
-/// Version 22 pairs terrain model v10 (exposed Civ Atlas spherical plate tectonics) with
-/// accelerated `DiagnosticSeasonalV1` (`diagnostic_seasonal_model_fingerprint` v5).
-pub const ATLAS_CURRENT_VERSION: u32 = 22;
+/// Version 23 pairs terrain model v11 (exposed overriding subduction arc & fine shelf fraction)
+/// with accelerated `DiagnosticSeasonalV1` (`diagnostic_seasonal_model_fingerprint` v5).
+pub const ATLAS_CURRENT_VERSION: u32 = 23;
+/// Maximum positive marine water depth (m) classified as continental shelf
+/// (global mean continental shelf-break depth ~200 m; Harris et al. 2014,
+/// *Marine Geology* 352, 4–24; Robb 2020 §7).
+pub const CONTINENTAL_SHELF_MAX_DEPTH_M: f64 = 200.0;
 /// Scale converting Civ Atlas dimensionless plate centroid speed (`0.3..=1.0`, mean `0.65`)
 /// into Earth-equivalent plate speed in centimeters per year.
 ///
@@ -156,6 +160,7 @@ pub struct AtlasCellFields {
     pub(crate) bed_elevation_m: Vec<f32>,
     pub(crate) exposed_elevation_m: Vec<f32>,
     pub(crate) ocean_fraction: Vec<f32>,
+    pub(crate) shelf_ocean_fraction: Vec<f32>,
     pub(crate) lake_fraction: Vec<f32>,
     pub(crate) dry_fraction: Vec<f32>,
     pub(crate) ocean_volume_m3: Vec<f64>,
@@ -171,6 +176,7 @@ impl AtlasCellFields {
             &self.bed_elevation_m,
             &self.exposed_elevation_m,
             &self.ocean_fraction,
+            &self.shelf_ocean_fraction,
             &self.lake_fraction,
             &self.dry_fraction,
             &self.relative_permeability,
@@ -181,6 +187,7 @@ impl AtlasCellFields {
         }
         for values in [
             &self.ocean_fraction,
+            &self.shelf_ocean_fraction,
             &self.lake_fraction,
             &self.dry_fraction,
             &self.relative_permeability,
@@ -188,6 +195,14 @@ impl AtlasCellFields {
             if values.iter().any(|v| !(0.0..=1.0).contains(v)) {
                 return Err(AtlasTerrainValidationError::InvalidPayload);
             }
+        }
+        if self
+            .shelf_ocean_fraction
+            .iter()
+            .zip(&self.ocean_fraction)
+            .any(|(&shelf, &ocean)| shelf > ocean + 1.0e-5)
+        {
+            return Err(AtlasTerrainValidationError::InvalidPayload);
         }
         for values in [&self.ocean_volume_m3, &self.lake_volume_m3] {
             if values.len() != count || values.iter().any(|v| !v.is_finite() || *v < 0.0) {
@@ -211,6 +226,11 @@ impl AtlasCellFields {
     /// Connected sea fraction of each whole source cell.
     pub fn ocean_fraction(&self) -> &[f32] {
         &self.ocean_fraction
+    }
+    /// Connected shallow-shelf sea fraction (`0 <= depth <= CONTINENTAL_SHELF_MAX_DEPTH_M`,
+    /// excluding lakes) of each whole source cell, integrated on the authoritative fine bed.
+    pub fn shelf_ocean_fraction(&self) -> &[f32] {
+        &self.shelf_ocean_fraction
     }
     /// Initialized inland fresh-water fraction, separate from sea.
     pub fn lake_fraction(&self) -> &[f32] {
@@ -245,6 +265,7 @@ pub struct AtlasTectonicFields {
     pub(crate) boundary_kind: Vec<u32>,
     pub(crate) boundary_strength: Vec<f32>,
     pub(crate) volcanic_influence: Vec<f32>,
+    pub(crate) subduction_arc_influence: Vec<f32>,
 }
 
 impl AtlasTectonicFields {
@@ -273,6 +294,11 @@ impl AtlasTectonicFields {
             || self.volcanic_influence.len() != cell_count
             || self
                 .volcanic_influence
+                .iter()
+                .any(|value| !value.is_finite() || !(0.0..=1.0).contains(value))
+            || self.subduction_arc_influence.len() != cell_count
+            || self
+                .subduction_arc_influence
                 .iter()
                 .any(|value| !value.is_finite() || !(0.0..=1.0).contains(value))
         {
@@ -329,6 +355,13 @@ impl AtlasTectonicFields {
     /// mantle-plume hotspot tracks, and divergent ridges/rifts.
     pub fn volcanic_influence(&self) -> &[f32] {
         &self.volcanic_influence
+    }
+
+    /// Per-cell overriding-plate subduction magmatic arc influence in `[0.0, 1.0]`,
+    /// derived strictly from upstream `SIDE_ARC` polarity (separating arc from slab
+    /// even at ocean-ocean subduction trenches).
+    pub fn subduction_arc_influence(&self) -> &[f32] {
+        &self.subduction_arc_influence
     }
 }
 
@@ -1087,6 +1120,7 @@ mod tests {
             bed_elevation_m: vec![0.0],
             exposed_elevation_m: vec![0.0],
             ocean_fraction: vec![0.0],
+            shelf_ocean_fraction: vec![0.0],
             lake_fraction: vec![0.0],
             dry_fraction: vec![1.0],
             ocean_volume_m3: vec![0.0],
@@ -1116,6 +1150,7 @@ mod tests {
             boundary_kind: vec![super::super::BoundaryKind::Subduction.raw()],
             boundary_strength: vec![0.65],
             volcanic_influence: vec![0.0, 0.8],
+            subduction_arc_influence: vec![0.0, 0.75],
         };
         tect.validate(2, 1).unwrap();
         assert!(tect.validate(1, 1).is_err());

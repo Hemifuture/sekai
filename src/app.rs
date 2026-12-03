@@ -11,6 +11,7 @@ mod build_metrics;
 pub(crate) mod composite_overlay;
 mod field_document;
 mod frame_stats;
+mod mineral_panel;
 mod natural_field_payloads;
 mod pipeline;
 mod project_file;
@@ -46,7 +47,7 @@ pub use spherical_presentation::{
     SphericalWorldFieldDocument,
 };
 
-use authoring::{AuthorInputs, AuthoringSession, BuildToken, RecipeId};
+use authoring::{AuthorInputs, AuthoringSession, BuildStamp, BuildToken, RecipeId};
 use build_metrics::{BuildObservation, BuildOutcome, BuildPhase};
 use frame_stats::{emit_runtime_line, FrameSampler};
 
@@ -63,11 +64,13 @@ use crate::{
             P4_WATER_FLUX_UNIT,
         },
         spherical::{
-            apply_spherical_canvas_action, derived_pick_rows, interact_spherical_canvas,
-            paint_spherical_canvas_legend, paint_spherical_graticule,
-            queue_spherical_canvas_callback, show_spherical_controls, show_spherical_derived_pick,
-            show_spherical_hover_panel, show_spherical_inspector, SphericalCanvasAction,
-            SphericalCanvasState, SphericalDerivedPick, SphericalInspectorCache,
+            apply_spherical_canvas_action, derived_pick_rows,
+            interact_spherical_canvas_with_minerals, paint_mineral_deposits,
+            paint_spherical_attribution_badge, paint_spherical_canvas_legend,
+            paint_spherical_graticule, queue_spherical_canvas_callback, show_spherical_controls,
+            show_spherical_derived_pick, show_spherical_hover_panel, show_spherical_inspector,
+            SphericalCanvasAction, SphericalCanvasState, SphericalDerivedPick,
+            SphericalInspectorCache,
         },
     },
     view::{DisplayRevisionClock, VectorGlyphLod},
@@ -1026,7 +1029,7 @@ pub struct TemplateApp {
         Option<std::sync::Arc<(Vec<crate::view::AmplifiedMapVertex>, Vec<u32>)>>,
     world_build: Option<PendingWorldBuild>,
     pending_open_build: Option<PendingOpenBuild>,
-    pending_rebuild: Option<(u64, authoring::RecipeId)>,
+    pending_rebuild: Option<BuildStamp>,
     published_world_token: Option<BuildToken>,
     render_state: Option<RenderState>,
     spherical_presentation: SphericalPresentationResource,
@@ -1035,6 +1038,23 @@ pub struct TemplateApp {
     spherical_runtime_error: Option<String>,
     spherical_inspector_cache: SphericalInspectorCache,
     site_climatology: site_climatology::SiteClimatologyPanel,
+    /// Engine-published mineral artifact keyed by `(terrain_fingerprint, authoring_revision)`.
+    published_minerals: Option<(
+        [u8; 32],
+        u64,
+        Arc<crate::generators::natural::AtlasMineralsArtifact>,
+    )>,
+    /// Unfingerprinted transient drag preview keyed by `(terrain_fingerprint, generation_hash)`.
+    preview_minerals: Option<(
+        [u8; 32],
+        [u8; 32],
+        Arc<crate::world::natural::MineralLayerSnapshot>,
+    )>,
+    mineral_view: crate::ui::spherical::MineralViewState,
+    mineral_editor: mineral_panel::MineralPanelEditorState,
+    mineral_validation_error: Option<crate::world::natural::MineralSpecError>,
+    show_about_window: bool,
+    about_attribution_copied: bool,
     stage_cache: MemoryStageCache,
     frame_sampler: FrameSampler,
     build_observation: Option<BuildObservation>,
@@ -1151,6 +1171,7 @@ impl<'de> serde::Deserialize<'de> for TemplateApp {
                     tectonic_spec: wire.tectonic_spec.unwrap_or(defaults.tectonic_spec),
                     relief_spec: wire.relief_spec.unwrap_or(defaults.relief_spec),
                     geologic_spec: wire.geologic_spec.unwrap_or(defaults.geologic_spec),
+                    mineral_catalog: defaults.mineral_catalog,
                 }
             }
             _ => {
@@ -1205,6 +1226,13 @@ impl Default for TemplateApp {
             spherical_runtime_error: None,
             spherical_inspector_cache: SphericalInspectorCache::default(),
             site_climatology: site_climatology::SiteClimatologyPanel::default(),
+            published_minerals: None,
+            preview_minerals: None,
+            mineral_view: crate::ui::spherical::MineralViewState::default(),
+            mineral_editor: mineral_panel::MineralPanelEditorState::default(),
+            mineral_validation_error: None,
+            show_about_window: false,
+            about_attribution_copied: false,
             stage_cache: MemoryStageCache::new(),
             frame_sampler: frame_stats::runtime_frame_sampler(),
             build_observation: None,
@@ -1880,6 +1908,11 @@ impl TemplateApp {
         let active_layers = self.spherical_canvas_state.composite_layers().to_vec();
         let opacity = self.spherical_canvas_state.composite_opacity();
         let selected_month = self.spherical_canvas_state.selected_month();
+        let active_minerals = self.active_mineral_layer_arc();
+        let mineral_mode = self.mineral_view.mineral_mode;
+        let show_mineral_heatmap = self.mineral_view.show_heatmap;
+        let focused_species_id = self.mineral_view.focused_species_id.clone();
+        let category_filter = self.mineral_view.category_filter;
         self.spherical_presentation.read_resource(|current| {
             let Some(presentation) = current.as_ref() else {
                 renderer.clear_composite_overlay();
@@ -1908,11 +1941,25 @@ impl TemplateApp {
                     );
                 }
             }
+            let mute_mineral_backdrop =
+                active_minerals.is_some() && (mineral_mode || show_mineral_heatmap);
+            let mineral_overlay = active_minerals.as_deref().and_then(|layer| {
+                (mute_mineral_backdrop || show_mineral_heatmap).then_some(
+                    composite_overlay::MineralOverlayRequest {
+                        mute_backdrop: mute_mineral_backdrop,
+                        show_heatmap: show_mineral_heatmap,
+                        layer,
+                        focused_species_id: focused_species_id.as_deref(),
+                        category_filter,
+                    },
+                )
+            });
             if let Some(colors) = composite_overlay::build_composite_overlay_rgba(
                 presentation,
                 &active_layers,
                 opacity,
                 selected_month,
+                mineral_overlay,
             ) {
                 renderer.set_composite_overlay_colors(
                     &render_state.device,
@@ -2021,8 +2068,7 @@ impl TemplateApp {
             if origin.is_none()
                 && (pending.cancellation.is_cancelled() || !self.authoring.accepts(pending.token))
             {
-                let stamp = self.authoring.capture_save();
-                self.pending_rebuild = Some((stamp.epoch, stamp.recipe_id));
+                self.pending_rebuild = Some(self.authoring.capture_build_stamp());
             }
             return;
         }
@@ -2087,6 +2133,7 @@ impl TemplateApp {
                 tectonic_spec,
                 relief_spec,
                 geologic_spec,
+                mineral_catalog: _,
             } = inputs;
             let root_seed = RootSeed::new(world_seed);
             let mut stage_cache = stage_cache;
@@ -2387,16 +2434,13 @@ impl TemplateApp {
     /// before that press — already present in this pass's `RawInput` — was
     /// ever handed to the button.
     fn poll_world_build(&mut self, ctx: &egui::Context) {
-        let stamp = self.authoring.capture_save();
+        let stamp = self.authoring.capture_build_stamp();
         if self.pending_open_build.is_some_and(|intent| {
-            intent.epoch != stamp.epoch || intent.recipe_id != stamp.recipe_id
+            intent.epoch != stamp.epoch || intent.recipe_id != stamp.terrain_recipe_id
         }) {
             self.pending_open_build = None;
         }
-        if self
-            .pending_rebuild
-            .is_some_and(|(epoch, recipe_id)| epoch != stamp.epoch || recipe_id != stamp.recipe_id)
-        {
+        if self.pending_rebuild.is_some_and(|pending| pending != stamp) {
             self.pending_rebuild = None;
         }
         if let Some(pending) = &mut self.world_build {
@@ -2580,8 +2624,8 @@ impl TemplateApp {
         let Some(intent) = self.pending_open_build else {
             return false;
         };
-        let stamp = self.authoring.capture_save();
-        if intent.epoch != stamp.epoch || intent.recipe_id != stamp.recipe_id {
+        let stamp = self.authoring.capture_build_stamp();
+        if intent.epoch != stamp.epoch || intent.recipe_id != stamp.terrain_recipe_id {
             self.pending_open_build = None;
             return false;
         }
@@ -2594,11 +2638,10 @@ impl TemplateApp {
     }
 
     fn try_start_pending_rebuild(&mut self) -> bool {
-        let Some((epoch, recipe_id)) = self.pending_rebuild else {
+        let Some(pending) = self.pending_rebuild else {
             return false;
         };
-        let stamp = self.authoring.capture_save();
-        if epoch != stamp.epoch || recipe_id != stamp.recipe_id {
+        if pending != self.authoring.capture_build_stamp() {
             self.pending_rebuild = None;
             return false;
         }
@@ -2789,7 +2832,120 @@ impl TemplateApp {
         self.active_runtime_stage_ids = prepared.stage_ids;
         self.world_origin = PersistedWorldOrigin::SphericalV1;
         self.authoring.mark_published(prepared.token);
+        self.sync_mineral_layer();
         Ok(())
+    }
+
+    /// Returns the active mineral layer for UI rendering: transient drag preview if
+    /// present, otherwise the engine-published `AtlasMineralsArtifact` snapshot.
+    fn active_mineral_layer_arc(&self) -> Option<Arc<crate::world::natural::MineralLayerSnapshot>> {
+        if let Some((_, _, preview)) = &self.preview_minerals {
+            return Some(Arc::clone(preview));
+        }
+        self.published_minerals
+            .as_ref()
+            .map(|(_, _, art)| Arc::new(art.snapshot().clone()))
+    }
+
+    /// Synchronizes the engine-published `AtlasMineralsArtifact` against the published
+    /// `AtlasFieldDocument` and committed authoring revision, plus any transient drag preview.
+    ///
+    /// Runs strictly in O(1) when neither the published terrain fingerprint nor the
+    /// authoring revision has changed (no per-frame catalog cloning or hashing).
+    fn sync_mineral_layer(&mut self) {
+        let atlas_inputs = self.spherical_presentation.read_resource(|current| {
+            let presentation = current.as_ref()?;
+            let atlas = presentation.document().atlas()?;
+            let terrain_art = atlas.terrain_artifact();
+            let env_art = atlas.metallogenic_env_artifact();
+            let terrain_fp = *atlas.snapshot().fingerprint();
+            let root_seed = presentation.source().root_seed().raw();
+            Some((terrain_art, env_art, terrain_fp, root_seed))
+        });
+        let Some((terrain_art, env_art, terrain_fp, root_seed)) = atlas_inputs else {
+            self.published_minerals = None;
+            self.preview_minerals = None;
+            return;
+        };
+
+        let rev = self.authoring.revision();
+        let published_matches = self
+            .published_minerals
+            .as_ref()
+            .is_some_and(|(fp, r, _)| *fp == terrain_fp && *r == rev);
+        if !published_matches {
+            let catalog = self.authoring.draft().mineral_catalog.clone();
+            let run_result =
+                (|| -> Result<Arc<crate::generators::natural::AtlasMineralsArtifact>, String> {
+                    let graph = crate::generators::natural::atlas_minerals_graph()
+                        .map_err(|e| e.to_string())?;
+                    let req = crate::generators::natural::MineralCatalogRequestArtifact::new(
+                        catalog, root_seed,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    let mut external = crate::engine::ExternalArtifacts::new();
+                    external
+                        .insert_prepared(&terrain_art)
+                        .map_err(|e| e.to_string())?;
+                    external
+                        .insert_prepared(&env_art)
+                        .map_err(|e| e.to_string())?;
+                    external.insert(req).map_err(|e| e.to_string())?;
+                    let outcome = crate::engine::BuildEngine::new(graph)
+                        .build(
+                            crate::world::RootSeed::new(root_seed),
+                            external,
+                            &mut self.stage_cache,
+                        )
+                        .map_err(|e| e.to_string())?;
+                    outcome
+                        .artifacts
+                        .get::<crate::generators::natural::AtlasMineralsArtifact>()
+                        .map_err(|e| e.to_string())
+                })();
+            match run_result {
+                Ok(artifact) => {
+                    self.published_minerals = Some((terrain_fp, rev, artifact));
+                    if self.mineral_view.show_heatmap {
+                        self.spherical_canvas_state.mark_overlay_dirty();
+                    }
+                }
+                Err(err) => {
+                    self.mineral_editor.status_message = Some((true, err));
+                }
+            }
+        }
+
+        // Transient drag preview when `input_edit` holds a valid modified mineral catalog.
+        let preview_catalog = self
+            .input_edit
+            .as_ref()
+            .filter(|e| e.mineral_catalog != self.authoring.draft().mineral_catalog)
+            .map(|e| &e.mineral_catalog);
+        if let Some(catalog) = preview_catalog {
+            if catalog.validate().is_ok() {
+                let gen_hash = catalog.generation_hash();
+                let preview_matches = self
+                    .preview_minerals
+                    .as_ref()
+                    .is_some_and(|(fp, h, _)| *fp == terrain_fp && *h == gen_hash);
+                if !preview_matches {
+                    if let Ok(layer) = crate::generators::natural::generate_atlas_minerals_preview(
+                        terrain_art.get().snapshot(),
+                        env_art.get().env(),
+                        catalog,
+                        root_seed,
+                    ) {
+                        self.preview_minerals = Some((terrain_fp, gen_hash, Arc::new(layer)));
+                        if self.mineral_view.show_heatmap {
+                            self.spherical_canvas_state.mark_overlay_dirty();
+                        }
+                    }
+                }
+            }
+        } else if self.preview_minerals.take().is_some() && self.mineral_view.show_heatmap {
+            self.spherical_canvas_state.mark_overlay_dirty();
+        }
     }
 
     /// Commits or rolls back a staged payload after actual worker exit.
@@ -3085,6 +3241,7 @@ impl TemplateApp {
         }
 
         let p = crate::ui::theme::palette_for_ctx(ctx);
+        self.sync_mineral_layer();
         if self.spherical_canvas_state.show_hover_panel()
             && self.spherical_presentation.read_resource(Option::is_some)
         {
@@ -3103,11 +3260,14 @@ impl TemplateApp {
                                 self.amplified_pick_batches.as_deref(),
                                 presentation,
                             );
+                            let mineral_layer = self.active_mineral_layer_arc();
                             show_spherical_hover_panel(
                                 ui,
                                 presentation,
                                 &self.spherical_canvas_state,
                                 hover_pick.as_ref(),
+                                mineral_layer.as_deref(),
+                                self.mineral_view.category_filter,
                             );
                         }
                     });
@@ -3118,10 +3278,18 @@ impl TemplateApp {
             .frame(crate::ui::theme::central_workspace_frame(p))
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                let mineral_layer = self.active_mineral_layer_arc();
                 let canvas_state = &mut self.spherical_canvas_state;
+                let mineral_view = &mut self.mineral_view;
                 let output = self.spherical_presentation.read_resource(|current| {
                     current.as_ref().map(|presentation| {
-                        interact_spherical_canvas(ui, presentation, canvas_state)
+                        interact_spherical_canvas_with_minerals(
+                            ui,
+                            presentation,
+                            canvas_state,
+                            mineral_layer.as_deref(),
+                            Some(mineral_view),
+                        )
                     })
                 });
                 let Some(output) = output else {
@@ -3160,12 +3328,22 @@ impl TemplateApp {
                             rect,
                         );
                         paint_spherical_graticule(ui, &self.spherical_canvas_state, rect);
+                        if let Some(layer) = mineral_layer.as_deref() {
+                            paint_mineral_deposits(
+                                ui,
+                                &self.spherical_canvas_state,
+                                rect,
+                                layer,
+                                &self.mineral_view,
+                            );
+                        }
                         paint_spherical_canvas_legend(
                             ui,
                             presentation,
                             &self.spherical_canvas_state,
                             rect,
                         );
+                        paint_spherical_attribution_badge(ui, &self.spherical_canvas_state, rect);
                         true
                     })
                 });
@@ -3362,6 +3540,19 @@ impl eframe::App for TemplateApp {
                     #[cfg(not(target_arch = "wasm32"))]
                     {
                         self.show_project_menus(ui, &mut project_actions);
+                    }
+                    if crate::ui::theme::soft_pill(
+                        ui,
+                        self.show_about_window,
+                        "关于",
+                        crate::ui::theme::DomainAccent::Primary,
+                    )
+                    .clicked()
+                    {
+                        self.show_about_window = !self.show_about_window;
+                        if !self.show_about_window {
+                            self.about_attribution_copied = false;
+                        }
                     }
                     if !show_world_tab && self.world_build.is_some() {
                         ui.separator();
@@ -3982,12 +4173,37 @@ impl eframe::App for TemplateApp {
                                         };
                                         rebuild = true;
                                     }
+                                    // World-data configuration panel edits directly into `editing`
+                                    // so sliders/text inputs share `input_edit` & commit-on-release.
+                                    let mut mineral_any_focused = false;
+                                    let mut mineral_any_dragged = false;
+                                    let mut mineral_escape = false;
+                                    if editing.world_pipeline == WorldPipeline::CivAtlas {
+                                        ui.add_space(6.0);
+                                        let mineral_layer = self.active_mineral_layer_arc();
+                                        let mineral_outcome =
+                                            mineral_panel::show_world_data_config_group(
+                                                ui,
+                                                &mut editing.mineral_catalog,
+                                                mineral_layer.as_deref(),
+                                                &mut self.mineral_view,
+                                                &mut self.mineral_editor,
+                                                self.mineral_validation_error.as_ref(),
+                                            );
+                                        mineral_any_focused = mineral_outcome.any_focused;
+                                        mineral_any_dragged = mineral_outcome.any_dragged;
+                                        mineral_escape = mineral_outcome.escape_pressed;
+                                        if mineral_outcome.overlay_dirty {
+                                            self.spherical_canvas_state.mark_overlay_dirty();
+                                        }
+                                    }
                                     // Settle this frame's edit before drawing its save/map status.
+                                    let pointer_down = ctx.input(|input| input.pointer.any_down());
                                     self.finish_author_input(
                                         editing,
-                                        author_input_focused,
-                                        ctx.input(|input| input.pointer.any_down()),
-                                        cancel_input_edit,
+                                        author_input_focused || mineral_any_focused,
+                                        pointer_down || mineral_any_dragged,
+                                        cancel_input_edit || mineral_escape,
                                     );
                                     if let Some(error) = &self.author_input_error {
                                         ui.add_space(6.0);
@@ -4190,11 +4406,140 @@ impl eframe::App for TemplateApp {
         self.try_start_open_build();
         self.try_start_pending_rebuild();
 
+        self.show_about_dialog(ctx, &mut spherical_actions);
         self.show_active_canvas_after_actions(ctx, std::mem::take(&mut spherical_actions));
     }
 }
 
 impl TemplateApp {
+    fn show_about_dialog(
+        &mut self,
+        ctx: &egui::Context,
+        spherical_actions: &mut Vec<SphericalCanvasAction>,
+    ) {
+        if !self.show_about_window {
+            return;
+        }
+        use crate::ui::field::localization as text;
+        let p = crate::ui::theme::palette_for_ctx(ctx);
+        let mut open = self.show_about_window;
+        egui::Window::new("关于 Sekai")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(420.0)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    crate::ui::theme::paint_brand_mark(ui);
+                    ui.vertical(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!("Sekai v{}", env!("CARGO_PKG_VERSION")))
+                                .strong()
+                                .size(15.0)
+                                .color(crate::ui::theme::rgb(p.ink_primary)),
+                        );
+                        ui.label(
+                            egui::RichText::new("球面幻想世界地图生成器（Rust · egui · wgpu）")
+                                .size(11.5)
+                                .color(crate::ui::theme::rgb(p.ink_secondary)),
+                        );
+                    });
+                });
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                ui.label(
+                    egui::RichText::new("作品使用与推荐署名")
+                        .strong()
+                        .size(12.5)
+                        .color(crate::ui::theme::rgb(p.ink_primary)),
+                );
+                ui.add_space(3.0);
+                ui.label(
+                    egui::RichText::new(text::SEKAI_ABOUT_ATTRIBUTION_BODY)
+                        .size(11.5)
+                        .color(crate::ui::theme::rgb(p.ink_secondary)),
+                );
+                ui.add_space(6.0);
+
+                egui::Frame::NONE
+                    .fill(crate::ui::theme::rgb(p.card_tint_bg))
+                    .stroke(egui::Stroke::new(
+                        1.0_f32,
+                        crate::ui::theme::rgb(p.border_subtle),
+                    ))
+                    .corner_radius(egui::CornerRadius::same(6))
+                    .inner_margin(egui::Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            egui::RichText::new(text::SEKAI_RECOMMENDED_ATTRIBUTION)
+                                .monospace()
+                                .size(11.5)
+                                .color(crate::ui::theme::rgb(p.ink_primary)),
+                        );
+                    });
+                ui.add_space(5.0);
+                ui.horizontal(|ui| {
+                    if crate::ui::theme::primary_button(ui, true, "复制推荐署名").clicked() {
+                        ctx.copy_text(text::SEKAI_RECOMMENDED_ATTRIBUTION.to_owned());
+                        self.about_attribution_copied = true;
+                    }
+                    if self.about_attribution_copied {
+                        ui.label(
+                            egui::RichText::new("已复制到剪贴板")
+                                .size(11.0)
+                                .color(crate::ui::theme::DomainAccent::Ok.color(p)),
+                        );
+                    }
+                });
+
+                ui.add_space(8.0);
+                let mut show_badge = self.spherical_canvas_state.show_attribution_badge();
+                if ui
+                    .checkbox(&mut show_badge, text::SEKAI_ATTRIBUTION_BADGE_TOGGLE_LABEL)
+                    .on_hover_text(text::SEKAI_ATTRIBUTION_BADGE_TOGGLE_HINT)
+                    .changed()
+                {
+                    spherical_actions.push(SphericalCanvasAction::SetAttributionBadgeVisible(
+                        show_badge,
+                    ));
+                }
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new("开源协议与上游致谢")
+                        .strong()
+                        .size(12.0)
+                        .color(crate::ui::theme::rgb(p.ink_primary)),
+                );
+                ui.add_space(2.0);
+                ui.label(
+                    egui::RichText::new(text::SEKAI_ABOUT_LICENSE_BODY)
+                        .size(11.0)
+                        .color(crate::ui::theme::rgb(p.ink_muted)),
+                );
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.hyperlink_to("作品墙", text::SEKAI_SHOWCASE_URL);
+                    ui.label("·");
+                    ui.hyperlink_to("投稿作品", text::SEKAI_SHOWCASE_SUBMIT_URL);
+                    ui.label("·");
+                    ui.hyperlink_to("GitHub 仓库", text::SEKAI_REPO_URL);
+                    ui.label("·");
+                    ui.hyperlink_to("在线体验（WebGPU）", text::SEKAI_PAGES_URL);
+                });
+            });
+        if !open {
+            self.show_about_window = false;
+            self.about_attribution_copied = false;
+        }
+    }
+
     fn finish_author_input(
         &mut self,
         editing: AuthorInputs,
@@ -4205,30 +4550,51 @@ impl TemplateApp {
         self.input_edit = None;
         if escape {
             self.author_input_error = None;
+            self.mineral_validation_error = None;
             return;
         }
         if !focused {
             self.author_input_error = None;
         }
+        let mineral_validation = editing.mineral_catalog.validate().err();
+        let terrain_changed =
+            editing.terrain_recipe_id().ok() != Some(self.authoring.terrain_recipe_id());
         if focused || pointer_down {
             if focused || editing != *self.authoring.draft() {
-                self.pending_open_build = None;
-                self.pending_rebuild = None;
+                if terrain_changed {
+                    self.pending_open_build = None;
+                    self.pending_rebuild = None;
+                }
+                self.mineral_validation_error = mineral_validation;
                 self.input_edit = Some(editing);
             }
         } else {
             let previous_geometry_key = self.formation_geometry_key();
+            let previous_terrain_id = self.authoring.terrain_recipe_id();
             match self
                 .authoring
                 .commit("编辑生成参数".to_owned(), editing.clone())
             {
                 Ok(true) => {
-                    self.cancel_world_build();
-                    if self.formation_geometry_key() != previous_geometry_key {
-                        self.prewarm_formation_geometry();
+                    self.mineral_validation_error = None;
+                    if self.authoring.terrain_recipe_id() != previous_terrain_id {
+                        self.cancel_world_build();
+                        if self.formation_geometry_key() != previous_geometry_key {
+                            self.prewarm_formation_geometry();
+                        }
+                    } else {
+                        self.sync_mineral_layer();
                     }
                 }
-                Ok(false) => {}
+                Ok(false) => {
+                    self.mineral_validation_error = None;
+                }
+                Err(authoring::AuthorInputError::Mineral(mineral_err)) => {
+                    // Retain invalid mineral edit in `input_edit` without snapping back or
+                    // disturbing any pending terrain build.
+                    self.mineral_validation_error = Some(mineral_err);
+                    self.input_edit = Some(editing);
+                }
                 Err(error) => {
                     self.pending_open_build = None;
                     self.pending_rebuild = None;
@@ -5330,13 +5696,21 @@ mod natural_app_tests {
         // Reuse its production fields to exercise every nested strict decoder in RON.
         let inputs = imported.authoring.draft().clone();
         eframe::set_value(&mut storage, eframe::APP_KEY, &inputs);
-        // Historical flat RON predates atlas_shape. Remove the new field through the same
-        // production serializer instead of declaring a second copy of the old domain schemas.
+        // Historical flat RON predates atlas_shape and mineral_catalog. Remove both new fields
+        // through the same production serializer instead of declaring a second copy of old schemas.
         eframe::set_value(&mut storage, "atlas_shape_fixture", &inputs.atlas_shape);
+        eframe::set_value(
+            &mut storage,
+            "mineral_catalog_fixture",
+            &inputs.mineral_catalog,
+        );
         let shape = eframe::Storage::get_string(&storage, "atlas_shape_fixture").unwrap();
+        let catalog = eframe::Storage::get_string(&storage, "mineral_catalog_fixture").unwrap();
         let current = eframe::Storage::get_string(&storage, eframe::APP_KEY).unwrap();
-        let legacy = current.replace(&format!("atlas_shape:{shape},"), "");
-        assert_ne!(legacy, current);
+        let without_shape = current.replace(&format!("atlas_shape:{shape},"), "");
+        assert_ne!(without_shape, current);
+        let legacy = without_shape.replace(&format!(",mineral_catalog:{catalog}"), "");
+        assert_ne!(legacy, without_shape);
         eframe::Storage::set_string(&mut storage, eframe::APP_KEY, legacy);
         let fully_imported: TemplateApp = eframe::get_value(&storage, eframe::APP_KEY).unwrap();
         assert_eq!(fully_imported.authoring.draft(), &inputs);
@@ -8110,7 +8484,7 @@ mod phase_a_tests {
             .as_ref()
             .expect("open automatically started one build")
             .token;
-        assert_eq!(token.recipe_id, saved_inputs.recipe_id().unwrap());
+        assert_eq!(token.recipe_id, saved_inputs.terrain_recipe_id().unwrap());
         assert!(reopened.pending_open_build.is_none());
         assert!(
             !reopened.try_start_open_build(),
@@ -8179,11 +8553,11 @@ mod phase_a_tests {
         let mut next = app.authoring.draft().clone();
         next.world_seed += 1;
         app.authoring.commit("edit".into(), next).unwrap();
-        let stamp = app.authoring.capture_save();
+        let stamp = app.authoring.capture_build_stamp();
         app.pending_open_build = Some(PendingOpenBuild {
             timing: None,
             epoch: stamp.epoch,
-            recipe_id: stamp.recipe_id,
+            recipe_id: stamp.terrain_recipe_id,
         });
         app.dispatch_project_action(project_ui::ProjectAction::Undo, &egui::Context::default());
         assert!(app.pending_open_build.is_none());
@@ -8713,11 +9087,11 @@ mod phase_a_tests {
             .recv_timeout(std::time::Duration::from_secs(2))
             .unwrap();
         app.world_build = Some(pending);
-        let stamp = app.authoring.capture_save();
+        let stamp = app.authoring.capture_build_stamp();
         app.pending_open_build = Some(PendingOpenBuild {
             timing: None,
             epoch: stamp.epoch,
-            recipe_id: stamp.recipe_id,
+            recipe_id: stamp.terrain_recipe_id,
         });
         let context = egui::Context::default();
         for _ in 0..2 {
@@ -8791,8 +9165,8 @@ mod phase_a_tests {
             .cancellation
             .is_cancelled());
         app.request_spherical_world_build();
-        let stamp = app.authoring.capture_save();
-        assert_eq!(app.pending_rebuild, Some((stamp.epoch, stamp.recipe_id)));
+        let stamp = app.authoring.capture_build_stamp();
+        assert_eq!(app.pending_rebuild, Some(stamp));
         assert!(!app.try_start_pending_rebuild());
 
         release.send(()).unwrap();

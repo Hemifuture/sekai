@@ -8,7 +8,9 @@
   <p>
     <a href="https://hemifuture.github.io/sekai/"><strong>在线体验（WebGPU）</strong></a>
     &nbsp;·&nbsp;
-    <a href="https://github.com/Hemifuture/sekai/releases"><strong>下载桌面版（Nightly）</strong></a>
+    <a href="https://github.com/Hemifuture/sekai/releases"><strong>下载桌面版（Releases）</strong></a>
+    &nbsp;·&nbsp;
+    <a href="docs/SHOWCASE.md"><strong>作品墙</strong></a>
     &nbsp;·&nbsp;
     <a href="#本地运行与构建"><strong>本地构建</strong></a>
     &nbsp;·&nbsp;
@@ -85,7 +87,7 @@
 
 ### 专业制图界面与探索工具
 
-- 提供浅色／深色双主题、自适应主题的 Equal Earth 制图加载动画、Imhof 风格山体阴影、低饱和度制图色系、0 °C 冰冻线与高原等高线、全球经纬网，以及跨 2D / 3D 视图同步的海岸线／河流独立开关。
+- 提供浅色／深色双主题、自适应主题的 Equal Earth 制图加载动画、Imhof 风格山体阴影、低饱和度制图色系、0 °C 冰冻线与高原等高线、全球经纬网、跨 2D / 3D 视图同步的海岸线／河流独立开关，以及默认开启、可在「要素」或「关于」中一键隐藏的右下角制图署名角标。
 - 顶栏支持 **16 项可多选半透明叠加层**与不透明度调节，涵盖 15 类 Peel (2007) 柯本气候带、9 类 Whittaker–Ricklefs 潜在自然植被带，以及气温、降水、冰雪覆盖、干燥度、相对湿度、水分平衡、陆地产流、地形雨、季风反转、气压异常、风暴轴、海温异常（暖／寒流）、海面高度与地形坡度。
 - 支持 **1–12 月季节滑块与自动播放**、表层风／高空急流／表层洋流矢量流场、右侧**实时悬停检视栏**，以及左侧「全球逐月汇流（m³/s）」月度水量对照。
 
@@ -140,6 +142,18 @@ trunk serve --release
 | 协作与进度 | [唯一协作规则](AGENTS.md) · [项目进度与研究收口](docs/PROGRESS.md) |
 | 设计规格 | [快速诊断气候](docs/superpowers/specs/2026-11-30-atlas-diagnostic-climate-design.md) · [单层真值与纯呈现 LOD](docs/superpowers/specs/2026-11-03-world-truth-scope-design.md) · [Civ Atlas 接入](docs/superpowers/specs/2026-11-01-civ-atlas-terrain-adoption-design.md) · [站点气候导出](docs/superpowers/specs/2026-10-26-site-climatology-export-design.md) · [作者配方闭环](docs/superpowers/specs/2026-09-30-phase-a-authoring-loop-design.md) |
 | 兼容与实测 | [配方版本与来源兼容](docs/atlas-recipe-compatibility.md) · [海岸连通修复实测](docs/superpowers/measurements/2026-11-18-connected-atlas-coast.md) · [水体效率实测](docs/superpowers/measurements/2026-11-18-atlas-water-efficiency.md) · [C2 气候建议实测](docs/superpowers/measurements/2026-11-18-c2-climate-advisories.md) · [整合验证记录](docs/superpowers/plans/2026-11-01-integration-validation.md) |
+
+## 作品墙与推荐署名
+
+你使用 Sekai 生成的地图画面与气候／矿藏数据，可以自由用于小说、跑团、世界观设定集、视频演示与独立游戏创作（无额外强制限制条款）。
+
+如果你愿意支持项目，欢迎在作品说明或画面角落保留一句推荐署名，或在开启「要素 → 制图角标（Sekai 署名）」的状态下截屏分享（专业排版需要时可随时一键隐藏）：
+
+```text
+Map generated with Sekai (github.com/Hemifuture/sekai)
+```
+
+欢迎浏览 **[Sekai 作品墙（docs/SHOWCASE.md）](docs/SHOWCASE.md)** 查看实机演示世界与社区作品，也欢迎通过 **[一键投稿表单](https://github.com/Hemifuture/sekai/issues/new?template=showcase.yml)** 提交你用 Sekai 创作的世界、跑团地图或独立游戏，我们会整理收录展示。
 
 ## 开源许可与致谢
 

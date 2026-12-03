@@ -1892,9 +1892,9 @@ pub(super) fn run_spherical_world_build_observed(
             )?;
             WorldBuildPhase::Graph.enter(phase);
             let graph_timing = observation.map(|o| o.span(BuildPhase::Graph, Some(1)));
-            // Keep enough entries for multi-stage Civ Atlas graphs (AtlasTerrain + Habitat + M2).
+            // Keep enough entries for multi-stage Civ Atlas graphs (AtlasTerrain + MetallogenicEnv + Habitat + M2).
             let mut private_cache =
-                MemoryStageCache::with_max_entries(3).expect("three cache entries are valid");
+                MemoryStageCache::with_max_entries(5).expect("five cache entries are valid");
             let outcome = BuildEngine::new(civ_atlas_world_graph()?).build_with_cancellation(
                 request.root_seed,
                 external,

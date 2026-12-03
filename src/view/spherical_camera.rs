@@ -539,14 +539,38 @@ impl GlobeCamera {
             let crossing = start[2] / (start[2] - end[2]);
             end = std::array::from_fn(|axis| start[axis] + (end[axis] - start[axis]) * crossing);
         }
+        Some([
+            self.project_rotated(start, canvas_size),
+            self.project_rotated(end, canvas_size),
+        ])
+    }
+
+    fn project_rotated(self, point: [f64; 3], canvas_size: [f64; 2]) -> [f64; 2] {
         let diameter = canvas_size[0].min(canvas_size[1]);
-        let project = |point: [f64; 3]| {
-            [
-                canvas_size[0] * 0.5 + point[0] * self.orthographic_scale * diameter * 0.5,
-                canvas_size[1] * 0.5 - point[1] * self.orthographic_scale * diameter * 0.5,
-            ]
-        };
-        Some([project(start), project(end)])
+        [
+            canvas_size[0] * 0.5 + point[0] * self.orthographic_scale * diameter * 0.5,
+            canvas_size[1] * 0.5 - point[1] * self.orthographic_scale * diameter * 0.5,
+        ]
+    }
+
+    /// Projects one visible front-hemisphere unit-sphere point into logical screen pixels.
+    /// Returns `None` when the point lies behind the globe horizon or the canvas is degenerate.
+    pub(crate) fn project_visible_point_to_screen(
+        self,
+        point: [f64; 3],
+        canvas_size: [f64; 2],
+    ) -> Option<[f64; 2]> {
+        if canvas_size
+            .into_iter()
+            .any(|component| !component.is_finite() || component <= 0.0)
+        {
+            return None;
+        }
+        let rotated = self.orientation.rotate(point);
+        if rotated.into_iter().any(|c| !c.is_finite()) || rotated[2] < 0.0 {
+            return None;
+        }
+        Some(self.project_rotated(rotated, canvas_size))
     }
 }
 
@@ -740,4 +764,28 @@ fn normalize(vector: [f64; 3]) -> Option<[f64; 3]> {
     let scaled = vector.map(|component| component / largest);
     let inverse_norm = dot(scaled, scaled).sqrt().recip();
     Some(scaled.map(|component| component * inverse_norm))
+}
+
+#[cfg(test)]
+mod point_projection_tests {
+    use super::*;
+
+    #[test]
+    fn project_visible_point_culls_back_hemisphere_and_invalid_canvas() {
+        let cam = GlobeCamera::default();
+        let canvas = [800.0, 600.0];
+        let front = cam.project_visible_point_to_screen([0.0, 0.0, 1.0], canvas);
+        assert!(front.is_some());
+        let [sx, sy] = front.unwrap();
+        assert!((sx - 400.0).abs() < 1e-6 && (sy - 300.0).abs() < 1e-6);
+
+        // Point on the far side of the globe must be culled.
+        assert!(cam
+            .project_visible_point_to_screen([0.0, 0.0, -1.0], canvas)
+            .is_none());
+        // Degenerate canvas returns None.
+        assert!(cam
+            .project_visible_point_to_screen([0.0, 0.0, 1.0], [0.0, 600.0])
+            .is_none());
+    }
 }

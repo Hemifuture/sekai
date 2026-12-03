@@ -494,6 +494,125 @@ pub(crate) fn biome_basis(source: u32, temp: f32, rain: f64, extrapolated: bool)
     format!("来源格 {source} 的年均温 {temp:.1} °C，年降水 {rain:.1} mm。这组温雨值在 Whittaker–Ricklefs 图上{relation}。")
 }
 
+pub(crate) const fn localized_mineral_category(
+    category: crate::world::natural::MineralCategory,
+) -> &'static str {
+    use crate::world::natural::MineralCategory;
+    match category {
+        MineralCategory::Metal => "金属",
+        MineralCategory::Precious => "贵金属与宝石",
+        MineralCategory::Energy => "能源",
+        MineralCategory::Industrial => "化工与盐类",
+        MineralCategory::Fantasy => "奇幻矿藏",
+    }
+}
+
+pub(crate) const fn localized_mineral_domain(
+    domain: crate::world::natural::MineralDomain,
+) -> &'static str {
+    use crate::world::natural::MineralDomain;
+    match domain {
+        MineralDomain::LandOnly => "仅陆地",
+        MineralDomain::LandAndShelf => "陆地与浅海陆架",
+        MineralDomain::OceanOnly => "仅海洋",
+        MineralDomain::All => "陆海全域",
+    }
+}
+
+pub(crate) const fn localized_mineral_pattern(
+    pattern: crate::world::natural::MineralPattern,
+) -> &'static str {
+    use crate::world::natural::MineralPattern;
+    match pattern {
+        MineralPattern::Belt => "成矿带尺度",
+        MineralPattern::Basin => "盆地省尺度",
+        MineralPattern::Cluster => "矿区集群尺度",
+    }
+}
+
+pub(crate) const fn localized_mineral_grade(
+    grade: crate::world::natural::MineralGrade,
+) -> &'static str {
+    use crate::world::natural::MineralGrade;
+    match grade {
+        MineralGrade::Poor => "贫矿",
+        MineralGrade::Moderate => "中等",
+        MineralGrade::Rich => "富矿",
+        MineralGrade::Bonanza => "特富矿",
+    }
+}
+
+pub(crate) const fn localized_mineral_genesis(
+    genesis: crate::world::natural::MineralGenesis,
+) -> &'static str {
+    use crate::world::natural::MineralGenesis;
+    match genesis {
+        MineralGenesis::SubductionArc => "俯冲火山弧（上盘）",
+        MineralGenesis::CollisionOrogen => "碰撞造山带",
+        MineralGenesis::ContinentalRift => "大陆裂谷",
+        MineralGenesis::OceanicRidge => "洋中脊热液（VMS）",
+        MineralGenesis::VolcanicHotspot => "火山热点",
+        MineralGenesis::CratonShield => "古老克拉通地盾",
+        MineralGenesis::SedimentaryBasin => "沉积盆地（陆架/前陆）",
+        MineralGenesis::RiverPlacer => "河道冲积砂矿",
+        MineralGenesis::Meteoritic => "陨击异常（作者先验）",
+    }
+}
+
+pub(crate) const fn localized_mineral_preset(
+    preset: crate::world::natural::MineralPreset,
+) -> &'static str {
+    use crate::world::natural::MineralPreset;
+    match preset {
+        MineralPreset::RealisticEarth => "写实地球（8 种）",
+        MineralPreset::FantasyWorld => "幻想世界（13 种）",
+    }
+}
+
+/// Canonical repository URL for brand attribution and in-app links.
+pub(crate) const SEKAI_REPO_URL: &str = "https://github.com/Hemifuture/sekai";
+/// Canonical GitHub Pages preview URL for brand attribution and in-app links.
+pub(crate) const SEKAI_PAGES_URL: &str = "https://hemifuture.github.io/sekai/";
+/// Community showcase page URL (`docs/SHOWCASE.md`) in the repository.
+pub(crate) const SEKAI_SHOWCASE_URL: &str =
+    "https://github.com/Hemifuture/sekai/blob/main/docs/SHOWCASE.md";
+/// Pre-filled GitHub Issue Form URL for submitting creator works to the showcase.
+pub(crate) const SEKAI_SHOWCASE_SUBMIT_URL: &str =
+    "https://github.com/Hemifuture/sekai/issues/new?template=showcase.yml";
+/// Recommended voluntary attribution line for creator works using Sekai-generated maps/data.
+pub(crate) const SEKAI_RECOMMENDED_ATTRIBUTION: &str =
+    "Map generated with Sekai (github.com/Hemifuture/sekai)";
+/// Restrained cartographic watermark badge rendered at the bottom-right corner of map/globe views.
+pub(crate) const SEKAI_CARTOGRAPHIC_BADGE_TEXT: &str =
+    "Generated with Sekai · hemifuture.github.io/sekai";
+/// Checkbox label for toggling the cartographic attribution badge.
+pub(crate) const SEKAI_ATTRIBUTION_BADGE_TOGGLE_LABEL: &str = "制图角标（Sekai 署名）";
+/// Hover description explaining the voluntary, hideable cartographic attribution badge.
+pub(crate) const SEKAI_ATTRIBUTION_BADGE_TOGGLE_HINT: &str =
+    "在地图右下角显示克制的制图角标，截屏或分享时自然带出 Sekai 标识，可随时关闭";
+/// Friendly voluntary attribution note shown alongside data/map export actions.
+pub(crate) const SEKAI_EXPORT_ATTRIBUTION_HINT: &str =
+    "生成的地图与气候数据可自由用于小说、跑团与独立游戏；欢迎在作品角落署名：Map generated with Sekai (github.com/Hemifuture/sekai)";
+/// About-window summary of soft voluntary attribution and creator showcase invitation.
+pub(crate) const SEKAI_ABOUT_ATTRIBUTION_BODY: &str =
+    "使用 Sekai 生成的地图与数据可自由用于小说、跑团、设定集与独立游戏。如果你愿意在作品或画面角落标注下方推荐署名，欢迎通过「投稿作品」提交截图与世界简介，我们会收录展示至 Sekai 作品墙！";
+/// About-window license and upstream attribution summary (strictly aligned with AGPL-3.0-only & NOTICE-ATLAS.md).
+pub(crate) const SEKAI_ABOUT_LICENSE_BODY: &str =
+    "Sekai 软件源码按 AGPL-3.0-only 开源（不附加额外强制署名条款），其中地形初态模块 crates/civ-atlas-terrain 移植自 guaner-334/civ-atlas，完整上游致谢与许可声明见仓库 LICENSE-AGPL-3.0 与 NOTICE-ATLAS.md。";
+
+pub(crate) const fn localized_mineral_category_short(
+    cat: crate::world::natural::MineralCategory,
+) -> &'static str {
+    use crate::world::natural::MineralCategory;
+    match cat {
+        MineralCategory::Metal => "金属",
+        MineralCategory::Precious => "贵重",
+        MineralCategory::Energy => "能源",
+        MineralCategory::Industrial => "化工",
+        MineralCategory::Fantasy => "奇幻",
+    }
+}
+
 #[cfg(test)]
 mod quality_advisory_tests {
     use super::*;

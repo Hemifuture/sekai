@@ -11,7 +11,7 @@ use crate::engine::{
     GraphError, Stage, StageError, StageGraph, StageGraphBuilder, StageId, StageInputs, StageRng,
 };
 use crate::generators::natural::{
-    AtlasTerrainArtifact, AtlasTerrainRequestArtifact, AtlasTerrainStage,
+    AtlasMetallogenicEnvStage, AtlasTerrainArtifact, AtlasTerrainRequestArtifact, AtlasTerrainStage,
 };
 use crate::world::human::{HabitatSnapshot, HUMAN_HABITAT_MODEL_VERSION};
 
@@ -133,6 +133,7 @@ pub fn civ_atlas_world_graph() -> Result<StageGraph, GraphError> {
     StageGraphBuilder::new()
         .external::<AtlasTerrainRequestArtifact>()
         .stage(AtlasTerrainStage)
+        .stage(AtlasMetallogenicEnvStage)
         .stage(HabitatStage)
         .build()
 }
@@ -149,16 +150,16 @@ mod tests {
             .iter()
             .map(|d| (d.namespace(), d.id().as_str(), d.version()))
             .collect();
-        assert_eq!(stages.len(), 2);
+        assert_eq!(stages.len(), 3);
         assert_eq!(stages[0].0, "sekai.civ-atlas");
         assert_eq!(stages[0].1, "natural.atlas-terrain-current");
-        assert_eq!(
-            stages[1],
-            (
-                "sekai.human",
-                "human.habitat-current",
-                HUMAN_HABITAT_MODEL_VERSION
-            )
-        );
+        assert!(stages.contains(&(
+            "sekai.human",
+            "human.habitat-current",
+            HUMAN_HABITAT_MODEL_VERSION
+        )));
+        assert!(stages
+            .iter()
+            .any(|stage| stage.1 == "natural.atlas-metallogenic-env"));
     }
 }

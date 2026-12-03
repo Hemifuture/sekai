@@ -356,6 +356,40 @@ pub(crate) fn priestley_taylor_pet_mm_day(
         / WATER_VAPORIZATION_LATENT_HEAT_J_KG
 }
 
+/// Annual UNEP Aridity Index `AI = P_annual / PET_annual`
+/// (UNEP 1997, *World Atlas of Desertification*, 2nd ed.; Zomer et al. 2022,
+/// *Scientific Data* 9:409).
+///
+/// Separates finite ratios from the zero-PET humid limit (`PET == 0, P > 0`)
+/// and undefined zero-over-zero (`PET == 0, P == 0`) so no infinite sentinel
+/// enters finite numeric fields; display layers apply their own color-scale clip.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum UnepAridityIndex {
+    /// Well-defined ratio `P_annual / PET_annual >= 0.0` (finite).
+    Finite(f64),
+    /// Non-zero precipitation with zero evaporative demand (`PET == 0, P > 0`).
+    WetLimit,
+    /// Neither precipitation nor evaporative demand (or non-finite inputs).
+    Undefined,
+}
+
+/// Evaluates the annual UNEP Aridity Index `AI = P_annual / PET_annual`
+/// without artificial PET floors or upper caps.
+pub fn unep_aridity_index(annual_precip_mm: f64, annual_pet_mm: f64) -> UnepAridityIndex {
+    if !annual_precip_mm.is_finite() || !annual_pet_mm.is_finite() {
+        return UnepAridityIndex::Undefined;
+    }
+    let p = annual_precip_mm.max(0.0);
+    let pet = annual_pet_mm.max(0.0);
+    if pet > 0.0 {
+        UnepAridityIndex::Finite(p / pet)
+    } else if p > 0.0 {
+        UnepAridityIndex::WetLimit
+    } else {
+        UnepAridityIndex::Undefined
+    }
+}
+
 /// Budyko (1974) / Fu (1981) water-energy evapotranspiration ratio `E / P` in `[0, 1]`
 /// (Zhang et al. 2004, *WRR* 40, Eq. 8, `omega = 2.6`).
 pub(crate) fn budyko_fu_evaporation_fraction(pet_mm_day: f64, precipitation_mm_day: f64) -> f64 {

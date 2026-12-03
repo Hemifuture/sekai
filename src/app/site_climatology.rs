@@ -366,6 +366,19 @@ impl SiteClimatologyPanel {
             ui.add_space(3.0);
             ui.label(message);
         }
+        ui.add_space(6.0);
+        ui.label(
+            egui::RichText::new(crate::ui::field::localization::SEKAI_EXPORT_ATTRIBUTION_HINT)
+                .size(10.5)
+                .color(crate::ui::theme::rgb(p.ink_muted)),
+        );
+        ui.add_space(2.0);
+        if ui.small_button("复制推荐署名").clicked() {
+            ui.ctx().copy_text(
+                crate::ui::field::localization::SEKAI_RECOMMENDED_ATTRIBUTION.to_owned(),
+            );
+            self.message = Some("已复制推荐署名到剪贴板".to_owned());
+        }
     }
 }
 

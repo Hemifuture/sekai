@@ -2,9 +2,10 @@
 
 use crate::world::{
     natural::{
-        GeologicSpec, GeologicSpecError, MantleActivity, NaturalQualityProfile, NaturalSpecError,
-        ReliefSpec, ReliefSpecError, SeaLevelPolicy, TectonicActivity, TectonicSpec,
-        WorldFormationPreset, WorldFormationSpec, WorldFormationSpecError,
+        GeologicSpec, GeologicSpecError, MantleActivity, MineralCatalogSpec, MineralSpecError,
+        NaturalQualityProfile, NaturalSpecError, ReliefSpec, ReliefSpecError, SeaLevelPolicy,
+        TectonicActivity, TectonicSpec, WorldFormationPreset, WorldFormationSpec,
+        WorldFormationSpecError,
     },
     SphericalSpaceSpec, SphericalSpecError,
 };
@@ -31,6 +32,8 @@ pub(super) struct AuthorInputs {
     pub tectonic_spec: TectonicSpec,
     pub relief_spec: ReliefSpec,
     pub geologic_spec: GeologicSpec,
+    #[serde(default)]
+    pub mineral_catalog: MineralCatalogSpec,
 }
 
 impl Default for AuthorInputs {
@@ -45,6 +48,7 @@ impl Default for AuthorInputs {
             tectonic_spec: TectonicSpec::default(),
             relief_spec: ReliefSpec::default(),
             geologic_spec: GeologicSpec::default(),
+            mineral_catalog: MineralCatalogSpec::default(),
         }
     }
 }
@@ -66,6 +70,8 @@ pub(super) enum AuthorInputError {
     Relief(#[from] ReliefSpecError),
     #[error(transparent)]
     Geologic(#[from] GeologicSpecError),
+    #[error(transparent)]
+    Mineral(#[from] MineralSpecError),
 }
 
 /// Input content identity; this does not replace the engine's artifact identity.
@@ -116,28 +122,34 @@ impl AuthorInputs {
         self.tectonic_spec.validate()?;
         self.relief_spec.validate()?;
         self.geologic_spec.validate()?;
+        self.mineral_catalog.validate()?;
         Ok(())
     }
 
-    /// Returns versioned recipe bytes for identity and project-format consumers.
+    /// Returns current V3 versioned recipe bytes for full identity and V3 project files.
     ///
-    /// V2 appends source shape controls to the V1 order using little-endian integers and
-    /// IEEE f64 values. Both versions use explicit enum tags,
-    /// and IEEE float bits with either zero sign encoded as positive zero. Domain
-    /// validation runs first, so non-finite and unsupported values cannot be hashed.
+    /// V3 unconditionally appends the hand-written canonical encoding of `mineral_catalog`
+    /// (without any `!= default()` conditional or algorithm version) after V2 terrain bytes.
     pub fn canonical_bytes(&self) -> Result<Vec<u8>, AuthorInputError> {
-        self.encode_canonical(false)
+        self.encode_canonical(3)
     }
 
+    /// Returns mineral-free V2 recipe bytes for historical V2 project verification and
+    /// terrain-only build authority (`terrain_recipe_id`).
+    pub(super) fn canonical_bytes_v2(&self) -> Result<Vec<u8>, AuthorInputError> {
+        self.encode_canonical(2)
+    }
+
+    /// Returns historical V1 recipe bytes (pre-Civ-Atlas).
     pub(super) fn legacy_canonical_bytes(&self) -> Result<Vec<u8>, AuthorInputError> {
-        self.encode_canonical(true)
+        self.encode_canonical(1)
     }
 
-    fn encode_canonical(&self, legacy: bool) -> Result<Vec<u8>, AuthorInputError> {
+    fn encode_canonical(&self, version: u8) -> Result<Vec<u8>, AuthorInputError> {
         self.validate()?;
-        let mut wire = Vec::with_capacity(176);
+        let mut wire = Vec::with_capacity(256);
         wire.extend_from_slice(b"sekai.author-inputs\0");
-        wire.push(if legacy { 1 } else { 2 });
+        wire.push(version);
         wire.extend_from_slice(&self.world_seed.to_le_bytes());
         wire.extend_from_slice(
             &canonical_f64_bits(self.spherical_space_spec.radius.get()).to_le_bytes(),
@@ -192,7 +204,7 @@ impl AuthorInputs {
             MantleActivity::Moderate => 1,
             MantleActivity::Active => 2,
         });
-        if !legacy {
+        if version >= 2 {
             let shape = &self.atlas_shape;
             for value in [shape.cells, shape.plates, shape.continents] {
                 wire.extend_from_slice(&(value as u64).to_le_bytes());
@@ -210,12 +222,23 @@ impl AuthorInputs {
                 wire.extend_from_slice(&canonical_f64_bits(value).to_le_bytes());
             }
         }
+        if version >= 3 {
+            self.mineral_catalog.encode_canonical_full(&mut wire);
+        }
         Ok(wire)
     }
 
-    /// Hashes the validated canonical recipe encoding, without generated products.
+    /// Hashes the validated full V3 canonical recipe encoding (including world-data configs).
     pub fn recipe_id(&self) -> Result<RecipeId, AuthorInputError> {
         Ok(RecipeId(*blake3::hash(&self.canonical_bytes()?).as_bytes()))
+    }
+
+    /// Hashes only the terrain/climate recipe inputs (excluding editable world-data configs
+    /// such as `mineral_catalog`), so world-data edits never invalidate terrain builds.
+    pub fn terrain_recipe_id(&self) -> Result<RecipeId, AuthorInputError> {
+        Ok(RecipeId(
+            *blake3::hash(&self.canonical_bytes_v2()?).as_bytes(),
+        ))
     }
 }
 
@@ -242,7 +265,14 @@ pub(super) struct SaveStamp {
     pub recipe_id: RecipeId,
 }
 
-/// Publication authority for one captured request in one project epoch.
+/// Terrain-only recipe and project epoch captured by a pending terrain rebuild or open-build intent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct BuildStamp {
+    pub epoch: u64,
+    pub terrain_recipe_id: RecipeId,
+}
+
+/// Publication authority for one captured terrain request in one project epoch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct BuildToken {
     pub epoch: u64,
@@ -263,8 +293,10 @@ struct InputCommand {
 pub(super) struct AuthoringSession {
     draft: AuthorInputs,
     recipe_id: RecipeId,
+    terrain_recipe_id: RecipeId,
     epoch: u64,
     revision: u64,
+    terrain_revision: u64,
     request_id: u64,
     active_build: Option<BuildToken>,
     saved_recipe_id: Option<RecipeId>,
@@ -278,11 +310,14 @@ impl AuthoringSession {
     /// Starts an unsaved session; invalid inputs return an error before any state exists.
     pub fn new(inputs: AuthorInputs) -> Result<Self, AuthorInputError> {
         let recipe_id = inputs.recipe_id()?;
+        let terrain_recipe_id = inputs.terrain_recipe_id()?;
         Ok(Self {
             draft: inputs,
             recipe_id,
+            terrain_recipe_id,
             epoch: 0,
             revision: 0,
+            terrain_revision: 0,
             request_id: 0,
             active_build: None,
             saved_recipe_id: None,
@@ -298,6 +333,7 @@ impl AuthoringSession {
         if recipe_id == self.recipe_id {
             return Ok(false);
         }
+        let terrain_recipe_id = after.terrain_recipe_id()?;
         self.history.truncate(self.cursor);
         self.history.push(InputCommand {
             _label: label,
@@ -305,18 +341,31 @@ impl AuthoringSession {
             after: after.clone(),
         });
         self.cursor += 1;
-        self.replace_draft(after, recipe_id);
+        self.replace_draft(after, recipe_id, terrain_recipe_id);
         Ok(true)
     }
 
-    fn replace_draft(&mut self, inputs: AuthorInputs, recipe_id: RecipeId) {
+    fn replace_draft(
+        &mut self,
+        inputs: AuthorInputs,
+        recipe_id: RecipeId,
+        terrain_recipe_id: RecipeId,
+    ) {
+        let terrain_changed = terrain_recipe_id != self.terrain_recipe_id;
         self.draft = inputs;
         self.recipe_id = recipe_id;
         self.revision = self
             .revision
             .checked_add(1)
             .expect("session revision exhausted");
-        self.invalidate_build();
+        if terrain_changed {
+            self.terrain_recipe_id = terrain_recipe_id;
+            self.terrain_revision = self
+                .terrain_revision
+                .checked_add(1)
+                .expect("terrain revision exhausted");
+            self.invalidate_build();
+        }
     }
 
     /// Restores the previous recorded input transaction; returns false at the history root.
@@ -329,7 +378,10 @@ impl AuthoringSession {
         let recipe_id = inputs
             .recipe_id()
             .expect("history contains validated inputs");
-        self.replace_draft(inputs, recipe_id);
+        let terrain_recipe_id = inputs
+            .terrain_recipe_id()
+            .expect("history contains validated inputs");
+        self.replace_draft(inputs, recipe_id, terrain_recipe_id);
         true
     }
 
@@ -343,7 +395,10 @@ impl AuthoringSession {
         let recipe_id = inputs
             .recipe_id()
             .expect("history contains validated inputs");
-        self.replace_draft(inputs, recipe_id);
+        let terrain_recipe_id = inputs
+            .terrain_recipe_id()
+            .expect("history contains validated inputs");
+        self.replace_draft(inputs, recipe_id, terrain_recipe_id);
         true
     }
 
@@ -351,19 +406,30 @@ impl AuthoringSession {
     pub const fn draft(&self) -> &AuthorInputs {
         &self.draft
     }
-    /// Returns the monotonically increasing input revision within this epoch.
+    /// Returns the monotonically increasing full input revision within this epoch.
     pub const fn revision(&self) -> u64 {
         self.revision
+    }
+    /// Returns the terrain-only recipe identity (independent of world-data configs).
+    pub const fn terrain_recipe_id(&self) -> RecipeId {
+        self.terrain_recipe_id
     }
     /// Compares the current recipe with the recipe actually saved, independent of publication.
     pub fn is_dirty(&self) -> bool {
         self.saved_recipe_id != Some(self.recipe_id)
     }
-    /// Captures the current recipe identity for an asynchronous save.
+    /// Captures the current full recipe identity for an asynchronous save.
     pub fn capture_save(&self) -> SaveStamp {
         SaveStamp {
             epoch: self.epoch,
             recipe_id: self.recipe_id,
+        }
+    }
+    /// Captures the terrain-only recipe identity for pending terrain build intents.
+    pub fn capture_build_stamp(&self) -> BuildStamp {
+        BuildStamp {
+            epoch: self.epoch,
+            terrain_recipe_id: self.terrain_recipe_id,
         }
     }
     /// Records the written recipe; rejects completions belonging to an earlier project epoch.
@@ -374,7 +440,7 @@ impl AuthoringSession {
         self.saved_recipe_id = Some(stamp.recipe_id);
         true
     }
-    /// Captures a new request and revokes publication authority of every prior request.
+    /// Captures a new terrain build request and revokes publication authority of prior requests.
     pub fn begin_build(&mut self) -> BuildToken {
         self.request_id = self
             .request_id
@@ -383,8 +449,8 @@ impl AuthoringSession {
         let token = BuildToken {
             epoch: self.epoch,
             request_id: self.request_id,
-            revision: self.revision,
-            recipe_id: self.recipe_id,
+            revision: self.terrain_revision,
+            recipe_id: self.terrain_recipe_id,
         };
         self.active_build = Some(token);
         token
@@ -393,12 +459,12 @@ impl AuthoringSession {
     pub fn invalidate_build(&mut self) {
         self.active_build = None;
     }
-    /// Checks epoch, request, input revision, and recipe against the current publication authority.
+    /// Checks epoch, request, terrain revision, and terrain recipe against publication authority.
     pub fn accepts(&self, token: BuildToken) -> bool {
         self.active_build == Some(token)
             && token.epoch == self.epoch
-            && token.revision == self.revision
-            && token.recipe_id == self.recipe_id
+            && token.revision == self.terrain_revision
+            && token.recipe_id == self.terrain_recipe_id
     }
     /// Marks a fresh request published once; publication does not mark the recipe saved.
     pub fn mark_published(&mut self, token: BuildToken) -> bool {
@@ -417,10 +483,13 @@ impl AuthoringSession {
         saved: bool,
     ) -> Result<(), AuthorInputError> {
         let recipe_id = inputs.recipe_id()?;
+        let terrain_recipe_id = inputs.terrain_recipe_id()?;
         self.epoch = self.epoch.checked_add(1).expect("project epoch exhausted");
         self.draft = inputs;
         self.recipe_id = recipe_id;
+        self.terrain_recipe_id = terrain_recipe_id;
         self.revision = 0;
+        self.terrain_revision = 0;
         self.saved_recipe_id = saved.then_some(recipe_id);
         self.published_recipe_id = None;
         self.invalidate_build();
@@ -665,5 +734,39 @@ mod tests {
         let decoded: AuthorInputs =
             serde_json::from_str(&serde_json::to_string(&changed).unwrap()).unwrap();
         assert_eq!(decoded.recipe_id().unwrap(), changed.recipe_id().unwrap());
+    }
+
+    #[test]
+    fn mineral_edit_preserves_in_flight_terrain_build_while_terrain_undo_invalidates_it() {
+        let mut session = AuthoringSession::new(AuthorInputs {
+            world_pipeline: crate::app::WorldPipeline::CivAtlas,
+            ..Default::default()
+        })
+        .unwrap();
+        let build_stamp = session.capture_build_stamp();
+        let token = session.begin_build();
+
+        // Editing mineral catalog advances full revision & dirties save,
+        // but MUST NOT invalidate the in-flight terrain build or change build_stamp.
+        let mut after_mineral = session.draft().clone();
+        after_mineral.mineral_catalog.species[0].target_count += 5;
+        assert!(session.commit("编辑矿藏".into(), after_mineral).unwrap());
+        assert!(session.accepts(token));
+        assert_eq!(session.capture_build_stamp(), build_stamp);
+        assert!(session.is_dirty());
+
+        // Undoing a mineral-only edit still keeps the terrain build valid.
+        assert!(session.undo());
+        assert!(session.accepts(token));
+
+        // Editing a terrain input MUST invalidate the in-flight terrain build,
+        // and undoing back across it invalidates any new build as well.
+        let mut after_terrain = session.draft().clone();
+        after_terrain.world_seed += 1;
+        assert!(session.commit("改种子".into(), after_terrain).unwrap());
+        assert!(!session.accepts(token));
+        let token2 = session.begin_build();
+        assert!(session.undo());
+        assert!(!session.accepts(token2));
     }
 }

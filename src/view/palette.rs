@@ -1159,6 +1159,178 @@ pub fn category_color(compact_index: u32, palette: &[LinearRgba]) -> LinearRgba 
     palette[compact_index as usize % palette.len()]
 }
 
+/// Minimum whole-cell effective mineral potential shown by single-species heatmaps and the hover
+/// inspector potential list (SSOT display threshold).
+pub const MINERAL_DISPLAY_MIN_SUITABILITY: f32 = 0.14;
+
+/// Exponent sharpening the Top-2 dominant mineral province color blend so clear ore belts stay
+/// hue-pure while genuine overlap boundaries transition smoothly without multi-color muddiness.
+pub const MINERAL_PROVINCE_BLEND_POWER: f32 = 3.0;
+
+fn lift_mineral_swatch_linear(srgb: [u8; 3], min_peak_srgb: f32) -> [f32; 3] {
+    let raw = [
+        f32::from(srgb[0]) / 255.0,
+        f32::from(srgb[1]) / 255.0,
+        f32::from(srgb[2]) / 255.0,
+    ];
+    let max_c = raw[0].max(raw[1]).max(raw[2]);
+    let lifted = if max_c < 0.02 {
+        [min_peak_srgb, min_peak_srgb, min_peak_srgb]
+    } else if max_c < min_peak_srgb {
+        let gain = min_peak_srgb / max_c;
+        [
+            (raw[0] * gain).min(1.0),
+            (raw[1] * gain).min(1.0),
+            (raw[2] * gain).min(1.0),
+        ]
+    } else {
+        raw
+    };
+    let to_lin = |s: f32| {
+        if s <= 0.04045 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    [to_lin(lifted[0]), to_lin(lifted[1]), to_lin(lifted[2])]
+}
+
+/// Samples a focused single-species mineral heatmap at normalized `t in [0, 1]` in linear light,
+/// ramping from a deep tinted base through the vivid species hue to a bright highlight core.
+pub fn sample_mineral_species_heatmap_linear(srgb: [u8; 3], t: f32) -> [f32; 3] {
+    let t = t.clamp(0.0, 1.0);
+    let mid = lift_mineral_swatch_linear(srgb, 0.78);
+    let low = [mid[0] * 0.24, mid[1] * 0.24, mid[2] * 0.24];
+    let high = [
+        mid[0] + (0.98 - mid[0]) * 0.62,
+        mid[1] + (0.99 - mid[1]) * 0.62,
+        mid[2] + (1.00 - mid[2]) * 0.62,
+    ];
+    if t <= 0.55 {
+        let u = t / 0.55;
+        [
+            low[0] + (mid[0] - low[0]) * u,
+            low[1] + (mid[1] - low[1]) * u,
+            low[2] + (mid[2] - low[2]) * u,
+        ]
+    } else {
+        let u = (t - 0.55) / 0.45;
+        [
+            mid[0] + (high[0] - mid[0]) * u,
+            mid[1] + (high[1] - mid[1]) * u,
+            mid[2] + (high[2] - mid[2]) * u,
+        ]
+    }
+}
+
+/// Samples a focused single-species mineral heatmap in 8-bit sRGB (for legend colorbars).
+pub fn sample_mineral_species_heatmap_srgb(srgb: [u8; 3], t: f32) -> [u8; 3] {
+    let lin = sample_mineral_species_heatmap_linear(srgb, t);
+    let enc = |c: f32| {
+        let c = c.clamp(0.0, 1.0);
+        let s = if c <= 0.003_130_8 {
+            c * 12.92
+        } else {
+            1.055 * c.powf(1.0 / 2.4) - 0.055
+        };
+        (s * 255.0).round().clamp(0.0, 255.0) as u8
+    };
+    [enc(lin[0]), enc(lin[1]), enc(lin[2])]
+}
+
+/// Returns a vivid linear-light base color for one species inside the multi-species dominant
+/// metallogenic province overlay, preserving species hue while lifting dark swatches (e.g. coal)
+/// so they remain legible over the dark-slate relief backdrop.
+pub fn mineral_province_swatch_linear(srgb: [u8; 3]) -> [f32; 3] {
+    lift_mineral_swatch_linear(srgb, 0.66)
+}
+
+/// Neutral monochrome shaded-relief backdrop colors for mineral thematic mode (Brewer 2016
+/// figure-ground separation: mutes elevation chroma while keeping coastlines, shelves, and ridges
+/// readable beneath mineral heatmaps and pins).
+pub fn mineral_backdrop_land_linear(elev_m: f32) -> [f32; 3] {
+    let relief = (elev_m.max(0.0) / 4_500.0).clamp(0.0, 1.0);
+    let base = 0.125 + relief * 0.165;
+    [base * 0.96, base * 0.98, base * 1.03]
+}
+
+/// Neutral ocean-slate backdrop color in linear light, subtly brightening shallow continental
+/// shelves (`elev_m >= -250 m`) so shelf-hosted mineral context stays legible.
+pub fn mineral_backdrop_ocean_linear(elev_m: f32) -> [f32; 3] {
+    if elev_m >= -250.0 {
+        [0.056, 0.084, 0.122]
+    } else {
+        [0.026, 0.042, 0.066]
+    }
+}
+
+/// Neutral inland-lake slate color in linear light for mineral thematic mode.
+pub const MINERAL_BACKDROP_LAKE_LINEAR: [f32; 3] = [0.050, 0.080, 0.118];
+
+/// Backdrop opacity when mineral potential heatmap is active (strong chroma suppression).
+pub const MINERAL_BACKDROP_HEATMAP_ALPHA: f32 = 0.88;
+
+/// Backdrop opacity when mineral markers are active without heatmap (calms busy elevation chroma).
+pub const MINERAL_BACKDROP_MARKERS_ALPHA: f32 = 0.56;
+
+/// Marker shape registry for mineral categories (SSOT shared by marker painting and legend).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MineralMarkerShape {
+    Diamond,
+    FivePointStar,
+    Square,
+    Triangle,
+    FourPointSparkle,
+}
+
+/// Canonical marker shape for each mineral category.
+pub const fn mineral_category_shape(
+    category: crate::world::natural::MineralCategory,
+) -> MineralMarkerShape {
+    use crate::world::natural::MineralCategory;
+    match category {
+        MineralCategory::Metal => MineralMarkerShape::Diamond,
+        MineralCategory::Precious => MineralMarkerShape::FivePointStar,
+        MineralCategory::Energy => MineralMarkerShape::Square,
+        MineralCategory::Industrial => MineralMarkerShape::Triangle,
+        MineralCategory::Fantasy => MineralMarkerShape::FourPointSparkle,
+    }
+}
+
+/// Canonical sRGB accent color for each mineral category (category heatmaps & UI chips).
+pub const fn mineral_category_rgb(category: crate::world::natural::MineralCategory) -> [u8; 3] {
+    use crate::world::natural::MineralCategory;
+    match category {
+        MineralCategory::Metal => [238, 124, 56],
+        MineralCategory::Precious => [252, 214, 68],
+        MineralCategory::Energy => [158, 114, 218],
+        MineralCategory::Industrial => [222, 232, 194],
+        MineralCategory::Fantasy => [156, 128, 255],
+    }
+}
+
+/// Visual marker radius multiplier for each gameplay ore-grade tier.
+pub const fn mineral_grade_marker_scale(grade: crate::world::natural::MineralGrade) -> f32 {
+    use crate::world::natural::MineralGrade;
+    match grade {
+        MineralGrade::Poor => 0.84,
+        MineralGrade::Moderate => 1.00,
+        MineralGrade::Rich => 1.18,
+        MineralGrade::Bonanza => 1.38,
+    }
+}
+
+/// High-contrast double-framed map badge & label palette values for mineral deposit symbols.
+/// Map pins always sit over dark/shaded cartographic surfaces regardless of UI chrome theme.
+pub const MINERAL_MARKER_SHADOW_RGBA: [u8; 4] = [4, 6, 10, 225];
+pub const MINERAL_MARKER_RIM_RGBA: [u8; 4] = [252, 253, 255, 245];
+pub const MINERAL_MARKER_BONANZA_RING_RGBA: [u8; 4] = [255, 226, 92, 245];
+pub const MINERAL_LABEL_FG_RGBA: [u8; 4] = [250, 252, 255, 252];
+pub const MINERAL_LABEL_SHADOW_RGBA: [u8; 4] = [5, 7, 11, 240];
+pub const MINERAL_LEGEND_STROKE_DARK_RGBA: [u8; 4] = [0, 0, 0, 150];
+pub const MINERAL_LEGEND_STROKE_LIGHT_RGBA: [u8; 4] = [18, 22, 28, 125];
+
 fn finite_min_max(values: &[f32]) -> Option<ResolvedDisplayRange> {
     let mut finite = values.iter().copied().filter(|value| value.is_finite());
     let first = finite.next()?;

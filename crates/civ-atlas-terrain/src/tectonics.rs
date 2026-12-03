@@ -89,6 +89,7 @@ pub(crate) struct Tectonics {
     pub(crate) plate_continental: Vec<u8>,
     pub(crate) plate_angular_velocity: Vec<[f32; 3]>,
     pub(crate) volcanic_influence: Vec<f32>,
+    pub(crate) subduction_arc_influence: Vec<f32>,
     pub(crate) dist_div: Vec<f32>,
     pub(crate) strength_div: Vec<f32>,
 }
@@ -731,7 +732,8 @@ fn finish_tectonics(
     // Combine upstream subduction arc, mantle plume hotspot, and divergent ridge/rift
     // volcanic footprints without altering any upstream terrain or RNG state.
     let mut volcanic_influence = vec![0.0_f32; n];
-    for (i, slot) in volcanic_influence.iter_mut().enumerate() {
+    let mut subduction_arc_influence = vec![0.0_f32; n];
+    for i in 0..n {
         let arc = if side_of(i) == SIDE_ARC {
             f64::from(conv.strength[i]) * band(f64::from(conv.dist[i]) - 9.0, 9.0)
         } else {
@@ -739,7 +741,8 @@ fn finish_tectonics(
         };
         let plume = f64::from(hot[i]);
         let rift = 0.6 * f64::from(div.strength[i]) * band(f64::from(div.dist[i]), 14.0);
-        *slot = arc.max(plume).max(rift).clamp(0.0, 1.0) as f32;
+        subduction_arc_influence[i] = arc.clamp(0.0, 1.0) as f32;
+        volcanic_influence[i] = arc.max(plume).max(rift).clamp(0.0, 1.0) as f32;
     }
     Ok(Tectonics {
         plate,
@@ -750,6 +753,7 @@ fn finish_tectonics(
         plate_continental,
         plate_angular_velocity,
         volcanic_influence,
+        subduction_arc_influence,
         dist_div: div.dist,
         strength_div: div.strength,
     })
