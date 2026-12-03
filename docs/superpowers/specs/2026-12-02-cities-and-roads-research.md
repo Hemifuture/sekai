@@ -274,32 +274,127 @@ Sekai 时延红线为 Draft ≤ 1 s、Standard ≤ 3 s。以 Rust 零分配扁�
 
 ---
 
-## 6. 开放问题（交用户裁定）
+## 6. 文化与政权层调研（Azgaar vs Civ Atlas：文明如何驱动路网）
 
-在进入正式设计与编码之前，以下五项设计边界建议由您拍板：
+道路网络与文明/国家并非排他二选一，而是**“底层地理通行骨架”与“上层文明/政权驱动”并存分层**的关系：地形决定哪里能养人、翻山走哪处垭口、渡河走哪处浅滩；文明与国家决定**哪里有定居者（无人荒野留白）、谁是帝国首都（官道收敛中心）、生计形态（农耕/游牧/海洋）与国界阻力**。
 
-1. **产品作用域（纯地理路网 vs 政治实体前置）**：  
-   第一期是否做**纯地理-经济聚落与路网**（不引入国家、国界与历史编年史），让城市等级与主干道完全由自然地理与交通引力涌现？还是希望同步预留/规划国家首都层？
-2. **主干道涌现策略**：  
-   - **选项 A（稳健极简）**：两层 Urquhart（核心枢纽城间 = 主干道，全部城镇间 = 支路）+ 复用五折 + 平行去重（Azgaar + Civ Atlas 核心）。  
-   - **选项 B（推荐：流量驱动真主干）**：在选项 A 构网基础上，增加**引力模型客流分配**，按真实过境流量动态分级为三档（洲际主干 / 区域干道 / 地方支路）并反哺枢纽城市等级。
-3. **水运（海运 + 通航内河）的交付节奏**：  
-   第一期是一并交付「陆路主干/支路 + 海岸航线 + 通航内河」，还是先交付陆路系统与 UI 验收、第二期再接水运与关隘？
-4. **与 `main` 在研矿产模块的耦合方式**：  
-   当前 `main` 分支已有未提交的矿产生成雏形。您希望城市与道路模块先仅依赖已合并的自然地形/气候/水文，待矿产合入后再作为可选加权因子接入，还是本轮就预留资源锚点接口？
-5. **许可与实现规范**：  
-   算法在 Rust 中从零干净重写（不直接搬运 TS 代码）：Azgaar 属 MIT 许可，Civ Atlas 属 AGPL-3.0-only（本项目已于 2026-11-01 确认地形模块的 AGPL 路线）。城市与道路模块若参考 Civ Atlas 的球面邻城图与平行去重思路，建议在规格与文件头如实标注思想出处与学术文献背书。
+为了使 Sekai 在 M2 阶段就能一次定准跨层接口、避免未来接入文明/国家（M4）时重构，本节同步核查了 Azgaar 与 Civ Atlas 的文化与国家生成源码。
+
+### 6.1 Azgaar 的文化与国家生成（`cultures-generator.ts`、`states-generator.ts`）
+
+- **空间粒度**：直接在 Voronoi 格元图（`10k–30k` 格）上执行两轮多源加权 Dijkstra 扩张。
+- **7 类生态文化原型（`CultureType`）**：`Generic`（农耕平原）、`Hunting`（林地/渔猎）、`Highland`（山地）、`River`（河谷）、`Lake`（湖滨）、`Naval`（海洋）、`Nomadic`（游牧），由发源地地形自动判定。
+- **文化扩张（`cultures-generator.ts:expand`）**：
+  - 受总代价上限 `maxExpansionCost = N * 0.6 * growthRate` 限制；
+  - 本土群落仅极低代价（`10`），切换群落加罚 `+20`，游牧进森林罚 `10×`、跨海罚 `50×`，山地文化下平原罚 `3000`，海洋文化沿海 `0`、内陆 `100`；
+  - 仅给有潜在人口的格元（`cells.pop > 0`）赋值 `cells.culture`——超出扩张上限的区域保持 `culture = 0`（无人荒野），`Burgs.generate()` 跳过这些格元，从而天然留白。
+- **国家扩张与边界规整（`states-generator.ts:expandStates` & `normalize`）**：
+  - 以首都为源、带上限 `growthRate = (N / 2) * states.growthRate` 跑多源 Dijkstra；
+  - **强同族亲和**：同文化格 `-9`，异文化格 `+100`；低宜居度扣罚 `max(20 - s, 0)`（无人格 `5000`）；
+  - 扩张后执行边界去锯齿（`normalize`）：非城/非首都格若相邻异国格 `≥ 2`、同国格 `≤ 2` 且异国邻格多于同国邻格，则归并入异国；未达区域为中立/部落区（`state = 0`）。
+- **与路网的解耦事实**：`routes-generator.ts` 寻路全程**不读取 `cells.state` 或国界**，只消费 `cells.culture > 0`（限定城镇生成范围）与 `burg.capital`（指定主干道骨架节点）。
+
+### 6.2 Civ Atlas 的文化与政权生成（`regions.ts`、`cultures.ts`、`polities.ts`）
+
+Civ Atlas 把文化与国家计算从格元层提升到**地理州图（`~900` 个自然分区）**，并补充了多项极具真实感的地理约束：
+
+1. **自然地理州（`regions.ts`）**：用可变半径测地泊松撒点 + 多源晶体生长 Dijkstra 把 ~34k 格聚成 ~900 个州，翻山、跨大河、换群落加价，使**州界天然落在山脊与大河上**，再做 2 轮 Azgaar `normalize` 与碎块归并。
+2. **民族/文化扩张（`cultures.ts`）**：
+   - 沿用与 Azgaar 对应的 7 类生态原型（农耕、游牧、山地、河谷、湖滨、海洋、林地）；
+   - **关键改进——“水土不服”气候约束**：`|T_b - T_hearth| > 6 °C` 后每差 `5 °C` 扩张速度减半（海洋民族再乘 `6×`），防止单一民族不合理地从极地苔原一路铺到赤道雨林；
+   - 不可居州（治所宜居分 `< 1`）可途经但不可归属，且只有海洋民族能走远海航线（`AdjKind.SeaRoute`）。
+3. **国家立国与扩张（`polities.ts`）**：
+   - **指数距离衰减**：距国都越远扩张越慢（`× exp(d / REACH)`），天然限制帝国最大半径；
+   - **领土得失门槛（`wants()`）**：比较州宜居价值（含游牧对草原、海洋对海岸的偏好及港口/大河加成）与治理代价（距国都指数距离 × 异族 `1.4×` × 高山罚分 × 飞地折扣），不划算的边疆荒漠/苔原/高山自动放弃，**自然留下有人居住但无国家的“部落地带”**；
+   - **跨文化阻力（`OTHER_CULTURE = 2.5×`）与航海能力门槛**：普通国家需达到航海能力后才能跨海扩张，且仅限从港口出发；
+   - **与路网的正交连接（`routeCities` + `usedLanes`）**：文明层只向 `buildRoutes()` 输送抽象的 `RouteCity[]`（已建城址、国都作为 `major`、港口）与跨海航线清单，**与无文明模式 `seatCities()` 共享完全同一套路网算法**。
+
+### 6.3 对比总结：对 Sekai 文明层与接口设计的核心启示
+
+| 机制 | Azgaar | Civ Atlas | Sekai 推荐采纳 |
+|---|---|---|---|
+| **扩张底图** | 格元图（多源 Dijkstra） | 州图（自然山河分区 ~900 州） | 优先在**真值层 T 或聚合地区图**上跑多源加权扩张，复用 M1 静态通行图（SSOT） |
+| **生态原型** | 7 类（农耕/游牧/山地/河谷/湖滨/海洋/林地） | 同 7 类 + **气候温差“水土不服”** | 采纳精简原型 + **气候温差衰减**（直接读 Sekai 权威年均温） |
+| **荒野与部落留白** | 硬代价截断 `maxExpansionCost` / `growthRate` | 距国都指数衰减 + `wants()` 价值门槛 | 采纳**距国都衰减 + 承载力门槛**，避免地图强行涂满、边缘呈现真实部落/荒野 |
+| **文明→路网边界** | 隐式读 `burg.capital` 与 `cells.culture` | 显式抽象 `RouteCity[]` + `usedLanes`（双模式并存） | **显式定义 `RouteNetworkInput` 契约**，使“地理模式”与“文明模式”并存且零重写 |
 
 ---
 
-## 7. 每项承重技术的出处
+## 7. Sekai 四阶段正交实现路径与统一接口契约（M1 → M4）
+
+严格遵循 `AGENTS.md`（模块正交、SSOT、先测后钉、单层真值 T、算法与 UI 同步交付），新增平行领域模块 `src/world/human/` 与 `src/generators/human/`，**只读消费已验证的 `AtlasTerrainSnapshot`，零侵入自然管线求解器**。
+
+### 7.1 跨阶段统一数据契约（一次定准，M2 与 M4 零重构）
+
+```text
+[已有] AtlasTerrainSnapshot (src/world/natural)
+         │ 只读输入
+         ▼
+[M1] HabitatSnapshot & MobilityGraph (src/world/human)
+     ├── habitability: Vec<f32>          // 物理宜居度及分项（供 M2 选城 + M4 文明扩张 + UI 检视）
+     ├── coast_distance: Vec<i8>         // 陆/海离岸步数 + 天然良港计数 harbor_sea_neighbors
+     ├── land_edge_cost: Vec<f32>        // 规范边静态陆路代价（平方坡度×海拔×群落×河岸/跨河）
+     ├── water_edge_cost: Vec<f32>       // 规范边静态海运/通航内河代价（严格沿河道防跨分水岭）
+     └── mountain_passes: Vec<MountainPass>
+         │
+         ├───────────────────────────────┐
+         ▼ (模式 A：纯地理底座)           ▼ (模式 B：M4 文明与政权驱动)
+   GeographicDriver                 CulturePolityDriver
+   · 全宜居陆地可定居               · 文化扩张 → settled_mask + 生态原型
+   · 高承载枢纽 = major             · 国家扩张 → polity_of_cell + 真实国都(major) + 跨界阻力
+         │                               │
+         └──────────────┬────────────────┘
+                        ▼ 统一输入契约 RouteNetworkInput
+     ┌────────────────────────────────────────────────────────────┐
+     │ RouteNetworkInput                                          │
+     │  · cities: Vec<RouteCitySeed>                              │
+     │      { cell, base_weight, is_major, port_basin,            │
+     │        polity_id: Option<PolityId>, archetype }            │
+     │  · settled_mask: Option<&[bool]>   // None = 全宜居陆地     │
+     │  · polity_of_cell: Option<&[Option<PolityId>]>             │
+     │  · border_crossing_penalty: f32    // 1.0 = 无国界阻力      │
+     │  · forced_sea_lanes: &[(CellId, CellId)] // 可选跨海通道    │
+     └──────────────────┬─────────────────────────────────────────┘
+                        ▼
+[M2 + M3] SettlementRouteSnapshot (真值层 T 权威输出，带版本与指纹)
+     ├── settlements: Vec<Settlement>    // 锚格、层级、估算人口、宜居归因、连通度、港口盆地
+     ├── routes: Vec<RouteSegment>       // 分级（Trunk/Regional/Local/Sea/River）、格元链、里程、耗时、过境流量
+     └── cell_route_index                // 供点击拾取与下游（如 Voxim 区域嵌套边界条件）查询
+                        │
+                        ▼ 纯呈现层（src/view + src/gpu/spherical/overlay.rs）
+     · 城与岔口锚定 3 轮球面 Chaikin 平滑 + 混合海岸格细床 B > 0 防穿水微调
+     · 2D 投影与 3D 地球仪同源矢量渲染 + 检视器同源读数
+```
+
+### 7.2 分阶段里程碑与 UI 验收清单
+
+| 里程碑 | 核心交付内容 | 测量与验证（先测后钉） | 同步 UI 验收交付 |
+|---|---|---|---|
+| **M1：地理承载与通行底座** | 物理宜居度、海岸距离/良港、陆路静态边权、山脊关隘 | 在固定种子（42、27276201）实测 122 km 格间坡度分位、河流流量分位与宜居度分布，钉入 `src/world/human/` 常量并附出处 | 新增「宜居度」叠加层与关隘标记；点击格元在检视器展示宜居度分项归因与坡度/通行系数 |
+| **M2：聚落与球面陆路主干引擎** | `RouteNetworkInput` 统一接口、地理驱动撒城、地形代价邻城图 + 加权 Urquhart + 绕行剪枝、球面可采纳 A\*（五折复用 + 穿城偏好 + 平行小路抑制）、引力模型客流三档主干升格 | 实测端到端生成耗时（目标 `< 60 ms`）、路网连通性、无平行双轨、主干流过关隘/河谷、升级阶段与配方版本指纹 | 扩展 `gpu/spherical/overlay.rs` 双视图（2D + 3D 球面）绘制三档道路（主干实线描边/区域细线/支路虚线）与分级城标；支持点击城市/路段读同源真值 |
+| **M3：水运（海运 + 通航内河）与矿产联动** | 同框架接入海岸航线（海冰 `-1.8 °C` 禁航 + `SEA_VS_LAND = 2.5` 海陆竞争）与 Azgaar 式通航内河（严格沿 `AtlasRiverSegment` 河道 + 开敞湖提升）；多式联运引力流；待 `main` 矿产合入后接入资源锚点加权 | 单元测试锁定“严禁跨分水岭跳河”不变式、开敞湖/闭湖分网、海陆竞争有效率；实测全套耗时 `< 80 ms` | 新增水运点线图层、港口锚标与点击读数（展示水陆联运连通度与矿产城镇归因） |
+| **M4：轻量文明与国家层接入** | 文化圈发源与气候约束扩张（产出 `settled_mask` 与生态原型）、国家立国与距国都衰减/价值门槛扩张、边界去锯齿；直接构造 `RouteNetworkInput` 喂给 M2/M3，支持“纯地理”与“含文明政权”双模式并存 | 实测无人荒野/部落留白比例、国都官道收敛效果、跨国界稀疏度、端到端总时延仍严守 Draft ≤ 1 s / Standard ≤ 3 s | 新建面板提供模式切换；新增文化圈/国家疆界填色与国界线图层，同步联动城市国都标记与主干官道 |
+
+---
+
+## 8. 开放问题（进入 M1+M2 正式规格前待裁定）
+
+1. **M2 主干道分级策略**：是否直接启用推荐的 **「Urquhart 构网 + 引力模型流量升格（三档路网）」**，还是先只做两档（大城主干 / 全城支路）？
+2. **M2 与 M3 是否合并首期交付**：第一期先独立交付 **M1 + M2（宜居度 + 关隘 + 陆路主干/支路 + UI）** 快速上手看效果，还是将 **M3 水运（海运+通航内河）** 一并纳入首期？
+3. **M4 文明层空间粒度**：未来 M4 文化与国家扩张，是直接在 **34k 格元图**上跑（结构最简、像 Azgaar），还是先聚合一层 **~900 自然州**再跑（边界更贴山河且更快、像 Civ Atlas）？
+4. **矿产联动时机**：待 `main` 上的矿产模块合并后再于 M3 接入宜居度/矿业城镇加权，M1 阶段仅预留干净的可选加权参数位。
+5. **许可与实现规范**：所有 Rust 实现从零编写并标明学术文献与开源思想出处（Azgaar 为 MIT；Civ Atlas 为 AGPL-3.0-only，本项目地形模块已于 2026-11-01 确认 AGPL 路线）。
+
+---
+
+## 9. 每项承重技术的出处
 
 - **Urquhart 图与相对邻域空间路网**：Urquhart, R. B. (1980), "Algorithms for computation of relative neighbourhood graph", *Electronics Letters* 16(14), 556–557; Toussaint, G. T. (1980), "The relative neighbourhood graph of a finite planar set", *Pattern Recognition* 12(4), 261–268; Andrade, D. V. & de Figueiredo, L. H. (2001), "Good approximations for the relative neighborhood graph", *Proc. 13th CCCG*, 25–28.
 - **图扩张器（Spanner）与绕行剪枝**：Peleg, D. & Schäffer, A. A. (1989), "Graph spanners", *Journal of Graph Theory* 13(1), 99–116; Barthélemy, M. (2011), "Spatial networks", *Physics Reports* 499(1–3), 1–101.
 - **地形坡度与历史最小代价路网**：Tobler, W. (1993), "Three presentations on geographical analysis and modeling", *NCGIA Technical Report* 93-1; Minetti, A. E. et al. (2002), "Energy cost of walking and running at extreme uphill and downhill slopes", *J. Appl. Physiol.* 93(3), 1039–1046; Herzog, I. (2013), "The potential and limits of optimal path analysis", in *Computational Approaches to Archaeological Spaces*, 179–211; Herzog, I. (2014), "Least-cost paths — some methodological issues", *Internet Archaeology* 36; Verhagen, P., Nuninger, L. & Groenhuijzen, M. R. (2019), *Finding the Limits of the Limes*, Springer.
-- **前现代陆运/内河/海运成本比**：Scheidel, W. (2014), "The shape of the Roman world: modelling imperial connectivity", *Journal of Roman Archaeology* 27, 7–32（ORBIS Stanford Geospatial Network Model）.
+- **前现代陆运/内河/海运成本比与国家空间衰减**：Scheidel, W. (2014), "The shape of the Roman world: modelling imperial connectivity", *Journal of Roman Archaeology* 27, 7–32（ORBIS Stanford Geospatial Network Model）; Boulding, K. E. (1962), *Conflict and Defense*（Loss-of-Strength Gradient，政权投送能力随距首都距离衰减的经典理论）; Turchin, P., Adams, J. M. & Hall, T. D. (2006), "East-West orientation of historical empires and modern states", *Journal of World-Systems Research* 12(2), 219–229（纬度/气候带对文明与帝国扩散的约束）。
 - **中心地理论、位序-规模律、引力模型与自适应泊松采样**：Christaller, W. (1933), *Die zentralen Orte in Süddeutschland*; Zipf, G. K. (1946), "The $P_1 P_2 / D$ hypothesis: on the intercity movement of persons", *American Sociological Review* 11(6), 677–686; Zipf, G. K. (1949), *Human Behavior and the Principle of Least Effort*; Tobler, W. & Wineburg, S. (1971), "A Cappadocian speculation", *Nature* 231, 39–41; Bridson, R. (2007), "Fast Poisson disk sampling in arbitrary dimensions", *SIGGRAPH Sketches*; Galin, E., Peytavie, A., Guérin, E. & Beneš, B. (2011), "Authoring hierarchical road networks", *Computer Graphics Forum* 30(7), 2021–2030.
 - **路径曲线平滑**：Chaikin, G. M. (1974), "An algorithm for high-speed curve generation", *Computer Graphics and Image Processing* 3(4), 346–349; Catmull, E. & Rom, R. (1974), "A class of local interpolating splines", in *Computer Aided Geometric Design*, 317–326.
 - **开源工业参考实现**：
-  - `Azgaar/Fantasy-Map-Generator` @ `d28e477`（MIT）：`routes-generator.ts`、`burgs-generator.ts`、`population-generator.ts`、`trade-routes.ts`、`path-utils.ts`、`docs/prd/navigable-river-routes.md`。
-  - `guaner-334/civ-atlas` @ `4b66a21`（AGPL-3.0-only）：`src/gen/civ/routes.ts`、`habitat.ts`、`regions.ts`、`passes.ts`、`render/civ/routes.ts`、`render/globeLines.ts`。
+  - `Azgaar/Fantasy-Map-Generator` @ `d28e477`（MIT）：`routes-generator.ts`、`burgs-generator.ts`、`population-generator.ts`、`trade-routes.ts`、`cultures-generator.ts`、`states-generator.ts`、`path-utils.ts`、`docs/prd/navigable-river-routes.md`。
+  - `guaner-334/civ-atlas` @ `4b66a21`（AGPL-3.0-only）：`src/gen/civ/routes.ts`、`habitat.ts`、`regions.ts`、`cultures.ts`、`polities.ts`、`passes.ts`、`trade.ts`、`render/civ/routes.ts`、`render/globeLines.ts`。
