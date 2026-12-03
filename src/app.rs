@@ -3567,24 +3567,16 @@ impl eframe::App for TemplateApp {
                                         Some(crate::ui::theme::DomainAccent::Primary),
                                         Some("世界参数"),
                                         |ui| {
-                                            egui::ComboBox::from_label(
-                                                crate::ui::field::localization::TERRAIN_SOURCE_LABEL,
-                                            )
-                                            .selected_text(pipeline_label(editing.world_pipeline))
-                                            .show_ui(ui, |ui| {
-                                                for pipeline in [
-                                                    WorldPipeline::CivAtlas,
-                                                    WorldPipeline::Formation,
-                                                    WorldPipeline::LegacyFoundation,
-                                                ] {
-                                                    ui.selectable_value(
-                                                        &mut editing.world_pipeline,
-                                                        pipeline,
-                                                        pipeline_label(pipeline),
-                                                    );
-                                                }
-                                            });
-                                            if editing.world_pipeline != WorldPipeline::CivAtlas {
+                                            if let Some(legacy_label) =
+                                                legacy_pipeline_label(editing.world_pipeline)
+                                            {
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "旧配方兼容：{legacy_label}"
+                                                    ))
+                                                    .size(11.5)
+                                                    .color(crate::ui::theme::DomainAccent::Warn.color(p)),
+                                                );
                                                 ui.label(
                                                     egui::RichText::new(CURRENT_SLICE_SUBTITLE)
                                                         .size(11.5)
@@ -3592,8 +3584,8 @@ impl eframe::App for TemplateApp {
                                                             p.ink_secondary,
                                                         )),
                                                 );
+                                                ui.add_space(4.0);
                                             }
-                                            ui.add_space(4.0);
                                             ui.horizontal(|ui| {
                                                 ui.label("根种子");
                                                 let rejected_text = std::cell::RefCell::new(None);
@@ -4359,12 +4351,12 @@ fn activity_label(activity: TectonicActivity) -> &'static str {
     }
 }
 
-fn pipeline_label(pipeline: WorldPipeline) -> &'static str {
+fn legacy_pipeline_label(pipeline: WorldPipeline) -> Option<&'static str> {
     use crate::ui::field::localization as text;
     match pipeline {
-        WorldPipeline::CivAtlas => text::ATLAS_SOURCE_LABEL,
-        WorldPipeline::Formation => text::FORMATION_SOURCE_LABEL,
-        WorldPipeline::LegacyFoundation => text::FOUNDATION_SOURCE_LABEL,
+        WorldPipeline::CivAtlas => None,
+        WorldPipeline::Formation => Some(text::FORMATION_SOURCE_LABEL),
+        WorldPipeline::LegacyFoundation => Some(text::FOUNDATION_SOURCE_LABEL),
     }
 }
 

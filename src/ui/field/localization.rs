@@ -6,12 +6,10 @@ use crate::world::fields::{EntityKind, FieldDomain, FieldSchema, FieldValueType,
 const NATURAL_FIELD_PREFIX: &str = "field.sekai.core.natural.";
 const HUMAN_FIELD_PREFIX: &str = "field.sekai.core.human.";
 
-pub(crate) const TERRAIN_SOURCE_LABEL: &str = "地形来源";
 pub(crate) const UNPUBLISHED_WORLD_LABEL: &str = "当前尚未发布世界";
-pub(crate) const ATLAS_SOURCE_LABEL: &str = "Civ Atlas 地形 + Sekai 气候（诊断／C2）";
 pub(crate) const FORMATION_SOURCE_LABEL: &str = "Sekai 形成链（旧配方）";
 pub(crate) const FOUNDATION_SOURCE_LABEL: &str = "Sekai 自然基础（旧配方）";
-pub(crate) const ATLAS_SUMMARY_LABEL: &str = "Civ Atlas 地形 / Sekai 当前气候与水文";
+pub(crate) const ATLAS_SUMMARY_LABEL: &str = "Sekai 当前世界 · 地形 / 气候 / 水文 / 人文";
 pub(crate) const ATLAS_AUTHOR_HINT: &str =
     "作者初态参数（修改后需重建）；温度和雨量仅用于私有地形初始化。";
 pub(crate) const ATLAS_QUALITY_LABEL: &str = "生成质量档位";
